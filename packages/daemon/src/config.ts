@@ -37,6 +37,8 @@ export interface DaemonConfig {
   cooldownMs: number;
   interactionsDbPath: string;
   permissionTimeoutMs: number;
+  /** 守护进程 X25519 私钥（base64 32 字节）；未配置时关闭 E2EE。用 cr init 生成写入 .env DAEMON_E2EE_PRIVATE_KEY。 */
+  e2eePrivateKeyB64?: string;
   barkUrl?: string;
   ntfyUrl?: string;
   pushGatewayUrl?: string;
@@ -210,6 +212,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
   const notifyLocale = readString(env, "NOTIFY_LOCALE") ?? "zh";
   if (notifyLocale !== "zh" && notifyLocale !== "en") throw new ConfigError("NOTIFY_LOCALE must be zh or en");
   const relays = loadRelaySettings(env);
+  const e2eePrivateKeyB64 = readString(env, "DAEMON_E2EE_PRIVATE_KEY");
+  if (e2eePrivateKeyB64 !== undefined) {
+    const raw = Buffer.from(e2eePrivateKeyB64, "base64");
+    if (raw.length !== 32) throw new ConfigError(`DAEMON_E2EE_PRIVATE_KEY must be base64 of 32 bytes, got ${raw.length}`);
+  }
   return {
     token,
     daemonId: ensureDaemonId(readString(env, "CLAUDE_REMOTE_ENV_FILE") ?? ".env", env.DAEMON_ID),
@@ -220,6 +227,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
     cooldownMs: readInt(env, "ACTIVITY_COOLDOWN_MS", 120_000),
     interactionsDbPath: dbPath === ":memory:" || isAbsolute(dbPath) ? dbPath : join(process.cwd(), dbPath),
     permissionTimeoutMs: readInt(env, "PERMISSION_TIMEOUT_MS", 300_000),
+    ...(e2eePrivateKeyB64 === undefined ? {} : { e2eePrivateKeyB64 }),
     ...(barkUrl === undefined ? {} : { barkUrl }),
     ...(ntfyUrl === undefined ? {} : { ntfyUrl }),
     ...(pushGatewayUrl === undefined ? {} : { pushGatewayUrl }),
