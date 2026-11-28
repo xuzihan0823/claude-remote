@@ -34,6 +34,10 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
   2. relay connector 对配对路径做 WHATWG 路径规范化后直接 403，不转给 daemon；其余请求一律加 `X-Forwarded-*`，即使路径判断被绕过，第 1 层也会拦住。
 - 新增仅限本机的接口时，要同时加进 connector 的 `PAIR_PATHS`。不要用"来自 127.0.0.1"做任何新的信任判断。
 
+## iOS 通知
+
+[APNs 旁路](apns.md)只转发通用文案和跳转所需元数据。设备登记走既有 Bearer 鉴权和用户自建通道，Apple 私钥只部署在发布者的独立推送网关。推送投递不参与会话状态或审批决定。
+
 ## Relay 协议
 
 `packages/relay`（公网服务）与 `packages/daemon/src/relay/connector.ts`（Mac 端）共用 `@claude-remote/relay/protocol`，不要另写一份帧解析。
@@ -239,8 +243,8 @@ GET /api/sessions/:id/files/content?path=<绝对或相对路径>
 这组接口不经过模型，也不留下会话记录。手机本来就能让 Agent 读写这台电脑上的任意文件，所以不限目录，只拦敏感文件，校验集中在 `packages/daemon/src/session-file-access.ts`：
 
 - 相对路径按 `readSessionCwd` 取到的工作目录解析，取不到时只接受绝对路径，不回退到 home 或后台进程目录。
-- 敏感规则为 `.env*`、`.git`、`.ssh`、`*.pem`、`*.key`、`id_rsa*`、`.npmrc`、`.netrc`，不区分大小写，对请求路径和 `realpath` 后的真实路径的每一段都检查，符号链接绕不过去。
-- 会话文件定位拒绝含路径分隔符、`..` 或控制字符的 ID。JSONL 必须是 projects 根目录内的普通文件，定位时拒绝符号链接。
+- 敏感规则为 `.env*`、`.git`、`.ssh`、`*.pem`、`*.key`、`*.p8`、`push-devices.json`（包括临时文件）、`id_rsa*`、`.npmrc`、`.netrc`，不区分大小写，对请求路径和 `realpath` 后的真实路径的每一段都检查，符号链接绕不过去。
+- 会话文件定位拒绝含路径分隔符、`..` 或控制字符的 ID。JSONL 必须是 projects 根目录内的普通文件，定位时拒绝符号链接。依赖 JSONL 内容解析相对路径的接口沿用这些校验，防止伪造会话文件改变解析基准。
 - legacy `/file` 和 `/api/uploads` 使用相同的敏感路径校验。上传回读仅接受上传目录中的原始文件路径。
 
 App 把 HTML 当作不可信内容：不注入令牌，不提供 `onMessage`，关闭跨文件访问，用 `incognito`。导航规则为：文件自身和页内地址留在预览里，外部链接交给系统浏览器，其他本机文件和自定义协议一律拦截。iOS 只放行真实点击，Android 拿不到导航类型。令牌只放请求头，不放 URL。

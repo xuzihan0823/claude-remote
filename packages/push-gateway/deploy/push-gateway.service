@@ -1,0 +1,27 @@
+[Unit]
+Description=Claude Remote push gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=push-gateway
+Group=push-gateway
+WorkingDirectory=/opt/claude-remote/packages/push-gateway
+EnvironmentFile=/etc/claude-remote/push-gateway.env
+UnsetEnvironment=NODE_DEBUG NODE_DEBUG_NATIVE
+ExecStart=/usr/bin/node --experimental-strip-types src/index.ts
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

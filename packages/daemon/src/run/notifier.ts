@@ -1,19 +1,19 @@
-// Bark / ntfy 推送（可选旁路）。
-//
-// BARK_URL / NTFY_URL 二选一（都给时取 Bark）；未配置则 no-op。
-// 推送失败仅 console.warn——通知永远不能反噬主流程，返回的 Promise 永不 reject。
-
 import process from "node:process";
+import { parsePushEvent, type PushEvent, type PushLocale } from "@claude-remote/push-gateway/protocol";
 
 /** 推送附加信息：点击跳转、分组、打断级别。不支持的字段各服务自行忽略。 */
-export interface NotifyOptions {
+export type NotifyOptions = {
   /** 点击通知打开的链接（App 深链 claude-remote://…）。Bark: url 参数；ntfy: Click 头。 */
   url?: string;
   /** 通知分组（Bark group；ntfy 无对应，忽略）。 */
   group?: string;
   /** 待审批这类需要尽快处理的：Bark level=timeSensitive（可穿透专注模式）；ntfy Priority: high。 */
   urgent?: boolean;
-}
+} & (
+  | { kind?: undefined }
+  | Omit<Extract<PushEvent, { interactionId: string }>, "locale">
+  | Omit<Extract<PushEvent, { kind: "run_done" | "run_error" }>, "locale">
+);
 
 export type Notifier = (title: string, body: string, options?: NotifyOptions) => Promise<void>;
 
@@ -29,7 +29,8 @@ export function sessionLink(sessionId: string): string {
 export interface NotifierOptions {
   barkUrl?: string;
   ntfyUrl?: string;
-  /** 测试注入；缺省用全局 fetch。 */
+  locale?: PushLocale;
+  apns?: (event: PushEvent) => Promise<void>;
   fetchFn?: typeof fetch;
 }
 
@@ -47,10 +48,13 @@ export function createNotifier(options: NotifierOptions = {}): Notifier {
     : ntfyUrl !== undefined
       ? { kind: "ntfy" as const, url: ntfyUrl }
       : undefined;
-  if (target === undefined) return async () => undefined;
+  const apns = options.apns;
+  const locale = options.locale ?? "zh";
 
-  return async (title, body, options = {}) => {
+  const sendLegacy: Notifier = async (title, body, options = {}) => {
+    if (target === undefined) return;
     try {
+      const signal = AbortSignal.timeout(8_000);
       let response: Response;
       if (target.kind === "bark") {
         const query = new URLSearchParams();
@@ -60,7 +64,7 @@ export function createNotifier(options: NotifierOptions = {}): Notifier {
         const qs = query.toString();
         response = await fetchFn(
           `${target.url}/${encodeURIComponent(title)}/${encodeURIComponent(body)}${qs ? `?${qs}` : ""}`,
-          { method: "POST" },
+          { method: "POST", signal },
         );
       } else {
         const headers: Record<string, string> = {};
@@ -69,13 +73,37 @@ export function createNotifier(options: NotifierOptions = {}): Notifier {
         response = await fetchFn(`${target.url}?title=${encodeURIComponent(title)}`, {
           method: "POST",
           body,
+          signal,
           ...(Object.keys(headers).length > 0 ? { headers } : {}),
         });
       }
       if (!response.ok) console.warn(`notify failed: HTTP ${response.status}`);
-    } catch (error) {
-      console.warn(`notify failed: ${error instanceof Error ? error.message : String(error)}`);
+      await response.body?.cancel();
+    } catch {
+      console.warn("notify failed");
     }
+  };
+
+  if (apns === undefined) return sendLegacy;
+
+  const sendApns = async (metadata: NotifyOptions): Promise<void> => {
+    if (metadata.kind === undefined) return;
+    const { kind, sessionId } = metadata;
+    const event = parsePushEvent({ kind, sessionId, locale, ...("interactionId" in metadata
+      ? { interactionId: metadata.interactionId, expiresAt: metadata.expiresAt }
+      : {}) });
+    if (!event) {
+      console.warn("APNs notification skipped: invalid event");
+      return;
+    }
+    try {
+      await apns(event);
+    } catch {
+      console.warn("APNs notification failed");
+    }
+  };
+  return async (title, body, options = {}) => {
+    await Promise.all([sendLegacy(title, body, options), sendApns(options)]);
   };
 }
 

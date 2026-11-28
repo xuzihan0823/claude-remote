@@ -648,6 +648,9 @@ test("GET files：meta 与 content 的鉴权、错误码、响应头和 Range", 
   const cases: Array<[string, number, string, string?]> = [
     ["", 400, "invalid_path"],
     [".env", 403, "sensitive_file"],
+    ["keys/sandbox.p8", 403, "sensitive_file"],
+    [".data/push-devices.json", 403, "sensitive_file"],
+    [".data/push-devices.json.example.tmp", 403, "sensitive_file"],
     ["missing.txt", 404, "file_not_found"],
     ["sub", 404, "file_not_found"],
     ["data.txt", 404, "session_not_found", "aaaaaaaa-0000-4000-8000-00000000dead"],
@@ -2368,6 +2371,7 @@ test("SDK elicitation form and URL use the session WS and typed HTTP decisions",
   await sink.waitFor((frame) => frame.type === "elicitation.resolved" && frame.interactionId === urlCard.interactionId);
   assert.equal(observer.frames.some((frame) => String(frame.type).startsWith("elicitation")), false);
   assert.deepEqual(await (await fetch(`${h.base}/api/interactions/pending`, authed())).json(), { interactions: [] });
+  assert.deepEqual(h.notifications, []);
 });
 
 test("SDK elicitation cancels with no subscriber, on disconnect and on run abort", { timeout: 8_000 }, async (t) => {

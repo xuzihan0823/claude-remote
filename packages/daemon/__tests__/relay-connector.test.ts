@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from "node:http";
 import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,7 +22,11 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { DaemonConfig, RelaySettings } from "../src/config.js";
 import { looksProxied, pairPayload } from "../src/pair.js";
 import { RelayConnector, forwardHeaders, type ConnectorTimings } from "../src/relay/connector.js";
-import { ApprovalBridge, TurnRunner, type ActivityGate } from "../src/run/index.js";
+import type { ApnsMessage } from "../../push-gateway/src/apns.ts";
+import { createGateway } from "../../push-gateway/src/server.ts";
+import { createApnsNotifier } from "../src/run/apns-notifier.js";
+import { ApprovalBridge, TurnRunner, createNotifier, type ActivityGate } from "../src/run/index.js";
+import { PushDevices } from "../src/run/push-devices.js";
 import { DaemonServer } from "../src/server.js";
 import { ActivityTracker } from "../src/watch/activity.js";
 import { SessionWatcher } from "../src/watch/watcher.js";
@@ -43,7 +47,7 @@ interface Daemon {
   dispose(): Promise<void>;
 }
 
-async function startDaemon(relayStatuses?: () => ReturnType<RelayConnector["status"]>[]): Promise<Daemon> {
+async function startDaemon(relayStatuses?: () => ReturnType<RelayConnector["status"]>[], gatewayUrl?: string): Promise<Daemon> {
   const root = await mkdtemp(join(tmpdir(), "claude-remote-relay-it-"));
   const projectsDir = join(root, "projects");
   await mkdir(projectsDir, { recursive: true });
@@ -71,9 +75,11 @@ async function startDaemon(relayStatuses?: () => ReturnType<RelayConnector["stat
   let server: DaemonServer;
   const approvals = new ApprovalBridge({ manager, onEvent: (event) => server.handleApprovalEvent(event) });
   const runner = new TurnRunner({ gate, permissions: approvals });
+  const pushDevices = gatewayUrl ? await PushDevices.open(join(root, ".data", "push-devices.json")) : undefined;
   server = new DaemonServer({
     config, watcher, tracker, runner, approvals,
-    notifier: async () => {},
+    notifier: createNotifier(pushDevices && gatewayUrl ? { apns: createApnsNotifier(pushDevices, gatewayUrl) } : {}),
+    ...(pushDevices === undefined ? {} : { pushDevices }),
     version: "0.1.0-test",
     claudeCliVersion: () => "test",
     isCliAlive: async () => false,
@@ -196,6 +202,103 @@ test("经 relay：带 token 200、无 token 401；状态与 base 正确", async 
   assert.equal(status.state, "connected");
   assert.equal(status.base, `http://127.0.0.1:${relay.port}/d/${ID}`);
   assert.equal(status.error, undefined);
+});
+
+test("APNs：经 Relay 鉴权登记、签名通知、清理失效与注销", async (t) => {
+  const messages: ApnsMessage[] = [];
+  let unregister = false;
+  const gateway = createGateway({ credentialSecret: randomBytes(32), send: async (_device, message) => {
+    messages.push(message);
+    return unregister ? { status: 410, reason: "Unregistered" } : { status: 200 };
+  } });
+  gateway.listen(0, "127.0.0.1");
+  await once(gateway, "listening");
+  t.after(() => { gateway.close(); gateway.closeAllConnections(); });
+  const gatewayUrl = `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`;
+  const ownRelay = await launchRelay();
+  t.after(() => ownRelay.close());
+  const ownDaemon = await startDaemon(undefined, gatewayUrl);
+  t.after(() => ownDaemon.dispose());
+  const ownConnector = new RelayConnector({ settings: settingsFor(ownRelay.port), timings: FAST, log: () => {} });
+  ownConnector.start(ownDaemon.server.address());
+  t.after(() => ownConnector.stop());
+  await until(() => ownConnector.status().state === "connected");
+  const endpoint = `http://127.0.0.1:${ownRelay.port}/d/${ID}/api/push/devices`;
+  const directEndpoint = `http://127.0.0.1:${ownDaemon.port}/api/push/devices`;
+  const device = { deviceId: "00000000-0000-4000-8000-000000000001", token: "ab".repeat(32), environment: "sandbox" };
+  const post = (url: string, value: object, headers = {}) => fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(value),
+  });
+  assert.equal((await post(endpoint, device)).status, 401);
+  assert.equal((await fetch(`${endpoint}?deviceId=${device.deviceId}`, { method: "DELETE" })).status, 401);
+  const preflight = await fetch(directEndpoint, { method: "OPTIONS" });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get("Access-Control-Allow-Methods"), "POST,DELETE,OPTIONS");
+  const otherPreflight = await fetch(`http://127.0.0.1:${ownDaemon.port}/api/sessions/${device.deviceId}`, { method: "OPTIONS" });
+  assert.equal(otherPreflight.headers.get("Access-Control-Allow-Methods"), "GET,POST,PATCH,DELETE,OPTIONS");
+  const invalid = await post(endpoint, { ...device, credential: "invalid" }, bearer);
+  assert.equal(invalid.status, 400);
+  assert.deepEqual(await invalid.json(), { error: "invalid_credential" });
+  const oversized = await post(endpoint, { ...device, padding: "x".repeat(2048) }, bearer);
+  assert.equal(oversized.status, 413);
+  assert.deepEqual(await oversized.json(), { error: "payload_too_large" });
+  const status = () => post(endpoint, device, bearer).then(r => r.json());
+  const { hostKey, registered } = await status();
+  assert.equal(registered, false);
+  const request = await post(`${gatewayUrl}/v1/challenges`, { ...device, hostKey });
+  assert.equal(request.status, 200);
+  const { challengeId } = await request.json();
+  const challenge = messages[0]?.payload as { pushProof: { challengeId: string; nonce: string } };
+  assert.equal(challenge.pushProof.challengeId, challengeId);
+  const result = await post(`${gatewayUrl}/v1/credentials`, challenge.pushProof);
+  const { credential } = await result.json();
+  assert.equal((await post(endpoint, { ...device, credential }, bearer)).status, 200);
+  assert.equal((await status()).registered, true);
+
+  const sessionId = "00000000-0000-4000-8000-000000000002";
+  const expiresAt = Date.now() + 30_000;
+  const approval = () => ownDaemon.server.handleApprovalEvent({ type: "approval", interaction: {
+    kind: "approval", sessionId, interactionId: randomBytes(18).toString("base64url"), toolName: "ExitPlanMode",
+    input: { command: "private-command" }, prompt: "private-prompt", expiresAt,
+    plan: { text: "private-plan" },
+    suggestions: [{ id: "suggestion:0", destination: "session", type: "setMode", description: "private-suggestion" }],
+  } });
+  approval();
+  await until(() => messages.length === 2);
+  assert.equal(messages[1]?.type, "alert");
+  assert.equal(messages[1]?.expiration, Math.floor(expiresAt / 1000));
+  assert.equal("sessionId" in messages[1]!.payload && messages[1]!.payload.sessionId, sessionId);
+  assert.doesNotMatch(JSON.stringify(messages[1]?.payload), /private-|suggestion:0|ExitPlanMode/);
+  unregister = true;
+  approval();
+  await until(() => messages.length === 3);
+  for (let i = 0; i < 50 && (await status()).registered; i++) await delay(10);
+  assert.equal((await status()).registered, false);
+  assert.equal((await post(endpoint, { ...device, credential }, bearer)).status, 200);
+  const remove = () => fetch(`${endpoint}?deviceId=${device.deviceId}`, { method: "DELETE", headers: bearer });
+  assert.equal((await remove()).status, 200);
+  assert.equal((await remove()).status, 200);
+  assert.equal((await status()).registered, false);
+
+  const lateBody = JSON.stringify({ ...device, credential });
+  const late = httpRequest(directEndpoint, {
+    method: "POST", agent: false, signal: AbortSignal.timeout(5_000),
+    headers: { ...bearer, Expect: "100-continue", "Content-Length": Buffer.byteLength(lateBody) },
+  });
+  try {
+    const receivingBody = once(late, "continue");
+    late.flushHeaders();
+    await receivingBody;
+    const closing = ownDaemon.server.close();
+    const response = once(late, "response") as Promise<[IncomingMessage]>;
+    late.end(lateBody);
+    const [reply] = await response;
+    reply.resume();
+    assert.equal(reply.statusCode, 503);
+    await closing;
+  } finally {
+    late.destroy();
+  }
 });
 
 test("connect-info 与 pairInfo：relay base 排在直连地址之后", async () => {

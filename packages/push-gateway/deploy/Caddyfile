@@ -1,0 +1,14 @@
+# Standalone origin TLS example; merge the global log policy if sharing Caddy.
+{
+	log default {
+		exclude http.log.access http.log.error http.handlers.reverse_proxy http.stdlib tls.handshake
+	}
+}
+
+{$PUSH_DOMAIN:push.example.com} {
+	log_skip
+	reverse_proxy 127.0.0.1:{$PUSH_PORT:8791} {
+		# Replace any client-sent value with Caddy's immediate TCP peer, never an X-Forwarded-* value.
+		header_up X-Push-Client-IP {http.request.remote.host}
+	}
+}

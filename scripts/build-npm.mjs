@@ -64,6 +64,7 @@ await build({
   format: "esm",
   platform: "node",
   target: "node22",
+  define: { __PUSH_GATEWAY_URL__: JSON.stringify(process.env.PUSH_GATEWAY_URL ?? "") },
   jsx: "automatic",
   chunkNames: "chunks/[name]-[hash]",
   plugins: [externalizeThirdParty],

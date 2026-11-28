@@ -22,6 +22,8 @@ import { ConfigError, loadConfig, loadRelaySettings, relayBase, type RelaySettin
 import { pairPayload, readTailscaleServeUrl } from "./pair.js";
 import { RelayManager } from "./relay/manager.js";
 import { ApprovalBridge, TurnRunner, createNotifier, type ActivityGate, type ApprovalEvent } from "./run/index.js";
+import { createApnsNotifier } from "./run/apns-notifier.js";
+import { PushDevices } from "./run/push-devices.js";
 import { DaemonServer } from "./server.js";
 import { ActivityTracker } from "./watch/activity.js";
 import { CliExitReleaser, readLiveCliSessions } from "./watch/cli-presence.js";
@@ -108,9 +110,16 @@ async function main(): Promise<void> {
     elicitation: approvals,
     permissionTimeoutMs: config.permissionTimeoutMs,
   });
+  const pushDevices = config.pushGatewayUrl === undefined ? undefined
+    : await PushDevices.open(join(".data", "push-devices.json")).catch(() => {
+      console.warn("APNs disabled: push registry is unavailable");
+      return undefined;
+    });
   const notifier = createNotifier({
     ...(config.barkUrl === undefined ? {} : { barkUrl: config.barkUrl }),
     ...(config.ntfyUrl === undefined ? {} : { ntfyUrl: config.ntfyUrl }),
+    ...(config.notifyLocale === undefined ? {} : { locale: config.notifyLocale }),
+    ...(pushDevices && config.pushGatewayUrl ? { apns: createApnsNotifier(pushDevices, config.pushGatewayUrl) } : {}),
   });
 
   let claudeCliVersion = "unknown";
@@ -127,6 +136,7 @@ async function main(): Promise<void> {
     runner,
     approvals,
     notifier,
+    ...(pushDevices === undefined ? {} : { pushDevices }),
     version: pkg.version,
     claudeCliVersion: () => claudeCliVersion,
     isCliAlive: async (sessionId) => (await readLiveCliSessions(cliSessionsDir)).has(sessionId),

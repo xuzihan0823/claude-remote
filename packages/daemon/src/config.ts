@@ -10,6 +10,10 @@ import { dirname, isAbsolute, join } from "node:path";
 import process from "node:process";
 
 import { deriveDeviceId, isDeviceId, isDeviceKey } from "@claude-remote/relay/protocol";
+import type { PushLocale } from "@claude-remote/push-gateway/protocol";
+
+// Replaced only by the npm release build; source builds have no author's address.
+declare const __PUSH_GATEWAY_URL__: string;
 
 export class ConfigError extends Error {}
 
@@ -35,6 +39,8 @@ export interface DaemonConfig {
   permissionTimeoutMs: number;
   barkUrl?: string;
   ntfyUrl?: string;
+  pushGatewayUrl?: string;
+  notifyLocale?: PushLocale;
   /** 已启用的 relay；未配置或关闭时为空数组。 */
   relays: RelaySettings[];
 }
@@ -195,6 +201,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
   const dbPath = readString(env, "INTERACTIONS_DB_PATH") ?? join(".data", "interactions.sqlite");
   const barkUrl = readString(env, "BARK_URL");
   const ntfyUrl = readString(env, "NTFY_URL");
+  const releasePushUrl = typeof __PUSH_GATEWAY_URL__ === "string" ? __PUSH_GATEWAY_URL__.trim() : "";
+  const pushSetting = readString(env, "PUSH_GATEWAY_URL") ?? releasePushUrl;
+  const pushGatewayUrl = pushSetting === "" || pushSetting === "off" ? undefined : normalizeRelayUrl(pushSetting);
+  if (pushSetting && pushSetting !== "off" && (pushGatewayUrl === undefined || new URL(pushGatewayUrl).origin !== pushGatewayUrl)) {
+    throw new ConfigError("PUSH_GATEWAY_URL must be an HTTPS origin (HTTP only on loopback), or off");
+  }
+  const notifyLocale = readString(env, "NOTIFY_LOCALE") ?? "zh";
+  if (notifyLocale !== "zh" && notifyLocale !== "en") throw new ConfigError("NOTIFY_LOCALE must be zh or en");
   const relays = loadRelaySettings(env);
   return {
     token,
@@ -208,6 +222,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
     permissionTimeoutMs: readInt(env, "PERMISSION_TIMEOUT_MS", 300_000),
     ...(barkUrl === undefined ? {} : { barkUrl }),
     ...(ntfyUrl === undefined ? {} : { ntfyUrl }),
+    ...(pushGatewayUrl === undefined ? {} : { pushGatewayUrl }),
+    notifyLocale,
     relays,
   };
 }

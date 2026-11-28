@@ -20,6 +20,7 @@ import QRCode from "qrcode";
 import { WebSocket, WebSocketServer } from "ws";
 
 import { EFFORT_LEVELS, isTaskId, type EffortLevel, type ExternalPermissionMode, type NativeMediaInput, type WorkerEvent } from "@claude-remote/agent-bridge";
+import { isUuid as isPushDeviceId } from "@claude-remote/push-gateway/protocol";
 import { readEffortOptions, type EffortOptions } from "./effort-levels.js";
 import { readGitWorkspace } from "./git-workspace.js";
 import type { DaemonConfig } from "./config.js";
@@ -32,6 +33,7 @@ import { isSafeSessionId, isUuid, readSessionCwd, resolveSessionFile } from "./s
 import { StreamBuffer } from "./run/stream-buffer.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
 import { approvalLink, NotIdleError, sessionLink, RunRequestError, type ApprovalBridge, type ApprovalEvent, type Notifier, type TurnHandle, type TurnRunner } from "./run/index.js";
+import { parseDeviceRegistration, type PushDevices } from "./run/push-devices.js";
 import { listSessions, readSessionSummary } from "./transcript/indexer.js";
 import { buildProjectIndex } from "./transcript/projects.js";
 import { readBefore, readTail, readTranscriptCheckpoints, readTranscriptMedia, readTranscriptUsage } from "./transcript/reader.js";
@@ -41,6 +43,7 @@ import type { SessionWatcher } from "./watch/watcher.js";
 
 
 const BODY_LIMIT_BYTES = 1024 * 1024;
+const PUSH_DEVICE_BODY_LIMIT_BYTES = 2 * 1024;
 const UPLOAD_LIMIT_BYTES = IMAGE_FILE_LIMIT_BYTES;
 const MAX_NATIVE_ATTACHMENTS = 16;
 const NEW_SESSION_WATCH_TIMEOUT_MS = 60_000;
@@ -66,6 +69,7 @@ export interface DaemonServerOptions {
   runner: TurnRunner;
   approvals: ApprovalBridge;
   notifier: Notifier;
+  pushDevices?: PushDevices;
   version: string;
   /** 返回启动时探测的 claude CLI 版本（未就绪/失败时 "unknown"）。 */
   claudeCliVersion: () => string;
@@ -217,6 +221,10 @@ export class DaemonServer {
         url: approvalLink(card.interactionId, card.sessionId),
         group: "approval",
         urgent: true,
+        kind: card.kind,
+        sessionId: card.sessionId,
+        interactionId: card.interactionId,
+        expiresAt: card.expiresAt,
       });
     }
   }
@@ -264,7 +272,7 @@ export class DaemonServer {
       res.setHeader("Access-Control-Allow-Origin", "*");
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
-          "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
+          "Access-Control-Allow-Methods": path === "/api/push/devices" ? "POST,DELETE,OPTIONS" : "GET,POST,PATCH,DELETE,OPTIONS",
           "Access-Control-Allow-Headers": "Authorization, Content-Type",
           "Access-Control-Max-Age": "86400",
         });
@@ -307,6 +315,12 @@ export class DaemonServer {
         hostname: hostname(),
         daemonId: this.#options.config.daemonId,
       });
+      return;
+    }
+
+    const pushDevices = this.#options.pushDevices;
+    if (path === "/api/push/devices" && pushDevices && (method === "POST" || method === "DELETE")) {
+      await this.#handlePushDevices(req, res, url, pushDevices);
       return;
     }
 
@@ -1467,11 +1481,12 @@ export class DaemonServer {
         this.#broadcastToSubscribers(sessionId, frame);
         if (!notify) continue;
         if (event.state === "done") {
-          void this.#options.notifier("Claude 已完成", snippet(text), { url: sessionLink(sessionId), group: "run" });
+          void this.#options.notifier("Claude 已完成", snippet(text), {
+            url: sessionLink(sessionId), group: "run", kind: "run_done", sessionId,
+          });
         } else if (event.state === "error") {
           void this.#options.notifier("Claude 运行出错", `${event.error ?? "unknown"} · ${snippet(text)}`, {
-            url: sessionLink(sessionId),
-            group: "run",
+            url: sessionLink(sessionId), group: "run", kind: "run_error", sessionId,
           });
         }
       }
@@ -1662,6 +1677,36 @@ export class DaemonServer {
     }
   }
 
+  async #handlePushDevices(req: IncomingMessage, res: ServerResponse, url: URL, pushDevices: PushDevices): Promise<void> {
+    if (req.method === "DELETE") {
+      const deviceId = url.searchParams.get("deviceId");
+      if (!isPushDeviceId(deviceId)) {
+        this.#json(res, 400, { error: "invalid_device" });
+        return;
+      }
+      req.resume();
+      await pushDevices.remove(deviceId);
+      this.#json(res, 200, { ok: true });
+      return;
+    }
+    const body = await this.#readJsonBody(req, res, false, PUSH_DEVICE_BODY_LIMIT_BYTES);
+    if (body === undefined || res.destroyed || req.aborted || this.#rejectClosing(res)) return;
+    const registration = parseDeviceRegistration(body);
+    if (!registration) {
+      this.#json(res, 400, { error: "invalid_device" });
+      return;
+    }
+    const { device, credential } = registration;
+    if (credential === undefined) {
+      this.#json(res, 200, { hostKey: pushDevices.hostKey, registered: pushDevices.matches(device) });
+      return;
+    }
+    const outcome = await pushDevices.upsert(device, credential);
+    if (outcome === "ok") this.#json(res, 200, { ok: true });
+    else if (outcome === "full") this.#json(res, 409, { error: "device_limit" });
+    else this.#json(res, 400, { error: "invalid_credential" });
+  }
+
   async #handleDecision(req: IncomingMessage, res: ServerResponse, interactionId: string): Promise<void> {
     const cancelOnDisconnect = (): void => this.#options.approvals.cancelPending(interactionId);
     res.once("close", cancelOnDisconnect);
@@ -1697,12 +1742,12 @@ export class DaemonServer {
     }
   }
 
-  async #readJsonBody(req: IncomingMessage, res: ServerResponse, allowEmpty = false): Promise<unknown | undefined> {
+  async #readJsonBody(req: IncomingMessage, res: ServerResponse, allowEmpty = false, maxBytes = BODY_LIMIT_BYTES): Promise<unknown | undefined> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > BODY_LIMIT_BYTES) {
+      if (size > maxBytes) {
         this.#json(res, 413, { error: "payload_too_large" });
         return undefined;
       }

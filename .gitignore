@@ -2,6 +2,7 @@ node_modules/
 .data/
 .env
 .env.local
+*.p8
 *.log
 .DS_Store
 dist/

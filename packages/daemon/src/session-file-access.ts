@@ -33,7 +33,7 @@ export class FileAccessError extends Error {
 }
 
 // macOS 默认不区分大小写，.ENV 和 .env 是同一个文件
-const SENSITIVE_SEGMENT = /^(?:\.env.*|\.git|\.ssh|.*\.pem|.*\.key|id_rsa.*|\.npmrc|\.netrc)$/i;
+const SENSITIVE_SEGMENT = /^(?:\.env.*|\.git|\.ssh|.*\.pem|.*\.key|.*\.p8|push-devices\.json(?:\..*)?|id_rsa.*|\.npmrc|\.netrc)$/i;
 
 export function isSensitivePath(path: string): boolean {
   return path.split(sep).some((segment) => SENSITIVE_SEGMENT.test(segment));

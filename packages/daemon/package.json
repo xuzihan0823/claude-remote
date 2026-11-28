@@ -15,6 +15,7 @@
   "dependencies": {
     "@claude-remote/agent-bridge": "workspace:*",
     "@claude-remote/interactions": "workspace:*",
+    "@claude-remote/push-gateway": "workspace:*",
     "@claude-remote/relay": "workspace:*",
     "qrcode": "^1.5.4",
     "ws": "^8.18.0"

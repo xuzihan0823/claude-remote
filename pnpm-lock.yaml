@@ -94,6 +94,9 @@ importers:
       '@claude-remote/interactions':
         specifier: workspace:*
         version: link:../interactions
+      '@claude-remote/push-gateway':
+        specifier: workspace:*
+        version: link:../push-gateway
       '@claude-remote/relay':
         specifier: workspace:*
         version: link:../relay
@@ -135,6 +138,8 @@ importers:
       typescript:
         specifier: ^5.9.0
         version: 5.9.3
+
+  packages/push-gateway: {}
 
   packages/relay:
     dependencies:

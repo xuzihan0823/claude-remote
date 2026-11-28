@@ -1,7 +1,9 @@
 // Notifier 三态：未配置 no-op / 配置后 POST / 失败仅 warn 不抛。fetch 全部 mock。
 
 import assert from "node:assert/strict";
+import { randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
+import type { PushEvent } from "@claude-remote/push-gateway/protocol";
 
 import { approvalLink, createNotifier, createNotifierFromEnv, sessionLink } from "../src/run/notifier.js";
 
@@ -102,4 +104,25 @@ test("ntfy：url → Click 头，urgent → Priority: high", async () => {
   const notify = createNotifier({ ntfyUrl: "https://ntfy.sh/t", fetchFn });
   await notify("完成", "ok", { url: sessionLink("s1"), urgent: true });
   assert.deepEqual(calls[0]!.init?.headers, { Click: "claude-remote://session/s1", Priority: "high" });
+});
+
+test("APNs runs alongside the configured legacy notifier and receives only typed metadata", async (t) => {
+  const metadata = {
+    kind: "question" as const, sessionId: randomUUID(), interactionId: randomBytes(18).toString("base64url"),
+    expiresAt: Date.now() + 5000,
+  };
+  const events: PushEvent[] = [];
+  const warnings = t.mock.method(console, "warn", () => undefined);
+  let finishLegacy: (response: Response) => void = () => {};
+  const { fetchFn, calls } = mockFetch(() => new Promise(resolve => { finishLegacy = resolve; }));
+  const notify = createNotifier({ ntfyUrl: "https://example.com/topic", locale: "en", fetchFn, apns: async event => {
+    events.push(event);
+    throw new Error("do not leak details");
+  } });
+  const completion = notify("original title", "original prompt", { ...metadata, url: "https://example.com/private" });
+  assert.deepEqual(events, [{ ...metadata, locale: "en" }]);
+  assert.equal(calls[0]?.init?.body, "original prompt");
+  finishLegacy(new Response("", { status: 200 }));
+  await completion;
+  assert.deepEqual(warnings.mock.calls.map(call => call.arguments), [["APNs notification failed"]]);
 });
