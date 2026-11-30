@@ -33,7 +33,8 @@ const jsonl = (...rows: object[]) => rows.map((row) => JSON.stringify(row) + "\n
 async function harness(t: TestContext, options: Pick<DaemonServerOptions, "effortOptions" | "newSessionWatchTimeoutMs"> & {
   isCliAlive?: DaemonServerOptions["isCliAlive"];
 } = {}) {
-  const root = await mkdtemp(join(tmpdir(), "cr-p1-server-"));
+  const sandbox = await mkdtemp(join(tmpdir(), "cr-p1-server-"));
+  const root = join(sandbox, "workspace");
   const projectsDir = join(root, "projects");
   const project = join(projectsDir, "fixture");
   await mkdir(project, { recursive: true });
@@ -56,7 +57,7 @@ async function harness(t: TestContext, options: Pick<DaemonServerOptions, "effor
   const terminal = new Set<string>();
   const server = new DaemonServer({
     config: { token: TOKEN, daemonId: "aaaaaaaa-2222-4333-8444-555555555555", host: "127.0.0.1", port: 0, projectsDir, uploadsDir: join(root, "uploads"),
-      dataDir: join(root, ".data"), adminSocketPath: resolveAdminSocketPath(join(root, ".env")),
+      dataDir: join(sandbox, ".data"), adminSocketPath: resolveAdminSocketPath(join(sandbox, ".env")),
       cooldownMs: 120000, interactionsDbPath: ":memory:", permissionTimeoutMs: 5000, relays: [] },
     tracker, watcher, approvals, runner, version: "fixture", notifier: async () => {}, claudeCliVersion: () => "2.1.330",
     isCliAlive: async (id) => terminal.has(id),
@@ -70,7 +71,7 @@ async function harness(t: TestContext, options: Pick<DaemonServerOptions, "effor
     tracker.dispose();
     manager.close();
     store.close();
-    await rm(root, { recursive: true, force: true });
+    await rm(sandbox, { recursive: true, force: true });
   });
   await server.listen();
   wire.restoreListen();
