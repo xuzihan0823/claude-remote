@@ -14,6 +14,7 @@ import { InteractionManager, InteractionStore } from "@claude-remote/interaction
 import { startRelay } from "@claude-remote/relay";
 import { deriveDeviceId, encodeControl, generateDeviceKey, parseControl } from "@claude-remote/relay/protocol";
 import { DaemonServer, type DaemonServerOptions } from "../src/server.js";
+import { resolveAdminSocketPath } from "../src/config.js";
 import { RelayConnector } from "../src/relay/connector.js";
 import { ApprovalBridge } from "../src/run/approval.js";
 import { TurnRunner } from "../src/run/runner.js";
@@ -55,6 +56,7 @@ async function harness(t: TestContext, options: Pick<DaemonServerOptions, "effor
   const terminal = new Set<string>();
   const server = new DaemonServer({
     config: { token: TOKEN, daemonId: "aaaaaaaa-2222-4333-8444-555555555555", host: "127.0.0.1", port: 0, projectsDir, uploadsDir: join(root, "uploads"),
+      dataDir: join(root, ".data"), adminSocketPath: resolveAdminSocketPath(join(root, ".env")),
       cooldownMs: 120000, interactionsDbPath: ":memory:", permissionTimeoutMs: 5000, relays: [] },
     tracker, watcher, approvals, runner, version: "fixture", notifier: async () => {}, claudeCliVersion: () => "2.1.330",
     isCliAlive: async (id) => terminal.has(id),

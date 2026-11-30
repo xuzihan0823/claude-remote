@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import { ApiError, type SessionSummary } from "./api.js";
 import {
   autostartEnabled,
-  pairInfo,
+  configuredPairBases,
   runContextRelay,
   resumeInTerminal,
   makeContext,
@@ -192,9 +192,9 @@ export async function cmdStatus(ctx: Context): Promise<void> {
       : "未安装（cr setup）";
   console.log(`launchd  ${launchdLine}`);
   if (snap.claudeCliVersion !== undefined) console.log(`claude   ${snap.claudeCliVersion}`);
-  const info = pairInfo(ctx);
-  if (info !== undefined) console.log(`地址     ${info.bases.join(" · ")}`);
-  for (const line of channelLines(snap, info?.bases ?? [], ctx.env.envFile)) console.log(line);
+  const bases = snap.connect?.bases ?? (ctx.env.token === undefined ? [] : configuredPairBases(ctx.env));
+  if (bases.length > 0) console.log(`地址     ${bases.join(" · ")}`);
+  for (const line of channelLines(snap, bases, ctx.env.envFile)) console.log(line);
   if (snap.reachable && !snap.unauthorized) {
     const running = snap.sessions.filter((s) => s.status !== "idle").length;
     console.log(`会话     共 ${snap.sessions.length} 个 · ${running} 个运行中 · ${snap.pending.length} 个待审批`);
@@ -215,8 +215,8 @@ function tailscaleHosts(bases: string[]): string[] {
 }
 
 /** 「通道」一节：Tailscale 以 daemon 报告的地址为准（daemon 不通时用本机枚举），relay 取 connector 状态。 */
-function channelLines(snap: DaemonSnapshot, localBases: string[], envFile: string): string[] {
-  const tailscale = tailscaleHosts(snap.connect?.bases ?? localBases);
+function channelLines(snap: DaemonSnapshot, bases: string[], envFile: string): string[] {
+  const tailscale = tailscaleHosts(bases);
   return [
     `通道     Tailscale  ${tailscale.length > 0 ? `地址（${tailscale.join("、")}）` : "未检测到 Tailscale 地址"}`,
     `         relay      ${snapshotRelayLine(snap, readRelayFile(envFile))}`,
@@ -242,8 +242,7 @@ export async function cmdPair(ctx: Context, args: string[] = []): Promise<void> 
     if (args.length !== 1 || args[0] !== "--tailscale") throw new Error("用法：cr pair [--tailscale]");
     await configureTailscaleServe(ctx);
   }
-  const info = pairInfo(ctx);
-  if (info === undefined) throw new Error("没有找到 BRIDGE_TOKEN，先运行 cr setup");
+  const info = await ctx.admin.pairInfo();
   if (info.bases.length === 0) throw new Error("没有可配对的地址");
   console.log(await terminalQr(info));
   console.log("iPhone 相机扫码，点「在 Claude Remote 中打开」即可配对。候选地址：");

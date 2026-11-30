@@ -1,5 +1,5 @@
 import { Agent, Server, request, type IncomingHttpHeaders } from "node:http";
-import type { Socket } from "node:net";
+import type { ListenOptions, Socket } from "node:net";
 import { Duplex } from "node:stream";
 import type { TestContext } from "node:test";
 
@@ -39,10 +39,15 @@ class MemorySocket extends Duplex {
 export function memoryHttp(t: TestContext) {
   let server: Server | undefined;
   const sockets = new Set<MemorySocket>();
-  const listen = t.mock.method(Server.prototype, "listen", function (this: Server, _port: number, _host: string, ready: () => void) {
+  const actualListen = Server.prototype.listen;
+  const listen = t.mock.method(Server.prototype, "listen", function (
+    this: Server, opts: ListenOptions | number, hostOrReady: string | (() => void), ready?: () => void,
+  ) {
+    const callback = typeof hostOrReady === "function" ? hostOrReady : ready;
+    if (typeof opts !== "number" && opts.path !== undefined) return actualListen.call(this, opts, callback);
     server = this;
     this.address = () => ({ address: "127.0.0.1", family: "IPv4", port: 12345 });
-    queueMicrotask(ready);
+    if (callback !== undefined) queueMicrotask(callback);
     return this;
   });
 

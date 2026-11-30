@@ -10,8 +10,9 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseEnv } from "node:util";
 
-import { ensureDaemonId as ensureInstallationId } from "@claude-remote/daemon/config";
+import { ensureDaemonId as ensureInstallationId, resolveAdminSocketPath } from "@claude-remote/daemon/config";
 import { e2eePublicKey } from "@claude-remote/daemon/e2ee-session";
 
 export type TokenSource = "env" | "dotenv" | "keychain" | "none";
@@ -30,6 +31,7 @@ export interface CliEnv {
   /** 配置与数据目录（package 模式 ~/.claude-remote；repo 模式即仓库根目录）。 */
   dataDir: string;
   envFile: string;
+  adminSocketPath: string;
   /** package 模式下 launchd 直接运行的 daemon 入口。 */
   daemonEntry: string;
   /** daemon 监听地址，保留通配地址以区别回环监听。 */
@@ -89,12 +91,16 @@ export function parseDotenv(text: string): Record<string, string> {
   return out;
 }
 
-export function readDotenv(envFile: string): Record<string, string> {
+function readEnvText(envFile: string): string {
   try {
-    return parseDotenv(readFileSync(envFile, "utf8"));
+    return readFileSync(envFile, "utf8");
   } catch {
-    return {};
+    return "";
   }
+}
+
+export function readDotenv(envFile: string): Record<string, string> {
+  return parseDotenv(readEnvText(envFile));
 }
 
 export function readKeychainToken(): string | undefined {
@@ -125,7 +131,9 @@ export function loadCliEnv(deps: LoadEnvDeps = {}): CliEnv {
   const { mode, root: repoDir } = deps.install ?? findInstall(env);
   const dataDir = mode === "repo" ? repoDir : resolve(env.CLAUDE_REMOTE_HOME?.trim() || join(home, ".claude-remote"));
   const envFile = mode === "repo" ? join(repoDir, ".env") : join(dataDir, "config.env");
-  const dotenv = readDotenv(envFile);
+  const envText = readEnvText(envFile);
+  const dotenv = parseDotenv(envText);
+  const adminSocketPath = resolveAdminSocketPath(envFile, env.ADMIN_SOCKET_PATH ?? parseEnv(envText).ADMIN_SOCKET_PATH);
 
   let token: string | undefined;
   let tokenSource: TokenSource = "none";
@@ -150,7 +158,7 @@ export function loadCliEnv(deps: LoadEnvDeps = {}): CliEnv {
   }
 
   // daemon 绑定具体 IP（如 Tailscale IP）时 127.0.0.1 连不上，只能直连该 IP；
-  // 绑定 0.0.0.0 / :: / 缺省时走 loopback（配对端点仅允许 loopback）。
+  // 绑定 0.0.0.0 / :: / 缺省时，业务 API 走 loopback。
   const host = env.BRIDGE_HOST?.trim() || dotenv.BRIDGE_HOST || "127.0.0.1";
   const reachable = host === "0.0.0.0" || host === "::" || host === "" ? "127.0.0.1" : host;
   const hostPart = reachable.includes(":") ? `[${reachable}]` : reachable;
@@ -163,6 +171,7 @@ export function loadCliEnv(deps: LoadEnvDeps = {}): CliEnv {
     repoDir,
     dataDir,
     envFile,
+    adminSocketPath,
     daemonEntry: join(repoDir, "dist", "daemon.js"),
     host,
     port,

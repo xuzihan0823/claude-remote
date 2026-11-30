@@ -1,8 +1,7 @@
 // relay connector：daemon 主动连出到 relay（design §3.1），把 relay 转来的手机 HTTP / WS
 // 在本机回环重放给 daemon 自己的端口。daemon 的路由、鉴权、上传、WS upgrade 原样复用。
 //
-// 安全：本机配对和通道刷新端点在这里直接 403，不进 daemon；
-// 其余回放请求一律带 X-Forwarded-*，即使路径判断被绕过，looksProxied() 也会让配对端点 403。
+// 安全：本机管理端点在这里直接 403。daemon 的 TCP 端口也不提供这些端点。
 // 日志只记连接事件，不记 query、头、body、密钥。
 
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
@@ -30,6 +29,7 @@ import {
 } from "@claude-remote/relay/protocol";
 
 import { relayBase, type RelaySettings } from "../config.js";
+import { ADMIN_PATHS as PAIR_PATHS } from "../admin-socket.js";
 import type { RelayStatus } from "../server.js";
 
 export interface ConnectorTimings {
@@ -66,7 +66,6 @@ export interface LoopbackTarget {
 
 /** relay 被替换旧连接时的关闭码（packages/relay/src/server.ts CLOSE_REPLACED）。 */
 const CLOSE_REPLACED = 4001;
-const PAIR_PATHS = new Set(["/api/pair-info", "/api/pair-qr.svg", "/api/channels/refresh", "/api/relay/reload"]);
 const MAX_REJECT_BODY = 4096;
 
 /** 回放目标：daemon 监听在通配地址时走 127.0.0.1。 */
@@ -81,7 +80,6 @@ function hostPart(target: LoopbackTarget): string {
 
 /**
  * 回放到 daemon 的请求头：去 hop-by-hop 与握手头，Host 改本机，追加 X-Forwarded-*。
- * 转发头让 daemon 的 looksProxied() 判定为代理请求（配对端点的第二层防护）。
  */
 export function forwardHeaders(
   headers: FrameHeaders,
@@ -612,7 +610,7 @@ export class RelayConnector {
     }
   }
 
-  /** 配对端点经 relay 一律 403，不进 daemon（token 不能经 relay 下发）。 */
+  /** 本机管理端点经 relay 一律 403，不进 daemon。 */
   #rejectPair(link: Link, sid: number): void {
     const body = Buffer.from(JSON.stringify({ error: "loopback_only" }));
     link.control({

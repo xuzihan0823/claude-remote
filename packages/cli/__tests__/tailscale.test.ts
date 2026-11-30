@@ -6,18 +6,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { makeContext, pairInfo } from "../src/daemon-control.js";
+import { makeContext } from "../src/daemon-control.js";
 import { loadCliEnv, readDotenv } from "../src/env.js";
 import { configureTailscaleServe } from "../src/tailscale.js";
 
-test("首次配对跳过 Funnel 端口，保存私有 Serve 地址；重复配对复用已有配置", async (t) => {
+test("首次配对跳过 Funnel 端口，通过管理 Socket 刷新地址；重复配对复用已有配置", { skip: process.platform === "win32" }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "cr-tailscale-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  const paths: string[] = [];
+  const tcpPaths: string[] = [];
   const server = createServer((req, res) => {
-    paths.push(`${req.method} ${req.url}`);
-    res.writeHead(req.headers.authorization === "Bearer test-token" ? 200 : 401);
+    tcpPaths.push(`${req.method} ${req.url}`);
+    res.writeHead(req.url === "/api/health" && req.headers.authorization === "Bearer test-token" ? 200 : 404);
     res.end(JSON.stringify({ ok: true }));
   }).listen(0, "127.0.0.1");
   t.after(() => server.close());
@@ -59,11 +59,23 @@ if (args[0] === "status") {
     else process.env.PATH = originalPath;
   });
 
-  const ctx = makeContext(loadCliEnv({ env: {}, install: { mode: "repo", root: dir } }));
+  const socketPath = join(dir, "admin.sock");
+  const ctx = makeContext(loadCliEnv({ env: { ADMIN_SOCKET_PATH: socketPath }, install: { mode: "repo", root: dir } }));
+  const refreshed: Array<string | undefined> = [];
+  const adminServer = createServer((req, res) => {
+    if (req.method !== "POST" || req.url !== "/api/channels/refresh" || req.headers.authorization !== undefined) {
+      res.writeHead(404).end();
+      return;
+    }
+    refreshed.push(readDotenv(envFile).TAILSCALE_SERVE_URL);
+    res.end(JSON.stringify({ ok: true }));
+  }).listen(socketPath);
+  t.after(() => adminServer.close());
+  await once(adminServer, "listening");
   await configureTailscaleServe(ctx);
   await configureTailscaleServe(ctx);
   assert.equal(readDotenv(envFile).TAILSCALE_SERVE_URL, expectedBase);
-  assert.deepEqual(pairInfo(ctx)?.bases, [expectedBase]);
   assert.deepEqual(JSON.parse((await readFile(callsFile, "utf8")).trim()), ["serve", "--bg", "--https=8443", target]);
-  assert.deepEqual(paths, ["GET /api/health", "POST /api/channels/refresh", "GET /api/health", "POST /api/channels/refresh"]);
+  assert.deepEqual(tcpPaths, ["GET /api/health", "GET /api/health"]);
+  assert.deepEqual(refreshed, [expectedBase, expectedBase]);
 });

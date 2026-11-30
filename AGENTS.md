@@ -28,7 +28,7 @@ Optimize in strict order:
 
 - **Session data**: `~/.claude/projects/**/*.jsonl` is **read-only** to the daemon; writes occur only naturally via Claude Code / Agent SDK `--resume`. Never mutate JSONL history directly from the daemon.
 - **Fail-closed approvals**: Timeout, disconnect, daemon restart, or unexpected error must **deny**. Never introduce auto-approve paths.
-- **Loopback pairing guard**: `/api/pair-info` and `/api/pair-qr.svg` are local-only and double-protected by `looksProxied()` and relay connector `PAIR_PATHS` (returning `403` via any relay/proxy). Any new local-only endpoint must also be added to `PAIR_PATHS`; never trust `127.0.0.1` source address alone.
+- **Local admin listener**: `GET /api/pair-info`, `GET /api/pair-qr.svg`, `POST /api/channels/refresh`, and `POST /api/relay/reload` run only on the kernel-protected admin endpoint (`0600` Unix socket in a `0700` directory, or Windows Named Pipe with default access controls). TCP returns `404` for these paths, including on loopback. Register each new local-only path in `ADMIN_PATHS` so the relay connector's `PAIR_PATHS` also rejects it with `403`.
 - **Relay protocol**: Share framing via `@claude-remote/relay/protocol` between `packages/relay` and `packages/daemon/src/relay/connector.ts`; do not duplicate parsers.
 - **No browser client**: Root and static web paths return `404`.
 

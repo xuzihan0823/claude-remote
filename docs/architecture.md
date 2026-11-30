@@ -29,10 +29,10 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 - HTTP 和 WebSocket upgrade 继续使用 `BRIDGE_TOKEN` 鉴权。配置 `DAEMON_E2EE_PRIVATE_KEY` 后，客户端须在发送 WS 应用消息前完成 E2EE v1 握手。Mac 不开公网端口。
 - 审批和问答遇到超时、断线、daemon 重启或异常时一律拒绝。MCP elicitation 在这些情况下返回 `cancel`。
-- 配对端点 `/api/pair-info`、`/api/pair-qr.svg` 会返回 token，只允许本机访问，并且有两层保护：
-  1. daemon 判断来源是否 loopback，同时用 `looksProxied()` 检查代理特征头（`x-forwarded-*`、`forwarded`、`cf-*` 等），有就 403。原因是 cloudflared、nginx、relay connector 这类本机代理转发过来的请求，来源也是 127.0.0.1。
-  2. relay connector 对配对路径做 WHATWG 路径规范化后直接 403，不转给 daemon；其余请求一律加 `X-Forwarded-*`，即使路径判断被绕过，第 1 层也会拦住。
-- 新增仅限本机的接口时，要同时加进 connector 的 `PAIR_PATHS`。不要用"来自 127.0.0.1"做任何新的信任判断。
+- Daemon 的本机管理监听提供 `GET /api/pair-info`、`GET /api/pair-qr.svg`、`POST /api/channels/refresh` 和 `POST /api/relay/reload`。这些接口依赖操作系统访问控制，CLI 和 TUI 通过该监听读取配对信息、刷新通道和热加载 relay。
+- macOS / Linux 默认在配置文件旁的 `.data/admin.sock` 监听。目录归 daemon 用户所有且权限为 `0700`，Socket 监听后显式设为 `0600`。Windows 使用按 `.data` 路径派生的本机 Named Pipe `\\.\pipe\claude-remote-admin-<hash>`，沿用系统默认访问控制。
+- `ADMIN_SOCKET_PATH` 可在进程环境或配置文件中覆盖，进程环境优先。Unix 相对路径以配置文件所在目录为基准，自定义父目录须归运行用户所有且权限为 `0700`。路径上限含末尾 NUL，macOS 为 104 字节，Linux 为 108 字节。Daemon 持有 Socket 旁 `.lock` 文件的系统锁，只在探测连接被拒绝且文件仍为原 Socket 时清理残留。正常关闭后由 Node 移除 Socket，系统锁随进程退出自动释放。
+- TCP 对这四条路径统一返回 `404`，包括无代理头的 `127.0.0.1` 请求与携带有效 Bearer token 的请求。将 TCP 端口交给反向代理或隧道仍遵循这一边界。Relay connector 的 `PAIR_PATHS` 在路径规范化后提前返回 `403`。新增本机管理接口时加入共享的 `ADMIN_PATHS`，使 TCP 和 relay 同时拦截。
 
 ## iOS 通知
 
@@ -59,10 +59,10 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 - 设备离线时 relay 立即返回 503 `device_offline`，手机会回退到其它地址。
 - 多 relay 配置：第一项沿用 `RELAY_URL` / `RELAY_SECRET`，后续为 `_2`、`_3` 等连续编号。`loadRelaySettings` 返回数组；缺配对密钥、编号空位、规范化后地址重复或非法时拒启，错误指出编号。`RELAY_ENABLED=off` 时返回空数组。
 - daemon 用 `RelayManager` 管理这些 connector：各自退避、重连和发送心跳，单台失败不影响其他连接。不改变 relay 服务端或隧道协议。
-- 运行中改 relay 配置不必重启 daemon：`cr relay add/remove/on/off` 写完文件后调用仅本机的 `POST /api/relay/reload`，daemon 重读配置文件里的 `RELAY_*`，按地址 diff 增删 connector。参数（地址、密钥、设备身份）完全没变的连接原样保留，所以活跃轮次和手机连接都不受影响；成功后向所有 WS 连接广播 `{"type":"channels"}`。旧 daemon 没有这个接口时 cr 退回重启；端口、token、通知等进程级配置仍要重启。
+- 运行中改 relay 配置不必重启 daemon。`cr relay add/remove/on/off` 写完文件后通过管理 Socket 调用 `POST /api/relay/reload`。Daemon 重读配置文件里的 `RELAY_*` 并按地址增删 connector，复用参数（地址、密钥、设备身份）相同的连接。成功后向在线客户端广播 `{"type":"channels"}`，已启用 E2EE 的连接通过加密应用帧接收。旧 daemon 缺少管理 Socket 时，CLI 沿用既有的重启流程。端口、token、通知等进程级配置仍需要重启。
 - 所有 relay 共用 `RELAY_DEVICE_ID` / `RELAY_DEVICE_KEY`。`add` 追加地址或更新已有地址的密钥；`remove <地址>` 重排编号并保留设备身份；`remove --all` 清除身份。每台 relay 都会收到 relay 设备密钥，并能看到转发的 token、HTTP 内容和未加密的 WS 载荷，因此仅适用于自己控制的服务器。
 - 配对码和 `GET /api/connect-info` 都在直连地址后追加所有已启用的 relay 地址，暂时故障的 relay 也保留。`connect-info` 返回 `{ bases: string[], relays: RelayStatus[], daemonId: string }`。未启用时 `relays` 为空，状态只含 `state`、`base`、`since` 和可选 `error`。
-- `cr pair --tailscale` 写入私有 HTTPS Serve 地址，配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。CLI 通过仅本机可用的 `POST /api/channels/refresh` 通知在线手机同步地址。
+- `cr pair --tailscale` 写入私有 HTTPS Serve 地址，配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。CLI 通过管理 Socket 调用 `POST /api/channels/refresh`，通知在线手机同步地址。
 - `daemonId` 是用于多端配对设备去重的安装标识。daemon 启动或 `cr setup` 首次需要时生成随机 UUID，保存在配置文件同目录的 `.data/DAEMON_ID`。进程环境或配置文件可显式设置 `DAEMON_ID`，有效值统一为小写。标识与 token、relay 密钥、主机名和通道地址独立，重启及 token 轮换后保持稳定。
 - `GET /api/health` 和 `GET /api/connect-info` 鉴权后返回 `daemonId`。本机 `GET /api/pair-info` 和配对 URI 发布同一个值。URI 保留 `v=1` 并追加 `&daemonId=<uuid>`，旧客户端可忽略这个参数。
 
@@ -83,7 +83,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 ## 会话运行接口契约
 
-以下路径相对 daemon base，经过 relay 时 base 包含 `/d/<deviceId>`。HTTP 使用 `Authorization: Bearer <token>`，WS 为 `/ws?token=<token>`。除配对接口外，未鉴权返回 `401 {"error":"unauthorized"}`。JSON 请求体上限 1 MiB，超出返回 413 `payload_too_large`。坏 JSON、null 或标量返回 400 `invalid_json`。客户端使用 JSON 对象传参，允许省略正文的写入接口会在其契约中注明。错误响应使用 `{ "error": "<code>" }`，必要时附加状态字段。
+以下路径相对 daemon 的业务 TCP base，经过 relay 时 base 包含 `/d/<deviceId>`。HTTP 使用 `Authorization: Bearer <token>`，WS 为 `/ws?token=<token>`。业务 HTTP 接口未鉴权返回 `401 {"error":"unauthorized"}`。JSON 请求体上限 1 MiB，超出返回 413 `payload_too_large`。坏 JSON、null 或标量返回 400 `invalid_json`。客户端使用 JSON 对象传参，允许省略正文的写入接口会在其契约中注明。错误响应使用 `{ "error": "<code>" }`，必要时附加状态字段。
 
 ### 新建会话：`POST /api/sessions`
 

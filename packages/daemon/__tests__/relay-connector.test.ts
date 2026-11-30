@@ -20,7 +20,7 @@ import type { E2eeReady } from "@claude-remote/relay/e2ee";
 import { deriveDeviceId, generateDeviceKey } from "@claude-remote/relay/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
-import type { DaemonConfig, RelaySettings } from "../src/config.js";
+import { resolveAdminSocketPath, type DaemonConfig, type RelaySettings } from "../src/config.js";
 import { generateE2eeKeyPair } from "../src/e2ee-session.js";
 import { looksProxied, pairPayload } from "../src/pair.js";
 import { RelayConnector, forwardHeaders, type ConnectorTimings } from "../src/relay/connector.js";
@@ -32,6 +32,7 @@ import { PushDevices } from "../src/run/push-devices.js";
 import { DaemonServer } from "../src/server.js";
 import { ActivityTracker } from "../src/watch/activity.js";
 import { SessionWatcher } from "../src/watch/watcher.js";
+import { adminRequest } from "./fixtures/admin-request.js";
 import { beginE2ee } from "./fixtures/e2ee-client.js";
 
 const TOKEN = "relay-it-token";
@@ -45,6 +46,7 @@ const FAST: Partial<ConnectorTimings> = { backoffMinMs: 40, backoffMaxMs: 200, a
 interface Daemon {
   server: DaemonServer;
   port: number;
+  adminSocketPath: string;
   projectsDir: string;
   uploadsDir: string;
   dispose(): Promise<void>;
@@ -61,6 +63,8 @@ async function startDaemon(
     daemonId: "aaaaaaaa-2222-4333-8444-555555555555",
     host: "127.0.0.1",
     port: 0,
+    dataDir: join(root, ".data"),
+    adminSocketPath: resolveAdminSocketPath(join(root, ".env")),
     projectsDir,
     uploadsDir: join(root, "uploads"),
     cooldownMs: 120_000,
@@ -96,6 +100,7 @@ async function startDaemon(
   return {
     server,
     port: server.address().port,
+    adminSocketPath: config.adminSocketPath,
     projectsDir,
     uploadsDir: config.uploadsDir,
     dispose: async () => {
@@ -317,20 +322,21 @@ test("connect-info 与 pairInfo：relay base 排在直连地址之后", async ()
   assert.equal(daemon.server.pairInfo.bases.at(-1), phoneBase);
 });
 
-test("配对端点经 relay 一律 403（含 ./ 变体），本机直连仍可用", async () => {
-  for (const path of ["/api/pair-info", "/api/pair-qr.svg", "/api/pair-info?x=1", "/api/./pair-info", "/api/%2e/pair-qr.svg"]) {
-    const res = await request(`${phoneBase}${path}`, { headers: bearer });
+test("本机管理端点经 relay 一律 403（含 ./ 变体），管理 Socket 可配对", async () => {
+  for (const [method, path] of [
+    ["GET", "/api/pair-info"], ["GET", "/api/pair-qr.svg"], ["GET", "/api/pair-info?x=1"],
+    ["GET", "/api/./pair-info"], ["GET", "/api/%2e/pair-qr.svg"],
+    ["POST", "/api/channels/refresh"], ["POST", "/api/relay/reload"],
+  ] as const) {
+    const res = await request(`${phoneBase}${path}`, { method, headers: bearer });
     assert.equal(res.status, 403, path);
     assert.deepEqual(json(res), { error: "loopback_only" }, path);
     // connector 自己回的 403 不带 daemon /api/* 的 CORS 头：证明请求没有进 daemon
     assert.equal(res.headers["access-control-allow-origin"], undefined, path);
     assert.equal(res.body.toString().includes(TOKEN), false);
   }
-  const direct = await request(`http://127.0.0.1:${daemon.port}/api/pair-info`);
+  const direct = await adminRequest(daemon.adminSocketPath, "/api/pair-info");
   assert.equal(direct.status, 200);
-  const refresh = await request(`${phoneBase}/api/channels/refresh`, { method: "POST", headers: bearer });
-  assert.equal(refresh.status, 403);
-  assert.equal(refresh.headers["access-control-allow-origin"], undefined);
 });
 
 test("回放请求带转发头：Host 改本机，X-Forwarded-* 覆盖手机伪造值，触发 looksProxied", () => {
@@ -625,7 +631,7 @@ test("多个 relay 同时转发，第二台故障不影响第一台；配对与�
       assert.deepEqual(info.relays.map((item) => item.base), bases);
       assert.ok(info.relays.every((item) => item.state === "connected"));
     }
-    const pair = await request(`http://127.0.0.1:${ownDaemon.port}/api/pair-info`);
+    const pair = await adminRequest(ownDaemon.adminSocketPath, "/api/pair-info");
     assert.deepEqual((json(pair).bases as string[]).slice(-2), bases);
     const payload = pairPayload(ownDaemon.server.pairInfo);
     assert.ok(bases.every((base) => payload.includes(encodeURIComponent(base))));

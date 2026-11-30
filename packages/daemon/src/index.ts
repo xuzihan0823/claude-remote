@@ -4,7 +4,7 @@
 //   SessionWatcher --write--> ActivityTracker --change--> WS status 帧
 //   TurnRunner --gate--> ActivityTracker（一行适配，见 reports/04-run.md）
 //   TurnRunner --permissions--> ApprovalBridge --onEvent--> WS approval 帧 + 通知
-//   DaemonServer 持有全部只读/驱动入口（HTTP + WS）
+//   DaemonServer 分别监听业务 TCP（HTTP + WS）和本机管理 Socket
 
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -48,12 +48,15 @@ function probeClaudeCliVersion(onResult: (version: string) => void): void {
  * 文件里没有 RELAY_* 就表示 relay 被删光了，不残留进程环境里的旧值。
  */
 function readRelaySettings(envFile: string | undefined): RelaySettings[] {
-  if (envFile === undefined) return loadRelaySettings(process.env);
+  const file = envFile ?? ".env";
   let parsed: NodeJS.ProcessEnv;
   try {
-    parsed = parseEnv(readFileSync(envFile, "utf8"));
+    parsed = parseEnv(readFileSync(file, "utf8"));
   } catch (error) {
-    throw new ConfigError(`无法读取配置文件 ${envFile}：${(error as Error).message}`);
+    if (envFile === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") {
+      return loadRelaySettings(process.env);
+    }
+    throw new ConfigError(`无法读取配置文件 ${file}：${(error as Error).message}`);
   }
   const env: NodeJS.ProcessEnv = { ...process.env };
   for (const key of Object.keys(env)) if (key.startsWith("RELAY_")) delete env[key];
@@ -67,7 +70,7 @@ function readRelaySettings(envFile: string | undefined): RelaySettings[] {
 async function main(): Promise<void> {
   // 配置文件：npm 安装形态由 launchd 传 CLAUDE_REMOTE_ENV_FILE（~/.claude-remote/config.env）；源码运行读 cwd 的 .env。
   // loadEnvFile 不覆盖已有环境变量，所以进程环境优先。
-  const envFile = process.env.CLAUDE_REMOTE_ENV_FILE?.trim();
+  const envFile = process.env.CLAUDE_REMOTE_ENV_FILE?.trim() || undefined;
   try {
     if (envFile) process.loadEnvFile(envFile);
     else process.loadEnvFile();
@@ -145,10 +148,11 @@ async function main(): Promise<void> {
     reloadRelays: () => relays.reload(readRelaySettings(envFile)),
   });
 
+  await relays.reload(config.relays);
   await server.listen();
   const { host, port } = server.address();
   console.log(`${pkg.name} ${pkg.version} listening on http://${host}:${port} (projects: ${config.projectsDir})`);
-  await relays.reload(config.relays);
+  console.log(`local admin socket: ${config.adminSocketPath}`);
   relays.start({ host, port });
   if (config.relays.length === 0) console.log("relay: 未启用");
   for (const settings of config.relays) console.log(`relay: 已启用，正在连接（手机地址 ${relayBase(settings)}）`);

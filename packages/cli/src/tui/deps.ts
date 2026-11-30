@@ -5,7 +5,6 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import type { Api, EventStream, ServerFrame, SessionSummary } from "../api.js";
 import {
   autostartEnabled,
-  pairInfo,
   runContextRelay,
   snapshot,
   terminalQr,
@@ -96,8 +95,8 @@ export function realDeps(ctx: Context): TuiDeps {
         },
     relay: (args, out, signal) => runContextRelay(ctx, args, out, signal),
     pair: async () => {
-      const info = pairInfo(ctx);
-      if (info === undefined || info.bases.length === 0) return undefined;
+      const info = await ctx.admin.pairInfo();
+      if (info.bases.length === 0) return undefined;
       return { qr: await terminalQr(info), bases: info.bases };
     },
     readLogTail: (n) => readTailLines(ctx.env.logFile, n),
