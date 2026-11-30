@@ -27,9 +27,10 @@ import type { DaemonConfig } from "./config.js";
 import { loadNativeAttachments } from "./native-media.js";
 import { isLoopbackAddress, looksProxied, pairBases, pairPayload, type PairInfo } from "./pair.js";
 import { isKnownModel, readModelCatalog, type ModelCatalog } from "./model-config.js";
-import { FileAccessError, IMAGE_FILE_LIMIT_BYTES, SESSION_FILE_LIMIT_BYTES, fileMeta, fileTypeOf, openRequestedFile, parseRange, type SessionFile } from "./session-file-access.js";
+import { FileAccessError, IMAGE_FILE_LIMIT_BYTES, SESSION_FILE_LIMIT_BYTES, fileMeta, fileTypeOf, listWorkspaceFiles, openRequestedFile, parseRange, type SessionFile } from "./session-file-access.js";
 import { sdkSessionOperations, type SessionOperations } from "./session-operations.js";
 import { isSafeSessionId, isUuid, readSessionCwd, resolveSessionFile } from "./session-files.js";
+import { readStaticExtensions, type StaticExtensionPaths } from "./static-extensions.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
 import { approvalLink, NotIdleError, sessionLink, RunRequestError, type ApprovalBridge, type ApprovalEvent, type Notifier, type TurnHandle, type TurnRunner } from "./run/index.js";
@@ -80,6 +81,7 @@ export interface DaemonServerOptions {
   /** 测试/嵌入方可注入；默认每次请求重新读取 Mac 设置，以反映即时切换。 */
   modelCatalog?: () => Promise<ModelCatalog>;
   effortOptions?: (cwd: string, model?: string) => Promise<EffortOptions>;
+  staticExtensionPaths?: StaticExtensionPaths;
   tailscaleServeUrl?: () => string | undefined;
   /** relay connector 只读状态；缺省视为未启用。 */
   relayStatuses?: () => RelayStatus[];
@@ -387,8 +389,26 @@ export class DaemonServer {
       return;
     }
 
+    if (method === "GET" && (path === "/api/workspace" || path === "/api/files/list")) {
+      const cwd = url.searchParams.get("cwd")?.trim();
+      if (!cwd || !isAbsolute(cwd) || cwd.includes("\0")) { this.#json(res, 400, { error: "invalid_cwd" }); return; }
+      if (!await this.#validateKnownCwd(res, cwd)) return;
+      if (path === "/api/workspace") await this.#handleWorkspace(res, cwd);
+      else await this.#handleListWorkspaceFiles(res, url, cwd);
+      return;
+    }
+
     // Match the raw path so URL dot-segment normalization cannot hide an unsafe ID.
     const rawPath = req.url?.split("?", 1)[0] ?? "";
+    const fileList = /^\/api\/sessions\/([^/]+)\/files\/list$/.exec(rawPath);
+    if (method === "GET" && fileList) {
+      const sessionId = decodePathSegment(fileList[1]).toLowerCase();
+      if (!isUuid(sessionId)) { this.#json(res, 400, { error: "invalid_session_id" }); return; }
+      const cwd = await this.#sessionCwd(res, sessionId, "");
+      if (cwd !== undefined) await this.#handleListWorkspaceFiles(res, url, cwd);
+      return;
+    }
+
     const editMatch = method === "PATCH" ? /^\/api\/sessions\/([^/]+)$/.exec(rawPath)
       : method === "POST" ? /^\/api\/sessions\/([^/]+)\/fork$/.exec(rawPath) : null;
     if (editMatch !== null) {
@@ -437,7 +457,8 @@ export class DaemonServer {
         return;
       }
       if (method === "GET" && operation === "workspace") {
-        await this.#handleWorkspace(res, sessionId);
+        const file = await this.#p1SessionFile(res, sessionId);
+        if (file) await this.#handleWorkspace(res, await readSessionCwd(file), sessionId);
         return;
       }
       if (method === "GET" && (operation === "state" || operation === "context" || operation === "usage")) {
@@ -673,6 +694,12 @@ export class DaemonServer {
     return new Set([...sessions.map((session) => session.cwd).filter((cwd) => cwd !== ""), homedir()]);
   }
 
+  async #validateKnownCwd(res: ServerResponse, cwd: string): Promise<boolean> {
+    if ((await this.#knownCwds()).has(cwd)) return true;
+    this.#json(res, 400, { error: "unknown_cwd" });
+    return false;
+  }
+
   async #validateModel(
     res: ServerResponse,
     value: unknown,
@@ -710,7 +737,7 @@ export class DaemonServer {
       cwd = sessionCwd;
     } else {
       cwd = url.searchParams.get("cwd")?.trim() || homedir();
-      if (!(await this.#knownCwds()).has(cwd)) { this.#json(res, 400, { error: "unknown_cwd" }); return; }
+      if (!await this.#validateKnownCwd(res, cwd)) return;
     }
     const model = await this.#validateModel(res, url.searchParams.get("model") ?? undefined);
     if (model === false) return;
@@ -727,11 +754,11 @@ export class DaemonServer {
     }
   }
 
-  async #sessionCwd(res: ServerResponse, sessionId: string): Promise<string | undefined> {
+  async #sessionCwd(res: ServerResponse, sessionId: string, fallback = homedir()): Promise<string | undefined> {
     const active = this.#options.runner.activeCwd(sessionId);
     if (active !== undefined) return active;
     const file = await this.#p1SessionFile(res, sessionId);
-    if (file !== undefined) return (await readSessionCwd(file)) || homedir();
+    if (file !== undefined) return (await readSessionCwd(file)) || fallback;
   }
 
   async #handleCommands(res: ServerResponse, url: URL): Promise<void> {
@@ -742,7 +769,7 @@ export class DaemonServer {
     let cwd: string;
     if (sessionId === null) {
       cwd = cwdParam?.trim() || homedir();
-      if (!(await this.#knownCwds()).has(cwd)) { this.#json(res, 400, { error: "unknown_cwd" }); return; }
+      if (!await this.#validateKnownCwd(res, cwd)) return;
     } else {
       if (!isUuid(sessionId)) { this.#json(res, 400, { error: "invalid_session_id" }); return; }
       const sessionCwd = await this.#sessionCwd(res, sessionId);
@@ -990,6 +1017,14 @@ export class DaemonServer {
       if (this.#rejectClosing(res)) return;
     }
     if (!action || res.destroyed) return;
+    if (action.type === "read" && runner.activeRunId(sessionId) === undefined) {
+      const cwd = await this.#sessionCwd(res, sessionId);
+      if (cwd === undefined || res.destroyed) return;
+      const snapshot = current() ? await readStaticExtensions(cwd, this.#options.staticExtensionPaths) : undefined;
+      if (res.destroyed) return;
+      this.#json(res, 200, snapshot && current() ? snapshot : { status: "unavailable", reason: "session_changed" });
+      return;
+    }
     const changed = () => terminal() ? "terminal_driving" as const : current() ? undefined : "session_changed" as const;
     const before = changed();
     const result = before ? { status: "unavailable" as const, reason: before } : await runner.extensions(sessionId, action, expectedRun);
@@ -1001,10 +1036,18 @@ export class DaemonServer {
     this.#json(res, status, { error });
   }
 
-  async #handleWorkspace(res: ServerResponse, sessionId: string): Promise<void> {
-    const file = await this.#p1SessionFile(res, sessionId);
-    if (!file) return;
-    const cwd = await readSessionCwd(file);
+  async #handleListWorkspaceFiles(res: ServerResponse, url: URL, cwd: string): Promise<void> {
+    if (this.#rejectClosing(res)) return;
+    try {
+      const listing = await listWorkspaceFiles(cwd, url.searchParams.get("path"));
+      if (!res.destroyed) this.#json(res, 200, listing);
+    } catch (error) {
+      if (!(error instanceof FileAccessError)) throw error;
+      if (!res.destroyed) this.#json(res, error.status, { error: error.code });
+    }
+  }
+
+  async #handleWorkspace(res: ServerResponse, cwd: string, sessionId?: string): Promise<void> {
     if (this.#rejectClosing(res)) return;
     if (!isAbsolute(cwd) || cwd.includes("\0")) { this.#json(res, 503, { error: "workspace_unavailable" }); return; }
     const controller = new AbortController();
@@ -1012,13 +1055,18 @@ export class DaemonServer {
     res.once("close", disconnect);
     if (res.destroyed) disconnect();
     try {
-      const [git, mcp] = await Promise.all([
-        readGitWorkspace(cwd, controller.signal),
-        this.#options.runner.mcpOverview(sessionId),
-      ]);
+      const gitRequest = readGitWorkspace(cwd, controller.signal, sessionId !== undefined);
+      const [git, extensions] = await Promise.all([gitRequest, sessionId === undefined
+        ? readStaticExtensions(cwd, this.#options.staticExtensionPaths).then((extensions) => ({ extensions }))
+        : this.#options.runner.mcpOverview(sessionId).then((mcp) => ({ mcp }))]);
       if (res.destroyed) return;
-      if (git) this.#json(res, 200, { git, mcp });
-      else this.#json(res, 503, { error: "workspace_unavailable" });
+      if (!git) { this.#json(res, 503, { error: "workspace_unavailable" }); return; }
+      if (sessionId === undefined && git.isGitRepo) {
+        const { diff, ...summary } = git;
+        this.#json(res, 200, { git: summary, ...extensions });
+      } else {
+        this.#json(res, 200, { git, ...extensions });
+      }
     } finally {
       res.off("close", disconnect);
     }
@@ -1166,10 +1214,7 @@ export class DaemonServer {
     const draft = this.#messageDraft(res, body);
     if (!draft) return;
     const cwd = cwdValue.trim();
-    if (!(await this.#knownCwds()).has(cwd)) {
-      this.#json(res, 400, { error: "unknown_cwd" });
-      return;
-    }
+    if (!await this.#validateKnownCwd(res, cwd)) return;
     const model = await this.#validateModel(res, modelValue);
     if (model === false) return;
     const permissionMode = this.#validatePermissionMode(res, permModeValue);

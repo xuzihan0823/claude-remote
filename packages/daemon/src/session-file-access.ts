@@ -4,18 +4,20 @@
 // 相对路径按会话工作目录解析，工作目录取不到时不回退到后台进程目录。
 
 import { constants, type Stats } from "node:fs";
-import { open, realpath, stat, type FileHandle } from "node:fs/promises";
-import { basename, extname, isAbsolute, resolve, sep } from "node:path";
+import { lstat, open, readdir, readlink, realpath, stat, type FileHandle } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 
 export const IMAGE_FILE_LIMIT_BYTES = 25 * 1024 * 1024;
 export const SESSION_FILE_LIMIT_BYTES = 64 * 1024 * 1024;
 
 export type PreviewKind = "html" | "image" | "text" | "markdown" | "pdf" | "none";
-export type FileAccessErrorCode = "invalid_path" | "sensitive_file" | "file_not_found" | "payload_too_large" | "unsupported_media_type";
+export type FileAccessErrorCode = "invalid_path" | "sensitive_file" | "path_outside_workspace" | "file_not_found" |
+  "payload_too_large" | "unsupported_media_type";
 
 const ERROR_STATUS: Record<FileAccessErrorCode, number> = {
   invalid_path: 400,
   sensitive_file: 403,
+  path_outside_workspace: 403,
   file_not_found: 404,
   payload_too_large: 413,
   unsupported_media_type: 415,
@@ -90,6 +92,106 @@ export async function openRequestedFile(
     if (error instanceof FileAccessError) throw error;
     throw new FileAccessError("file_not_found");
   }
+}
+
+const WORKSPACE_LIST_LIMIT = 500;
+const INVALID_LIST_PATH = /[\\\p{Cc}]|^[a-z]:/iu;
+const PRIVATE_CLAUDE_CONFIG = /(?:^|[\\/])(?:\.claude\.json|\.mcp\.json|\.credentials\.json|\.claude[\\/]settings(?:\.local)?\.json|\.claude[\\/]plugins[\\/]installed_plugins\.json)(?:[\\/]|$)/i;
+
+function isSensitiveWorkspacePath(path: string): boolean {
+  return isSensitivePath(path) || PRIVATE_CLAUDE_CONFIG.test(path);
+}
+
+function workspacePrefix(root: string): string {
+  return root.endsWith(sep) ? root : root + sep;
+}
+
+function checkWorkspacePath(root: string, path: string): void {
+  if (path !== root && !path.startsWith(workspacePrefix(root))) throw new FileAccessError("path_outside_workspace");
+  if (isSensitiveWorkspacePath(path)) throw new FileAccessError("sensitive_file");
+}
+
+interface WorkspaceRoot {
+  real: string;
+  selected: string;
+}
+
+/** Check each link hop before following it, including links that eventually return into the root. */
+async function resolveWorkspaceEntry(workspace: WorkspaceRoot, from: string, segments: string[]): Promise<SessionFile> {
+  const root = workspace.real;
+  let path = from;
+  let links = 0;
+  let stats: Stats | undefined;
+  try {
+    while (segments.length > 0) {
+      const [segment, ...rest] = segments;
+      segments = rest;
+      if (!segment || segment === ".") continue;
+      path = segment === ".." ? dirname(path) : join(path, segment);
+      checkWorkspacePath(root, path);
+      stats = await lstat(path);
+      if (stats.isSymbolicLink()) {
+        if (++links > 40) throw new FileAccessError("file_not_found");
+        let target = await readlink(path);
+        path = dirname(path);
+        if (isAbsolute(target)) {
+          const anchor = [root, workspace.selected].find((candidate) =>
+            target === candidate || target.startsWith(workspacePrefix(candidate)));
+          if (anchor === undefined) throw new FileAccessError("path_outside_workspace");
+          target = target.slice(workspacePrefix(anchor).length);
+          path = root;
+        }
+        const separator = sep === "\\" ? /[/\\]/ : "/";
+        segments = [...target.split(separator), ...segments];
+        stats = undefined;
+      } else if (segments.length > 0 && !stats.isDirectory()) {
+        throw new FileAccessError("file_not_found");
+      }
+    }
+    stats ??= await lstat(path);
+    const canonical = await realpath(path);
+    checkWorkspacePath(root, canonical);
+    if (canonical !== path || (!stats.isDirectory() && !stats.isFile())) throw new FileAccessError("file_not_found");
+    return { path, stats };
+  } catch (error) {
+    if (error instanceof FileAccessError) throw error;
+    throw new FileAccessError("file_not_found");
+  }
+}
+
+export async function listWorkspaceFiles(cwd: string, requested: string | null) {
+  const input = requested ?? "";
+  const segments = input.split("/");
+  if (!isAbsolute(cwd) || cwd.includes("\0") || input.startsWith("/") ||
+    INVALID_LIST_PATH.test(input) || segments.includes("..")) {
+    throw new FileAccessError("invalid_path");
+  }
+  const parts = segments.filter((segment) => segment !== "" && segment !== ".");
+  if (isSensitiveWorkspacePath(cwd) || isSensitiveWorkspacePath(parts.join(sep))) throw new FileAccessError("sensitive_file");
+  const root = await realpath(cwd).catch(() => { throw new FileAccessError("file_not_found"); });
+  const workspace = { real: root, selected: cwd === resolve(cwd) ? cwd : root };
+  checkWorkspacePath(root, root);
+  const directory = await resolveWorkspaceEntry(workspace, root, parts);
+  if (!directory.stats.isDirectory()) throw new FileAccessError("file_not_found");
+  const names = await readdir(directory.path).catch(() => { throw new FileAccessError("file_not_found"); });
+  const entries: Array<{ name: string; path: string; type: "directory" | "file" }> = [];
+  for (const name of names) {
+    if (INVALID_LIST_PATH.test(name) || isSensitiveWorkspacePath(join(directory.path, name))) continue;
+    // Resolve from the checked directory so a changed link never supplies outside entries.
+    const entry = await resolveWorkspaceEntry(workspace, directory.path, [name]).catch(() => undefined);
+    if (entry) entries.push({
+      name,
+      path: [...parts, name].join("/"),
+      type: entry.stats.isDirectory() ? "directory" : "file",
+    });
+  }
+  const current = await resolveWorkspaceEntry(workspace, root, parts);
+  const currentRoot = await realpath(cwd).catch(() => undefined);
+  if (current.path !== directory.path || current.stats.dev !== directory.stats.dev ||
+    current.stats.ino !== directory.stats.ino || currentRoot !== root) throw new FileAccessError("file_not_found");
+  entries.sort((a, b) => a.type !== b.type ? (a.type === "directory" ? -1 : 1)
+    : a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+  return { path: parts.join("/"), entries: entries.slice(0, WORKSPACE_LIST_LIMIT), truncated: entries.length > WORKSPACE_LIST_LIMIT };
 }
 
 const TEXT_MIME = "text/plain; charset=utf-8";

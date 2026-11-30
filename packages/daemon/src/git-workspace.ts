@@ -48,7 +48,7 @@ function git(cwd: string, args: string[], signal: AbortSignal, maxBuffer = MAX_S
   });
 }
 
-export async function readGitWorkspace(cwd: string, clientSignal: AbortSignal): Promise<GitWorkspace | undefined> {
+export async function readGitWorkspace(cwd: string, clientSignal: AbortSignal, includeDiff = true): Promise<GitWorkspace | undefined> {
   const signal = AbortSignal.any([clientSignal, AbortSignal.timeout(3_000)]);
   const location = await git(cwd, ["rev-parse", "--show-toplevel"], signal);
   if (location.state === "not_repo") return NOT_A_REPO;
@@ -103,10 +103,10 @@ export async function readGitWorkspace(cwd: string, clientSignal: AbortSignal): 
   if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head)) return undefined;
   const diffFlags = [...flags, "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", "--submodule=short"];
   const [patch, stats] = await Promise.all([
-    git(root, [...diffFlags, "--patch", head, "--", ...paths], signal, MAX_DIFF_BYTES),
+    includeDiff ? git(root, [...diffFlags, "--patch", head, "--", ...paths], signal, MAX_DIFF_BYTES) : undefined,
     git(root, [...diffFlags, "--numstat", "-z", head, "--", ...paths], signal),
   ]);
-  if (patch.state !== "ok" && patch.state !== "limit") return undefined;
+  if (patch && patch.state !== "ok" && patch.state !== "limit") return undefined;
   if (stats.state === "ok") {
     const byPath = new Map(files.map((file) => [file.path, file]));
     for (const line of stats.output.toString("utf8").split("\0")) {
@@ -118,6 +118,6 @@ export async function readGitWorkspace(cwd: string, clientSignal: AbortSignal): 
       }
     }
   }
-  return { ...base, diff: new StringDecoder("utf8").write(patch.output.subarray(0, MAX_DIFF_BYTES)),
-    truncated: truncated || patch.state === "limit" || patch.output.length > MAX_DIFF_BYTES };
+  return { ...base, diff: patch ? new StringDecoder("utf8").write(patch.output.subarray(0, MAX_DIFF_BYTES)) : "",
+    truncated: truncated || (patch !== undefined && (patch.state === "limit" || patch.output.length > MAX_DIFF_BYTES)) };
 }
