@@ -13,6 +13,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 export const DAEMON_LABEL = "com.claude-remote.daemon";
 
@@ -158,7 +159,7 @@ export interface LaunchdOptions {
   exec?: Exec;
   home?: string;
   uid?: number;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 export class Launchd {
@@ -166,7 +167,7 @@ export class Launchd {
   readonly #opts: LaunchdOptions;
   readonly #exec: Exec;
   readonly #domain: string;
-  readonly #sleep: (ms: number) => Promise<void>;
+  readonly #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
 
   constructor(opts: LaunchdOptions) {
     this.#opts = opts;
@@ -174,7 +175,7 @@ export class Launchd {
     const home = opts.home ?? homedir();
     this.plistPath = join(home, "Library", "LaunchAgents", `${DAEMON_LABEL}.plist`);
     this.#domain = `gui/${opts.uid ?? process.getuid?.() ?? 501}`;
-    this.#sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.#sleep = opts.sleep ?? ((ms, signal) => delay(ms, undefined, signal ? { signal } : {}));
   }
 
   get target(): string {
@@ -216,31 +217,36 @@ export class Launchd {
     return true;
   }
 
-  async #bootout(): Promise<void> {
+  async #bootout(signal?: AbortSignal): Promise<void> {
     if (!this.isLoaded()) return;
     this.#try("launchctl", ["bootout", this.target]);
     // bootout 是异步的，等它真正卸载，避免紧接着 bootstrap 报 "service already loaded"
-    for (let i = 0; i < 50 && this.isLoaded(); i += 1) await this.#sleep(200);
+    for (let i = 0; i < 50 && this.isLoaded(); i += 1) await this.#sleep(200, signal);
   }
 
   /** 安装/启动。plist 有变化时先卸载再加载，让新配置生效。 */
-  async up(): Promise<{ changed: boolean; alreadyRunning: boolean }> {
+  async up(signal?: AbortSignal): Promise<{ changed: boolean; alreadyRunning: boolean }> {
+    signal?.throwIfAborted();
     const changed = this.writePlist();
     this.#try("launchctl", ["enable", this.target]);
     if (this.isLoaded() && !changed) return { changed, alreadyRunning: true };
-    await this.#bootout();
+    await this.#bootout(signal);
+    signal?.throwIfAborted();
     this.#exec("launchctl", ["bootstrap", this.#domain, this.plistPath]);
     return { changed, alreadyRunning: false };
   }
 
-  async down(): Promise<void> {
-    await this.#bootout();
+  async down(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    await this.#bootout(signal);
+    signal?.throwIfAborted();
     this.#try("launchctl", ["disable", this.target]);
   }
 
-  async restart(): Promise<void> {
+  async restart(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     if (!this.isLoaded()) {
-      await this.up();
+      await this.up(signal);
       return;
     }
     this.#exec("launchctl", ["kickstart", "-k", this.target]);

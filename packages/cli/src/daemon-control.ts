@@ -4,6 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { loadRelaySettings, relayBase } from "@claude-remote/daemon/config";
 import { isLoopbackAddress, pairBases, pairPayload, readTailscaleServeUrl, type PairInfo } from "@claude-remote/daemon/pair";
@@ -29,7 +30,7 @@ export function autostartEnabled(env: CliEnv): boolean {
 }
 
 // 同一个 cr 进程里 ctx 会因 reload 重建，但子进程归属必须延续：按 pidFile 复用实例
-const attachedByPidFile = new Map<string, AttachedDaemon>();
+const attachedByPidFile = new Map<string, { daemon: AttachedDaemon; target: { baseUrl: string; program: () => LaunchProgram } }>();
 
 export function makeContext(env: CliEnv): Context {
   const program = (): LaunchProgram => {
@@ -48,21 +49,26 @@ export function makeContext(env: CliEnv): Context {
     return launch;
   };
   const pidFile = join(env.logDir, "daemon.pid");
-  let attached = attachedByPidFile.get(pidFile);
-  if (attached === undefined) {
-    attached = new AttachedDaemon({
-      program,
+  let entry = attachedByPidFile.get(pidFile);
+  if (entry === undefined) {
+    const target = { baseUrl: env.baseUrl, program };
+    const daemon = new AttachedDaemon({
+      program: () => target.program(),
       logFile: env.logFile,
       pidFile,
-      healthy: () => probeHealth(env.baseUrl),
-      waitHealthy: () => waitHealthyUrl(env.baseUrl),
+      healthy: (signal) => probeHealth(target.baseUrl, signal),
+      waitHealthy: () => waitHealthyUrl(target.baseUrl),
     });
-    attachedByPidFile.set(pidFile, attached);
+    entry = { daemon, target };
+    attachedByPidFile.set(pidFile, entry);
+  } else {
+    entry.target.baseUrl = env.baseUrl;
+    entry.target.program = program;
   }
   return {
     env,
     launchd: new Launchd({ logFile: env.logFile, program }),
-    attached,
+    attached: entry.daemon,
     api: env.token === undefined ? undefined : new Api(env.baseUrl, env.token),
     admin: new AdminApi(env.adminSocketPath),
   };
@@ -91,11 +97,13 @@ export async function ensureDaemon(ctx: Context): Promise<string | undefined> {
   return note;
 }
 
-async function probeHealth(baseUrl: string): Promise<boolean> {
+async function probeHealth(baseUrl: string, signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await fetch(`${baseUrl}/api/health`, { signal: AbortSignal.timeout(1000) });
+    const timeout = AbortSignal.timeout(1000);
+    const res = await fetch(`${baseUrl}/api/health`, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     return res.status === 200 || res.status === 401;
   } catch {
+    signal?.throwIfAborted();
     return false;
   }
 }
@@ -134,25 +142,33 @@ export interface DaemonSnapshot {
   version?: string;
   claudeCliVersion?: string;
   uptimeMs?: number;
+  hosting?: "launchd" | "attached" | "external";
   sessions: SessionSummary[];
+  totalSessions?: number;
   pending: ApprovalCard[];
   /** daemon 报告的候选地址与 relay 状态（旧 daemon 没有该接口时缺省）。 */
   connect?: ConnectInfo;
   /** 配置文件里的 relay 设置（daemon 没在跑时也能展示）。 */
   relayFile?: RelayFileState;
+  relayConfigError?: string;
   error?: string;
 }
 
-export async function snapshot(ctx: Context, opts: { withSessions?: boolean } = {}): Promise<DaemonSnapshot> {
+export async function snapshot(ctx: Context, opts: { withSessions?: boolean; signal?: AbortSignal } = {}): Promise<DaemonSnapshot> {
   const launchd = process.platform === "darwin" ? ctx.launchd.status() : { loaded: false, installed: false };
   const snap: DaemonSnapshot = {
     launchd,
+    hosting: launchd.loaded ? "launchd" : ctx.attached.ownedPid !== undefined ? "attached" : "external",
     reachable: false,
     unauthorized: false,
     sessions: [],
     pending: [],
-    relayFile: readRelayFile(ctx.env.envFile),
   };
+  try {
+    snap.relayFile = readRelayFile(ctx.env.envFile);
+  } catch {
+    snap.relayConfigError = "配置无效";
+  }
   const pid = launchd.pid ?? ctx.attached.ownedPid;
   if (pid !== undefined) {
     const up = processUptime(pid);
@@ -163,19 +179,22 @@ export async function snapshot(ctx: Context, opts: { withSessions?: boolean } = 
     return snap;
   }
   try {
-    const health = await ctx.api.health();
+    const health = await ctx.api.health(opts.signal);
+    opts.signal?.throwIfAborted();
     snap.reachable = true;
     snap.version = health.version;
     snap.claudeCliVersion = health.claudeCliVersion;
     const [sessions, pending, connect] = await Promise.all([
-      opts.withSessions === false ? Promise.resolve({ sessions: [] as SessionSummary[] }) : ctx.api.sessions(200),
-      ctx.api.pending().catch(() => [] as ApprovalCard[]),
-      ctx.api.connectInfo().catch(() => undefined),
+      opts.withSessions === false ? Promise.resolve({ sessions: [], total: 0 }) : ctx.api.sessions(200, 0, opts.signal),
+      ctx.api.pending(opts.signal).catch(() => [] as ApprovalCard[]),
+      ctx.api.connectInfo(opts.signal).catch(() => undefined),
     ]);
     snap.sessions = sessions.sessions;
+    snap.totalSessions = sessions.total;
     snap.pending = pending;
     if (connect !== undefined) snap.connect = connect;
   } catch (error) {
+    opts.signal?.throwIfAborted();
     if (error instanceof ApiError && error.status === 401) {
       snap.reachable = true;
       snap.unauthorized = true;
@@ -187,16 +206,12 @@ export async function snapshot(ctx: Context, opts: { withSessions?: boolean } = 
   return snap;
 }
 
-export async function waitHealthy(ctx: Context, timeoutMs = 20_000): Promise<boolean> {
+export async function waitHealthy(ctx: Context, timeoutMs = 20_000, signal?: AbortSignal): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`${ctx.env.baseUrl}/api/health`, { signal: AbortSignal.timeout(1500) });
-      if (res.status === 200 || res.status === 401) return true;
-    } catch {
-      // 还没起来
-    }
-    await new Promise((r) => setTimeout(r, 500));
+    signal?.throwIfAborted();
+    if (await probeHealth(ctx.env.baseUrl, signal)) return true;
+    await delay(500, undefined, signal ? { signal } : {});
   }
   return false;
 }
@@ -222,12 +237,13 @@ export function configuredPairBases(env: CliEnv): string[] {
  * 改了 RELAY_* 之后让 daemon 重新读配置。launchd 托管时直接重启；
  * 随 cr 运行的 daemon 归拉起它的那个 cr 进程，这里不能代为重启（新进程会随本命令退出而停止）。
  */
-export async function restartForRelay(ctx: Context): Promise<RestartResult> {
+export async function restartForRelay(ctx: Context, signal?: AbortSignal): Promise<RestartResult> {
+  signal?.throwIfAborted();
   if (process.platform === "darwin" && ctx.launchd.isLoaded()) {
-    await ctx.launchd.restart();
-    return (await waitHealthy(ctx)) ? { kind: "restarted" } : { kind: "unhealthy" };
+    await ctx.launchd.restart(signal);
+    return (await waitHealthy(ctx, undefined, signal)) ? { kind: "restarted" } : { kind: "unhealthy" };
   }
-  if (!(await probeHealth(ctx.env.baseUrl))) return { kind: "skipped", note: "已保存。daemon 没在运行：下次启动（打开 cr）时生效" };
+  if (!(await probeHealth(ctx.env.baseUrl, signal))) return { kind: "skipped", note: "已保存。daemon 没在运行：下次启动（打开 cr）时生效" };
   return { kind: "skipped", note: "已保存。daemon 不归 launchd 托管（随 cr 运行或手动启动）：在 cr 里按 r 重启，或重启 daemon 后生效" };
 }
 
@@ -243,18 +259,19 @@ export function runContextRelay(
     out,
     fetch,
     ...(signal === undefined ? {} : { signal }),
-    restart: () => restartForRelay(ctx),
+    restart: () => restartForRelay(ctx, signal),
     reload: async () => {
       if (api === undefined) return { kind: "inactive", note: "已保存。没有找到 BRIDGE_TOKEN，启动 daemon 后生效" };
       try {
-        await ctx.admin.reloadRelay();
+        await ctx.admin.reloadRelay(signal);
         return { kind: "reloaded" };
       } catch (error) {
+        signal?.throwIfAborted();
         if (error instanceof ApiError) {
           if (error.status === 404) return { kind: "unsupported" };
           if (error.status === 400) return { kind: "invalid", message: error.detail ?? error.code };
         }
-        if (error instanceof AdminSocketError && error.unavailable && await probeHealth(ctx.env.baseUrl)) {
+        if (error instanceof AdminSocketError && error.unavailable && await probeHealth(ctx.env.baseUrl, signal)) {
           return { kind: "unsupported" };
         }
         const message = error instanceof Error ? error.message : String(error);
@@ -263,7 +280,7 @@ export function runContextRelay(
     },
     connectInfo: () => {
       if (api === undefined) return Promise.reject(new Error("没有找到 BRIDGE_TOKEN，先运行 cr setup"));
-      return api.connectInfo();
+      return api.connectInfo(signal);
     },
   });
 }

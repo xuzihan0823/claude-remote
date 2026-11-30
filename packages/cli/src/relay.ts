@@ -173,10 +173,11 @@ export function relayLine(statuses: RelayStatus[] | undefined, file: RelayFileSt
 }
 
 export function snapshotRelayLine(
-  snap: { reachable: boolean; unauthorized?: boolean; connect?: { relays: RelayStatus[] }; relayFile?: RelayFileState } | undefined,
+  snap: { reachable: boolean; unauthorized?: boolean; connect?: { relays: RelayStatus[] }; relayFile?: RelayFileState; relayConfigError?: string } | undefined,
   file: RelayFileState,
   now = Date.now(),
 ): string {
+  if (snap?.relayConfigError) return snap.relayConfigError;
   const live = snap !== undefined && snap.reachable && snap.unauthorized !== true;
   return relayLine(live ? (snap.connect?.relays ?? []) : undefined, snap?.relayFile ?? file, now);
 }
@@ -247,7 +248,9 @@ async function waitForRelay(deps: RelayDeps, expect: Expectation): Promise<WaitR
 }
 
 async function applyRelay(deps: RelayDeps, expect: Expectation): Promise<number> {
+  deps.signal?.throwIfAborted();
   const reload: ReloadResult = deps.reload === undefined ? { kind: "unsupported" } : await deps.reload();
+  deps.signal?.throwIfAborted();
   if (reload.kind === "inactive") {
     deps.out(reload.note);
     return 0;
@@ -258,6 +261,7 @@ async function applyRelay(deps: RelayDeps, expect: Expectation): Promise<number>
   }
   if (reload.kind === "unsupported") {
     const restarted = await deps.restart();
+    deps.signal?.throwIfAborted();
     if (restarted.kind === "skipped") {
       deps.out(restarted.note);
       return 0;
@@ -311,6 +315,7 @@ async function relayStatus(deps: RelayDeps): Promise<number> {
   } catch {
     statuses = undefined;
   }
+  deps.signal?.throwIfAborted();
   const now = deps.now?.() ?? Date.now();
   deps.out(`开关     ${file.enabled ? "on" : "off"}`);
   const entries = [...file.relays];
@@ -333,6 +338,7 @@ async function relayStatus(deps: RelayDeps): Promise<number> {
       return needProbe ? probeRelayStage(entry.url, deps.fetch, deps.signal) : Promise.resolve(null);
     }),
   );
+  deps.signal?.throwIfAborted();
 
   for (const [index, entry] of entries.entries()) {
     deps.out(`relay ${index + 1}  ${entry.url}`);

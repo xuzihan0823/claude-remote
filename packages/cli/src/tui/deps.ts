@@ -1,10 +1,13 @@
 // TUI 的外部依赖接口：真实实现由 main 装配，测试注入假实现。
 
+import { execFile } from "node:child_process";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { promisify } from "node:util";
 
 import type { Api, EventStream, ServerFrame, SessionSummary } from "../api.js";
 import {
   autostartEnabled,
+  claudeBin,
   runContextRelay,
   snapshot,
   terminalQr,
@@ -14,22 +17,27 @@ import {
 } from "../daemon-control.js";
 import { connectEvents } from "../api.js";
 import { readConfig, rotateToken, setConfig, type ConfigField, type ConfigValue } from "../config.js";
+import { loadCliEnv } from "../env.js";
 
-export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">;
+export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">
+  & Partial<Pick<Api, "steer" | "sessions">>;
 
 export interface TuiDeps {
   baseUrl: string;
   api: ApiLike | undefined;
-  snapshot: () => Promise<DaemonSnapshot>;
+  snapshot: (signal?: AbortSignal, withSessions?: boolean) => Promise<DaemonSnapshot>;
   connect: ((handlers: { onFrame: (f: ServerFrame) => void; onConnection?: (up: boolean) => void }) => EventStream) | undefined;
   control: {
     available: boolean;
-    up: () => Promise<boolean>;
-    down: () => Promise<void>;
-    restart: () => Promise<boolean>;
+    up: (signal?: AbortSignal) => Promise<boolean>;
+    down: (signal?: AbortSignal) => Promise<void>;
+    restart: (signal?: AbortSignal) => Promise<boolean>;
+    restartConfigured?: (signal?: AbortSignal) => Promise<boolean>;
   };
   relay: (args: string[], out: (line: string) => void, signal: AbortSignal) => Promise<number>;
-  pair: () => Promise<{ qr: string; bases: string[] } | undefined>;
+  pair: (signal?: AbortSignal) => Promise<{ qr: string; bases: string[] } | undefined>;
+  localChannels?: (signal: AbortSignal) => Promise<string[]>;
+  claudeVersion?: (signal: AbortSignal) => Promise<string>;
   readLogTail: (maxLines: number) => string[];
   config: {
     read: () => ConfigValue[];
@@ -60,42 +68,65 @@ export function readTailLines(file: string, maxLines: number): string[] {
 
 export function realDeps(ctx: Context): TuiDeps {
   const darwin = process.platform === "darwin";
+  const token = ctx.env.token;
+  const configured = (): Context => ({
+    ...ctx,
+    env: loadCliEnv({ install: { mode: ctx.env.mode, root: ctx.env.repoDir } }),
+  });
   return {
     baseUrl: ctx.env.baseUrl,
     api: ctx.api,
-    snapshot: () => snapshot(ctx),
+    snapshot: (signal, withSessions = true) => snapshot(ctx, { withSessions, ...(signal === undefined ? {} : { signal }) }),
     connect:
-      ctx.env.token === undefined
+      token === undefined
         ? undefined
-        : (handlers) => connectEvents(ctx.env.baseUrl, ctx.env.token as string, handlers, ctx.env.e2eeDesktopPublicKey),
+        : (handlers) => connectEvents(ctx.env.baseUrl, token, handlers, ctx.env.e2eeDesktopPublicKey),
     control: autostartEnabled(ctx.env)
       ? {
           available: darwin,
-          up: async () => {
-            await ctx.launchd.up();
-            return waitHealthy(ctx);
+          up: async (signal) => {
+            await ctx.launchd.up(signal);
+            return waitHealthy(ctx, undefined, signal);
           },
-          down: () => ctx.launchd.down(),
-          restart: async () => {
-            await ctx.launchd.restart();
-            return waitHealthy(ctx);
+          down: (signal) => ctx.launchd.down(signal),
+          restart: async (signal) => {
+            await ctx.launchd.restart(signal);
+            return waitHealthy(ctx, undefined, signal);
+          },
+          restartConfigured: async (signal) => {
+            const next = configured();
+            await ctx.launchd.restart(signal);
+            return waitHealthy(next, undefined, signal);
           },
         }
       : {
           // 随 cr 运行：启停的是 cr 拉起的子进程
           available: true,
-          up: async () => {
-            if (await ctx.attached.ensure() !== "started") return waitHealthy(ctx);
+          up: async (signal) => {
+            if (await ctx.attached.ensure(() => waitHealthy(ctx, undefined, signal), signal) !== "started") return waitHealthy(ctx, undefined, signal);
             return true;
           },
-          down: async () => {
-            await ctx.attached.stop();
+          down: async (signal) => {
+            await ctx.attached.stop(signal);
           },
-          restart: () => ctx.attached.restart(),
+          restart: (signal) => ctx.attached.restart(() => waitHealthy(ctx, undefined, signal), signal),
+          restartConfigured: (signal) => {
+            const next = configured();
+            return ctx.attached.restart(() => waitHealthy(next, undefined, signal), signal);
+          },
         },
     relay: (args, out, signal) => runContextRelay(ctx, args, out, signal),
-    pair: async () => {
-      const info = await ctx.admin.pairInfo();
+    localChannels: async (signal) => (await ctx.admin.pairInfo(signal)).bases,
+    claudeVersion: async (signal) => {
+      const { stdout } = await promisify(execFile)(claudeBin(ctx.env.envFile), ["--version"], { signal, timeout: 2500,
+        encoding: "utf8", maxBuffer: 16 * 1024 });
+      const version = stdout.trim().split("\n", 1)[0];
+      if (!version) throw new Error("未返回版本");
+      return version;
+    },
+    pair: async (signal) => {
+      const info = await ctx.admin.pairInfo(signal);
+      signal?.throwIfAborted();
       if (info.bases.length === 0) return undefined;
       return { qr: await terminalQr(info), bases: info.bases };
     },

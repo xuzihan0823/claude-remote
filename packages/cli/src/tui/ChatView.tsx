@@ -1,0 +1,445 @@
+import { randomUUID } from "node:crypto";
+import { Box, Text, useInput, usePaste } from "ink";
+import TextInput from "ink-text-input";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+
+import { ApiError, type ApprovalCard, type SearchMatch, type ServerFrame, type SessionStatus, type SessionSummary } from "../api.js";
+import { displayWidth, fit, projectName, relativeTime, STATUS_ICON, STATUS_LABEL } from "../format.js";
+import { ApprovalPanel, useApprovalInput, type Decide } from "./ApprovalsView.js";
+import { appendMessages, applyFrame, applySteer, emptyChat, type Outgoing } from "./chat-state.js";
+import type { DaemonSnapshot, TuiDeps } from "./deps.js";
+import { MessageStream, messageLines } from "./MessageStream.js";
+import { statusColor, symbols, theme } from "./theme.js";
+import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
+
+export const CHAT_SPLIT_AT = 104;
+export const CHAT_SIDEBAR = 34;
+type Session = SessionSummary & { match?: SearchMatch };
+export type ListenSession = (id: string, frame: (frame: ServerFrame) => void, connection: (connected: boolean) => void) => () => void;
+export type ChatActions = { abort: () => void; resume: () => void; search: () => void };
+
+type ChatProps = {
+  deps: TuiDeps;
+  snap: DaemonSnapshot | undefined;
+  statuses: ReadonlyMap<string, SessionStatus>;
+  pending: ApprovalCard[];
+  columns: number;
+  width: number;
+  rows: number;
+  active: boolean;
+  initialFocus?: "search" | "compose";
+  popover: ReactNode;
+  commands: () => void;
+  close: () => void;
+  approvals: () => void;
+  resume: (session: SessionSummary) => void;
+  flash: (message: string) => void;
+  listen: ListenSession;
+  register: (actions: ChatActions) => () => void;
+  decide: Decide;
+  decisionEnabled: boolean;
+};
+
+export function ChatView(props: ChatProps): React.JSX.Element {
+  const { deps, snap, statuses, width, rows, columns, active, commands, close, approvals, flash, register } = props;
+  const wide = columns >= CHAT_SPLIT_AT;
+  const [focus, setFocus] = useState<"list" | "search" | "compose">(props.initialFocus ?? "list");
+  const [selected, setSelected] = useState<string>();
+  const [query, setQuery] = useState("");
+  const [full, setFull] = useState(false);
+  const [search, setSearch] = useState<{ query: string; full: boolean; items: Session[] }>();
+  const [more, setMore] = useState<{ offset: number; items: Session[] }>();
+  const pageRequest = useRef<AbortController | undefined>(undefined);
+  const thread = useRef<Omit<ChatActions, "search"> | undefined>(undefined);
+  const api = deps.api;
+  const q = query.trim();
+  const matches = search?.query === q && search.full === full ? search.items : undefined;
+  const searching = q !== "" && matches === undefined && api !== undefined;
+
+  useEffect(() => {
+    if (q === "" || api === undefined) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const timer = setTimeout(() => {
+      void api.search(q, full, 200, signal).then((result) => {
+        if (signal.aborted) return;
+        setSearch({ query: q, full, items: result.results });
+        if (result.truncated) flash("历史较大，全文搜索结果可能不完整");
+      }, (error: unknown) => {
+        if (!signal.aborted) {
+          setSearch({ query: q, full, items: [] });
+          flash(errorText(error));
+        }
+      });
+    }, full ? 350 : 150);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [api, flash, full, q]);
+
+  const firstPage = snap?.sessions.length ?? 0;
+  const total = snap?.totalSessions ?? firstPage;
+  const nextOffset = more?.offset ?? firstPage;
+  useEffect(() => () => {
+    pageRequest.current?.abort();
+    pageRequest.current = undefined;
+  }, [api, q]);
+  const loadMore = (): void => {
+    if (pageRequest.current || api?.sessions === undefined || nextOffset >= total || nextOffset === 0) return;
+    const controller = new AbortController();
+    pageRequest.current = controller;
+    void api.sessions(200, nextOffset, controller.signal).then(({ sessions }) => {
+      if (!controller.signal.aborted) setMore({
+        offset: sessions.length === 0 ? total : nextOffset + sessions.length,
+        items: [...(more?.items ?? []), ...sessions],
+      });
+    }, (error: unknown) => { if (!controller.signal.aborted) flash(errorText(error)); })
+      .finally(() => { if (pageRequest.current === controller) pageRequest.current = undefined; });
+  };
+
+  const sessions = useMemo<Session[]>(() => {
+    if (q !== "") return matches ?? [];
+    const all = [...(snap?.sessions ?? []), ...(more?.items ?? [])];
+    const ids = new Set<string>();
+    return all.filter(({ sessionId }) => {
+      if (ids.has(sessionId)) return false;
+      ids.add(sessionId);
+      return true;
+    });
+  }, [matches, more, q, snap?.sessions]);
+
+  const selectionIndex = Math.max(0, sessions.findIndex((session) => session.sessionId === selected));
+  const session = sessions[selectionIndex];
+  const currentStatus = session ? statuses.get(session.sessionId) ?? session.status : undefined;
+  const showList = wide || focus !== "compose" || !session;
+  const showThread = !!session && (wide || focus === "compose");
+  const listWidth = wide ? CHAT_SIDEBAR : width;
+  const threadWidth = wide ? width - CHAT_SIDEBAR - 3 : width;
+  const listRows = Math.max(1, Math.floor((rows - (!showThread && props.popover ? 12 : 5)) / 2));
+  const start = Math.max(0, Math.min(selectionIndex - listRows + 1, sessions.length - listRows));
+  const showMore = q === "" && api?.sessions !== undefined && nextOffset < total;
+
+  useLayoutEffect(() => register({
+    search: () => setFocus("search"),
+    abort: () => { if (thread.current) thread.current.abort(); else flash("请先打开会话"); },
+    resume: () => {
+      if (thread.current) thread.current.resume();
+      else if (session && currentStatus) props.resume({ ...session, status: currentStatus });
+      else flash("请先选择会话");
+    },
+  }), [currentStatus, flash, props.resume, register, session]);
+
+  useInput((input, key) => {
+    if (key.ctrl && input === "a") { approvals(); return; }
+    if (key.ctrl && input === "o") {
+      if (thread.current) thread.current.resume();
+      else if (session && currentStatus) props.resume({ ...session, status: currentStatus });
+      return;
+    }
+    if (key.ctrl && (input === "c" || input === "x")) {
+      if (thread.current && (currentStatus === "daemon-driving" || focus === "compose")) thread.current.abort();
+      else if (input === "c") close();
+      return;
+    }
+    if (key.shift && key.tab) { commands(); return; }
+    if (key.escape) {
+      if (focus === "search" && q !== "") setQuery("");
+      else if (focus !== "list") setFocus("list");
+      else close();
+      return;
+    }
+    if (focus === "compose") {
+      if (key.tab) setFocus("list");
+      return;
+    }
+    if (focus === "search") {
+      if (key.return || key.downArrow) setFocus("list");
+      else if (key.tab) setFull((enabled) => !enabled);
+      return;
+    }
+    if (input === "/" || input === ":") commands();
+    else if (input === "a") approvals();
+    else if (input === "f") setFocus("search");
+    else if (input === "q") close();
+    else if ((key.return || key.tab) && session) setFocus("compose");
+    else if (key.upArrow || key.downArrow || input === "j" || input === "k" || key.pageDown || key.pageUp) {
+      const delta = key.pageDown ? listRows : key.pageUp ? -listRows : key.downArrow || input === "j" ? 1 : -1;
+      const next = sessions[Math.max(0, Math.min(sessions.length - 1, selectionIndex + delta))];
+      if (next) setSelected(next.sessionId);
+      if (showMore && selectionIndex + delta >= sessions.length - 1) loadMore();
+    }
+  }, { isActive: active });
+
+  return (
+    <Box flexDirection="row" width={width}>
+      {showList && (
+        <Box flexDirection="column" width={listWidth} flexShrink={0}>
+          <Text bold color={theme.highlight} wrap="truncate-end">会话列表{sessions.length > 0 ? ` · ${q === "" ? total : sessions.length}` : ""}</Text>
+          <Box height={1} overflow="hidden">
+            <Text color={focus === "search" ? theme.highlight : theme.muted}>⌕ </Text>
+            <TextInput value={query} onChange={(value) => { setQuery(value); setSearch(undefined); }}
+              focus={focus === "search" && active} placeholder="f 筛选会话" />
+          </Box>
+          {focus === "search" && <Hint>{searching ? "搜索中… · " : ""}Tab {full ? "全文" : "标题/路径"}</Hint>}
+          {sessions.slice(start, start + listRows).map((item, i) => {
+            const status = statuses.get(item.sessionId) ?? item.status;
+            const selectedRow = i + start === selectionIndex;
+            const snippet = item.match?.field === "content" || item.match?.field === "preview" ? item.match.snippet : undefined;
+            return (
+              <Selection key={item.sessionId} active={selectedRow}>
+                <Text wrap="truncate-end"><Text color={statusColor[status]}>{STATUS_ICON[status]}</Text> {noticeLine(projectName(item.cwd), Math.max(3, listWidth - 17))}
+                  <Text color={theme.muted}>  {relativeTime(item.lastActiveAt)}</Text></Text>
+                <Text color={selectedRow ? theme.text : theme.muted} wrap="truncate-end">{noticeLine(`${item.title}${snippet ? ` ↳ ${snippet}` : ""}`, listWidth - 4)}</Text>
+              </Selection>
+            );
+          })}
+          {sessions.length === 0 && <Hint>{searching ? "正在筛选…" : q ? "没有匹配的会话" : snap?.error ?? (snap ? "还没有会话" : "正在加载会话…")}</Hint>}
+          {!showThread && props.popover ? props.popover
+            : <Hint>{showMore && selectionIndex >= sessions.length - 1 ? "↓ 加载更多 · f 筛选" : "↑↓ 选择 · Enter 打开 · f 筛选"}</Hint>}
+        </Box>
+      )}
+      {showList && showThread && <Box width={3} flexShrink={0} borderStyle="single" borderLeft borderRight={false} borderTop={false} borderBottom={false} borderColor={theme.line} marginLeft={1} marginRight={-1} />}
+      {showThread && (
+        <ChatThread key={session.sessionId} {...props} session={{ ...session, status: currentStatus ?? session.status }}
+          width={threadWidth} composing={focus === "compose"} browsing={focus === "list"} thread={thread} />
+      )}
+    </Box>
+  );
+}
+
+type Composer = { text: string; cursor: number };
+const emptyComposer: Composer = { text: "", cursor: 0 };
+const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function editComposer(current: Composer, insert: string, operation?: "backspace" | "delete" | "left" | "right" | "home" | "end"): Composer {
+  const { text, cursor } = current;
+  const previous = [...segmenter.segment(text.slice(0, cursor))].at(-1)?.index ?? 0;
+  const next = cursor + (segmenter.segment(text.slice(cursor))[Symbol.iterator]().next().value?.segment.length ?? 0);
+  switch (operation) {
+    case "left": return { text, cursor: previous };
+    case "right": return { text, cursor: next };
+    case "home": return { text, cursor: 0 };
+    case "end": return { text, cursor: text.length };
+    case "backspace": return { text: text.slice(0, previous) + text.slice(cursor), cursor: previous };
+    case "delete": return { text: text.slice(0, cursor) + text.slice(next), cursor };
+    default: return { text: text.slice(0, cursor) + insert + text.slice(cursor), cursor: cursor + insert.length };
+  }
+}
+
+function visibleComposer({ text, cursor }: Composer, width: number): { before: string; caret: string; after: string } {
+  const oneLine = (value: string): string => value.replace(/\n/g, "↵").replace(/\t/g, " ");
+  const left = [...segmenter.segment(oneLine(text.slice(0, cursor)))].map(({ segment }) => segment);
+  let before = "";
+  while (left.length > 0 && displayWidth(before) + displayWidth(left.at(-1)!) < width - 1) before = left.pop()! + before;
+  const right = [...segmenter.segment(oneLine(text.slice(cursor)))].map(({ segment }) => segment);
+  const caret = right.shift() ?? " ";
+  const after = fit(right.join(""), Math.max(0, width - displayWidth(before + caret)), false);
+  return { before, caret, after };
+}
+
+function ChatThread({ session, composing, browsing, thread, deps, active, width, rows, popover, pending, decisionEnabled, listen, commands, decide, resume }: ChatProps & {
+  session: SessionSummary;
+  composing: boolean;
+  browsing: boolean;
+  thread: React.RefObject<Omit<ChatActions, "search"> | undefined>;
+}): React.JSX.Element {
+  const [state, setState] = useState(emptyChat);
+  const [composer, setComposer] = useState(emptyComposer);
+  const [expanded, setExpanded] = useState(false);
+  const [anchor, setAnchor] = useState<{ id: string; index: number }>();
+  const [notice, setNotice] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  const [sending, setSending] = useState(false);
+  const [older, setOlder] = useState<number>();
+  const lifetime = useRef<AbortController | undefined>(undefined);
+  const history = useRef<AbortController | undefined>(undefined);
+  const mutation = useRef<AbortController | undefined>(undefined);
+  const stop = useRef<AbortController | undefined>(undefined);
+  const { sessionId } = session;
+  const api = deps.api;
+  const status = state.status ?? session.status;
+  const driving = status === "daemon-driving";
+  const card = pending.find((item) => item.sessionId === sessionId);
+  const approval = useApprovalInput(card, decide, decisionEnabled);
+  const lines = useMemo(() => messageLines(state, status, width, expanded), [expanded, state, status, width]);
+  const time = useClock(driving || sending || lines.some((line) => line.spin), 80);
+
+  const load = (beforeSeq?: number, replace = false): void => {
+    if (!api || lifetime.current?.signal.aborted !== false) return;
+    if (beforeSeq !== undefined && history.current) return;
+    history.current?.abort();
+    const controller = new AbortController();
+    history.current = controller;
+    setLoading(true);
+    if (replace) {
+      setAnchor(undefined);
+      setOlder(undefined);
+      setState((previous) => ({ ...previous, messages: [], drafts: new Map(), retired: new Map() }));
+    }
+    void api.messages(sessionId, 100, { ...(beforeSeq === undefined ? {} : { beforeSeq }), signal: controller.signal }).then((page) => {
+      if (controller.signal.aborted) return;
+      setOlder(page.hasMore ? page.firstSeq ?? page.messages[0]?.seq : undefined);
+      setState((previous) => appendMessages(previous, page.messages));
+    }, (error: unknown) => { if (!controller.signal.aborted) setNotice(errorText(error)); }).finally(() => {
+      if (!controller.signal.aborted) { history.current = undefined; setLoading(false); }
+    });
+  };
+
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    let hadConnection = false;
+    let needsReload = false;
+    const drop = listen(sessionId, (frame) => {
+      if (controller.signal.aborted) return;
+      if (frame.type === "resync") load(undefined, true);
+      else setState((previous) => applyFrame(previous, frame));
+    }, (connected) => {
+      if (controller.signal.aborted) return;
+      if (!connected) {
+        needsReload = hadConnection;
+        setState(({ runId: _, status: _status, ...previous }) => ({ ...previous, drafts: new Map(), retired: new Map() }));
+      } else {
+        if (needsReload) {
+          setOlder(undefined);
+          load(undefined, true);
+        }
+        hadConnection = true;
+        needsReload = false;
+      }
+    });
+    if (api) load();
+    else setLoading(false);
+    return () => {
+      controller.abort();
+      history.current?.abort();
+      history.current = undefined;
+      mutation.current?.abort();
+      mutation.current = undefined;
+      stop.current?.abort();
+      stop.current = undefined;
+      drop();
+    };
+  }, [api, listen, sessionId]);
+
+  function send(): void {
+    const text = composer.text.trim();
+    if (text === "" || !api || mutation.current !== undefined) return;
+    if (driving && !api.steer) { setNotice("当前 daemon 不支持运行中补充指令"); return; }
+    if (driving && state.runId === null) { setNotice("会话正在执行控制操作，暂时无法补充指令"); return; }
+    const controller = new AbortController();
+    mutation.current = controller;
+    const id = randomUUID();
+    const outgoing: Outgoing = { id, text, label: driving ? "引导发送中" : "发送中", afterSeq: state.messages.at(-1)?.seq ?? 0 };
+    setState((previous) => ({ ...previous, outgoing: [...previous.outgoing, outgoing] }));
+    setSending(true);
+    setComposer(emptyComposer);
+    setAnchor(undefined);
+    setNotice(undefined);
+    const runId = state.runId ?? undefined;
+    const options = { clientMessageId: id, signal: controller.signal, ...(runId ? { runId } : {}) };
+    const submit = async (): Promise<void> => {
+      try {
+        if (driving && api.steer) {
+          const receipt = await api.steer(sessionId, text, options);
+          if (!controller.signal.aborted) setState((previous) => applySteer(previous, receipt));
+        } else {
+          const receipt = await api.send(sessionId, text, options);
+          if (!controller.signal.aborted) setState((previous) => {
+            const legacyEcho = receipt.clientMessageId === undefined;
+            return appendMessages({ ...previous, outgoing: previous.outgoing.map((item) => item.id === id
+              ? { ...item, label: "已发送", legacyEcho } : item) }, []);
+          });
+        }
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        const unsupported = driving && error instanceof ApiError && (error.status === 501 || (error.status === 404 && error.code !== "session_not_found"));
+        const occupied = status === "terminal-driving" && error instanceof ApiError && error.status === 409;
+        const unknown = !(error instanceof ApiError) || error.status >= 500;
+        setNotice(unsupported ? "当前 daemon 不支持运行中补充指令，请升级 daemon"
+          : occupied ? "会话正被终端占用，请先在原终端退出 Claude"
+            : unknown ? `发送状态未确认 · ${errorText(error)}` : errorText(error));
+        setState((previous) => ({ ...previous, outgoing: unknown && !unsupported
+          ? previous.outgoing.map((item) => item.id === id ? { ...item, label: "发送状态未确认" } : item)
+          : previous.outgoing.filter((item) => item.id !== id) }));
+        if (!unknown || unsupported) setComposer((current) => current.text === "" ? { text, cursor: text.length } : current);
+      } finally {
+        if (!controller.signal.aborted) { mutation.current = undefined; setSending(false); }
+      }
+    };
+    void submit();
+  }
+
+  const abort = (): void => {
+    if (!api || stop.current) return;
+    if (!driving || state.runId === null) { setNotice("当前没有可中止的轮次"); return; }
+    const controller = new AbortController();
+    stop.current = controller;
+    const runId = state.runId;
+    setNotice("正在请求中止…");
+    void api.abort(sessionId, { ...(runId === undefined ? {} : { runId }), signal: controller.signal }).then(
+      () => { if (!controller.signal.aborted) setNotice("已请求中止当前轮次"); },
+      (error: unknown) => { if (!controller.signal.aborted) setNotice(errorText(error)); },
+    ).finally(() => { if (!controller.signal.aborted) stop.current = undefined; });
+  };
+  useLayoutEffect(() => {
+    const actions = { abort, resume: () => resume({ ...session, status }) };
+    thread.current = actions;
+    return () => { if (thread.current === actions) thread.current = undefined; };
+  });
+
+  const optionLimit = Math.min(9, Math.max(0, rows - 17));
+  const approvalRows = card ? 3 + (approval.question ? Math.min(optionLimit, approval.question.options.length) : 1) : 0;
+  const height = Math.max(1, rows - 6 - approvalRows - Number(driving || sending) - Number(Boolean(notice || state.runError)) - (popover ? 9 : 0));
+  const maxStart = Math.max(0, lines.length - height);
+  const anchorIndex = anchor === undefined ? -1 : lines.findIndex((line) => line.id === anchor.id);
+  const start = anchor === undefined ? maxStart : Math.min(anchorIndex < 0 ? anchor.index : anchorIndex, maxStart);
+  const scroll = (delta: number): void => {
+    if (delta < 0 && older !== undefined && (start + delta <= 0)) load(older);
+    const next = Math.min(maxStart, Math.max(0, start + delta));
+    const line = lines[next];
+    setAnchor(next >= maxStart || !line ? undefined : { id: line.id, index: next });
+  };
+  const paste = (text: string): void => {
+    const insertion = plainText(text.replace(/\r\n?/g, "\n"));
+    if (insertion !== "") setComposer((current) => editComposer(current, insertion));
+  };
+  usePaste(paste, { isActive: active && composing });
+  useInput((input, key) => {
+    if (composing && (key.pageUp || key.pageDown)) { scroll((key.pageUp ? -1 : 1) * Math.max(1, height - 1)); return; }
+    if (key.ctrl && input === "t") { setExpanded((value) => !value); return; }
+    if (browsing && key.return) return;
+    if ((composing || browsing) && composer.text === "" && card && optionLimit >= (approval.question?.options.length ?? 0)
+      && approval.handle(input, key)) return;
+    if (!composing || key.ctrl || key.meta || key.super || key.escape || key.tab || key.upArrow || key.downArrow) return;
+    if (composer.text === "" && input === "/") { commands(); return; }
+    if (key.return) { send(); return; }
+    const operation = key.backspace ? "backspace" : key.delete ? "delete" : key.leftArrow ? "left" : key.rightArrow ? "right"
+      : key.home ? "home" : key.end ? "end" : undefined;
+    if (operation) setComposer((current) => editComposer(current, "", operation));
+    else paste(input);
+  }, { isActive: active });
+
+  const { before, caret, after } = visibleComposer(composer, Math.max(1, width - 6));
+  const placeholder = !api ? "daemon 未连接" : !composing ? "Enter 聚焦输入" : driving ? "补充引导消息" : "输入消息 · / 命令";
+  return (
+    <Box flexDirection="column" width={width} flexShrink={0}>
+      <Text bold wrap="truncate-end">
+        <Text color={statusColor[status]}>{STATUS_ICON[status]} {STATUS_LABEL[status]}</Text>
+        {"  "}{noticeLine(session.title, width - 13)}{anchor && <Text color={theme.warning}> · 已上翻 {maxStart - start} 行</Text>}
+      </Text>
+      <Rule width={width} />
+      <MessageStream lines={lines.slice(start, start + height)} time={time} width={width} height={height}
+        empty={loading ? "正在载入消息…" : "还没有消息"} />
+      {notice || state.runError ? <Text color={theme.warning} wrap="truncate-end">{noticeLine(notice ?? `运行出错：${state.runError}`, width)}</Text> : null}
+      {driving || sending ? <Text color={theme.accent} wrap="truncate-end">{spinnerAt(time)} {driving ? "Claude 正在思考/执行… · Ctrl+C 中止" : "正在发送…"}</Text> : null}
+      {card && <ApprovalPanel key={card.interactionId} card={card} controls={approval} width={width} optionLimit={optionLimit}
+        decisionEnabled={decisionEnabled} keyboardReady={(composing || browsing) && active && !composer.text} />}
+      {popover}
+      <Box borderStyle="round" borderColor={composing && active ? theme.accent : theme.line} paddingX={1} height={3} overflow="hidden">
+        <Text color={theme.accent}>{symbols.selection} </Text>
+        {composer.text !== "" ? <Text color={theme.text} wrap="truncate-end">{before}
+          <Text inverse={active && composing}>{caret}</Text>{after}</Text> : <Hint>{placeholder}</Hint>}
+      </Box>
+      <Hint>{composing ? "Enter 发送 · Esc 返回列表 · Ctrl+A 审批" : "Tab 输入 · / 命令 · a 审批"}</Hint>
+    </Box>
+  );
+}

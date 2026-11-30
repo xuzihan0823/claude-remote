@@ -4,8 +4,10 @@ import { useState } from "react";
 
 import { fit } from "../format.js";
 import { checkRelaySecret, parseRelayUrl } from "../relay.js";
+import { theme } from "./theme.js";
+import { plainText } from "./ui.js";
 
-export function RelayForm({ width, save }: { width: number; save: (url: string, secret: string) => void }): React.JSX.Element {
+export function RelayForm({ width, save, active = true }: { width: number; active?: boolean; save: (url: string, secret: string) => void }): React.JSX.Element {
   const [address, setAddress] = useState<string>();
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
@@ -37,13 +39,14 @@ export function RelayForm({ width, save }: { width: number; save: (url: string, 
     <Box flexDirection="column" paddingX={1}>
       <Text bold>/relay add</Text>
       {address === undefined ? (
-        <Text color="gray">请输入你信任的 Relay 地址。已有同一地址时会更新密钥。</Text>
+        <Text color={theme.muted}>请输入你信任的 Relay 地址。已有同一地址时会更新密钥。</Text>
       ) : (
-        <Text color="gray">{fit(address, width - 2, false)}</Text>
+        <Text color={theme.muted}>{fit(plainText(address), width - 2, false)}</Text>
       )}
-      <Box borderStyle="round" borderColor="cyan" paddingX={1}>
-        <Text color="cyan">{address === undefined ? "地址 ❯ " : "密钥 ❯ "}</Text>
+      <Box borderStyle="round" borderColor={theme.line} paddingX={1} height={3} overflow="hidden">
+        <Text color={theme.accent}>{address === undefined ? "地址 ❯ " : "密钥 ❯ "}</Text>
         <TextInput
+          focus={active}
           key={address === undefined ? "address" : "secret"}
           value={value}
           onChange={setValue}
@@ -52,8 +55,8 @@ export function RelayForm({ width, save }: { width: number; save: (url: string, 
           onSubmit={submit}
         />
       </Box>
-      {error !== "" && <Text color="red">{error}</Text>}
-      <Text color="gray">Enter {address === undefined ? "下一步" : "检查并保存"} · Esc 取消</Text>
+      {error !== "" && <Text color={theme.error}>{error}</Text>}
+      <Text color={theme.muted}>Enter {address === undefined ? "下一步" : "检查并保存"} · Esc 取消</Text>
     </Box>
   );
 }

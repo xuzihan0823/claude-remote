@@ -1,5 +1,6 @@
 // daemon 的业务 HTTP / WS 与本机管理 Socket 客户端。
 
+import { randomUUID } from "node:crypto";
 import { request } from "node:http";
 import type { PairInfo } from "@claude-remote/daemon/pair";
 import WebSocket from "ws";
@@ -32,11 +33,13 @@ export interface RenderMessage {
   seq: number;
   blockIndex: number;
   uuid: string;
+  apiMessageId?: string;
   role: "user" | "assistant";
-  kind: "text" | "tool_use" | "tool_result" | "thinking" | "meta";
+  kind: "text" | "tool_use" | "tool_result" | "thinking" | "meta" | "media" | "command_output" | "compact_boundary";
   text?: string;
   toolName?: string;
   toolInput?: Record<string, unknown>;
+  toolUseId?: string;
   isError?: boolean;
   timestamp?: string;
 }
@@ -64,7 +67,37 @@ export type Decision =
   | { type: "deny"; message?: string }
   | { type: "answer"; answers: Record<string, string> };
 
+export interface TaskSnapshot {
+  runId: string;
+  taskId: string;
+  revision: number;
+  status: "running" | "completed" | "failed" | "stopped";
+  toolUseId?: string;
+  description?: string;
+  summary?: string;
+  output?: string;
+  subagentType?: string;
+}
+
+export interface SteerReceipt {
+  runId: string;
+  clientMessageId: string;
+  text: string;
+  state: "queued" | "delivered" | "processed" | "cancelled" | "failed";
+  revision: number;
+  error?: string;
+}
+
+export type StreamFrame =
+  | { type: "stream"; sessionId: string; key: string; offset: number; text: string; done?: true }
+  | { type: "stream"; sessionId: string; clear: true };
+
 export type ServerFrame =
+  | StreamFrame
+  | { type: "session-state"; sessionId: string; status: SessionStatus; activeRunId: string | null; tasks?: TaskSnapshot[]; steering?: SteerReceipt[] }
+  | ({ type: "task"; sessionId: string } & TaskSnapshot)
+  | ({ type: "steer"; sessionId: string } & SteerReceipt)
+  | { type: "channels" }
   | { type: "message"; sessionId: string; message: RenderMessage }
   | { type: "resync"; sessionId: string }
   | { type: "status"; sessionId: string; status: SessionStatus }
@@ -92,6 +125,7 @@ export class ApiError extends Error {
     readonly code: string,
     /** 服务端附带的说明（如 invalid_relay_config 的原因）。 */
     readonly detail?: string,
+    readonly sessionStatus?: SessionStatus,
   ) {
     super(`HTTP ${status} ${code}`);
   }
@@ -105,9 +139,11 @@ function decodeJson<T>(status: number, body: string): T {
     parsed = {};
   }
   if (status < 200 || status >= 300) {
-    const error = parsed as { error?: unknown; message?: unknown } | null;
+    const error = parsed as { error?: unknown; message?: unknown; status?: unknown } | null;
+    const state = error?.status;
     throw new ApiError(status, typeof error?.error === "string" ? error.error : "http_error",
-      typeof error?.message === "string" ? error.message : undefined);
+      typeof error?.message === "string" ? error.message : undefined,
+      state === "idle" || state === "terminal-driving" || state === "daemon-driving" ? state : undefined);
   }
   return parsed as T;
 }
@@ -129,11 +165,11 @@ export class AdminSocketError extends Error {
 export class AdminApi {
   constructor(readonly socketPath: string, readonly timeoutMs = 8_000) {}
 
-  async #request(method: string, path: string): Promise<{ status: number; body: string }> {
+  async #request(method: string, path: string, signal?: AbortSignal): Promise<{ status: number; body: string }> {
     try {
       return await new Promise((resolve, reject) => {
         const req = request({
-          socketPath: this.socketPath, method, path, agent: false, signal: AbortSignal.timeout(this.timeoutMs),
+          socketPath: this.socketPath, method, path, agent: false, signal: requestSignal(this.timeoutMs, signal),
         }, (res) => {
           const chunks: string[] = [];
           res.setEncoding("utf8");
@@ -149,13 +185,13 @@ export class AdminApi {
     }
   }
 
-  async #json<T>(method: string, path: string): Promise<T> {
-    const { status, body } = await this.#request(method, path);
+  async #json<T>(method: string, path: string, signal?: AbortSignal): Promise<T> {
+    const { status, body } = await this.#request(method, path, signal);
     return decodeJson(status, body);
   }
 
-  pairInfo(): Promise<PairInfo> {
-    return this.#json("GET", "/api/pair-info");
+  pairInfo(signal?: AbortSignal): Promise<PairInfo> {
+    return this.#json("GET", "/api/pair-info", signal);
   }
 
   async pairQr(): Promise<string> {
@@ -168,9 +204,14 @@ export class AdminApi {
     return this.#json("POST", "/api/channels/refresh");
   }
 
-  reloadRelay(): Promise<{ relays: RelayStatus[] }> {
-    return this.#json("POST", "/api/relay/reload");
+  reloadRelay(signal?: AbortSignal): Promise<{ relays: RelayStatus[] }> {
+    return this.#json("POST", "/api/relay/reload", signal);
   }
+}
+
+function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
 }
 
 export class Api {
@@ -180,7 +221,7 @@ export class Api {
     readonly timeoutMs = 8000,
   ) {}
 
-  async #request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  async #request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`, {
       method,
       headers: {
@@ -188,48 +229,60 @@ export class Api {
         ...(body === undefined ? {} : { "Content-Type": "application/json" }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: requestSignal(this.timeoutMs, signal),
     });
     return decodeJson(res.status, await res.text());
   }
 
-  health(): Promise<{ ok: boolean; version: string; claudeCliVersion: string; daemonId?: string }> {
-    return this.#request("GET", "/api/health");
+  health(signal?: AbortSignal): Promise<{ ok: boolean; version: string; claudeCliVersion: string; daemonId?: string }> {
+    return this.#request("GET", "/api/health", undefined, signal);
   }
 
-  connectInfo(): Promise<ConnectInfo> {
-    return this.#request("GET", "/api/connect-info");
+  connectInfo(signal?: AbortSignal): Promise<ConnectInfo> {
+    return this.#request("GET", "/api/connect-info", undefined, signal);
   }
 
-  async sessions(limit = 200): Promise<{ sessions: SessionSummary[]; total: number }> {
-    return this.#request("GET", `/api/sessions?limit=${limit}`);
+  async sessions(limit = 200, offset = 0, signal?: AbortSignal): Promise<{ sessions: SessionSummary[]; total: number }> {
+    return this.#request("GET", `/api/sessions?limit=${limit}&offset=${offset}`, undefined, signal);
   }
 
-  async search(q: string, full = false, limit = 50): Promise<{ results: SearchResultItem[]; truncated: boolean }> {
+  async search(q: string, full = false, limit = 50, signal?: AbortSignal): Promise<{ results: SearchResultItem[]; truncated: boolean }> {
     const params = new URLSearchParams({ q, limit: String(limit) });
     if (full) params.set("full", "1");
-    return this.#request("GET", `/api/sessions/search?${params.toString()}`);
+    return this.#request("GET", `/api/sessions/search?${params.toString()}`, undefined, signal);
   }
 
-  async messages(sessionId: string, limit = 50): Promise<{ messages: RenderMessage[]; hasMore: boolean }> {
-    return this.#request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=${limit}`);
+  async messages(sessionId: string, limit = 50, options?: { beforeSeq?: number; signal?: AbortSignal }): Promise<{ messages: RenderMessage[]; hasMore: boolean; firstSeq?: number | null }> {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (options?.beforeSeq !== undefined) params.set("beforeSeq", String(options.beforeSeq));
+    return this.#request("GET", `/api/sessions/${encodeURIComponent(sessionId)}/messages?${params}`, undefined, options?.signal);
   }
 
-  send(sessionId: string, text: string): Promise<{ runId: string }> {
-    return this.#request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/messages`, { text });
+  send(sessionId: string, text: string, options?: { clientMessageId?: string; signal?: AbortSignal }): Promise<{ runId: string; clientMessageId?: string }> {
+    return this.#request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      { text, clientMessageId: options?.clientMessageId }, options?.signal);
   }
 
-  abort(sessionId: string): Promise<unknown> {
-    return this.#request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/abort`, {});
+  async steer(sessionId: string, text: string, options?: { runId?: string; clientMessageId?: string; signal?: AbortSignal }): Promise<SteerReceipt & { sessionId: string }> {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}`;
+    const signal = options?.signal;
+    const runId = options?.runId ?? (await this.#request<{ activeRunId: string | null }>("GET", `${path}/state`, undefined, signal)).activeRunId;
+    signal?.throwIfAborted();
+    if (!runId) throw new ApiError(409, "no_active_run");
+    return this.#request("POST", `${path}/steer`, { runId, clientMessageId: options?.clientMessageId ?? randomUUID(), text }, signal);
   }
 
-  async pending(): Promise<ApprovalCard[]> {
-    const body = await this.#request<{ interactions: ApprovalCard[] }>("GET", "/api/interactions/pending");
+  abort(sessionId: string, options?: { runId?: string; signal?: AbortSignal }): Promise<unknown> {
+    return this.#request("POST", `/api/sessions/${encodeURIComponent(sessionId)}/abort`, { runId: options?.runId }, options?.signal);
+  }
+
+  async pending(signal?: AbortSignal): Promise<ApprovalCard[]> {
+    const body = await this.#request<{ interactions: ApprovalCard[] }>("GET", "/api/interactions/pending", undefined, signal);
     return body.interactions;
   }
 
-  decide(interactionId: string, decision: Decision): Promise<{ status: string }> {
-    return this.#request("POST", `/api/interactions/${encodeURIComponent(interactionId)}/decision`, decision);
+  decide(interactionId: string, decision: Decision, signal?: AbortSignal): Promise<{ status: string }> {
+    return this.#request("POST", `/api/interactions/${encodeURIComponent(interactionId)}/decision`, decision, signal);
   }
 }
 
@@ -251,6 +304,7 @@ export function connectEvents(
   let closed = false;
   let backoff = 500;
   let timer: NodeJS.Timeout | undefined;
+  let handshakeTimer: NodeJS.Timeout | undefined;
   let send: ((frame: unknown) => void) | undefined;
   const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws?token=${encodeURIComponent(token)}`;
 
@@ -260,7 +314,6 @@ export function connectEvents(
     ws = socket;
     const handshake = e2eeDesktopPublicKey === undefined ? undefined : createE2eeClientHandshake(e2eeDesktopPublicKey);
     let session: E2eeFrameSession | undefined;
-    let handshakeTimer: NodeJS.Timeout | undefined;
     const sendFrame = (frame: unknown): void => {
       if (socket.readyState !== WebSocket.OPEN) return;
       try {
@@ -280,6 +333,7 @@ export function connectEvents(
       for (const id of subs) sendFrame({ type: "subscribe", sessionId: id });
     };
     socket.on("open", () => {
+      if (closed) return;
       if (!handshake) {
         connected();
         return;
@@ -288,7 +342,7 @@ export function connectEvents(
       sendFrame(handshake.hello);
     });
     socket.on("message", (data, isBinary) => {
-      if (socket.readyState !== WebSocket.OPEN) return;
+      if (closed || socket.readyState !== WebSocket.OPEN) return;
       let frame: unknown;
       try {
         if (session) {
@@ -331,28 +385,31 @@ export function connectEvents(
       clearTimeout(handshakeTimer);
       session = undefined;
       send = undefined;
-      handlers.onConnection?.(false);
       if (closed) return;
       timer = setTimeout(open, backoff);
       backoff = Math.min(backoff * 2, 10_000);
+      handlers.onConnection?.(false);
     });
   };
   open();
 
   return {
     subscribe(id) {
+      if (closed || subs.has(id)) return;
       subs.add(id);
       send?.({ type: "subscribe", sessionId: id });
     },
     unsubscribe(id) {
-      if (id === "*") return;
-      subs.delete(id);
+      if (closed || id === "*" || !subs.delete(id)) return;
       send?.({ type: "unsubscribe", sessionId: id });
     },
     close() {
       closed = true;
-      if (timer !== undefined) clearTimeout(timer);
-      ws?.close();
+      clearTimeout(timer);
+      clearTimeout(handshakeTimer);
+      send = undefined;
+      subs.clear();
+      ws?.terminate();
     },
   };
 }

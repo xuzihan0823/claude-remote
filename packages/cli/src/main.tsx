@@ -28,10 +28,10 @@ import { realDeps } from "./tui/deps.js";
 const ENTER_ALT = "\x1b[?1049h\x1b[H";
 const LEAVE_ALT = "\x1b[?1049l";
 
-/** 全屏 TUI 循环：o 接管会话时退出 TUI 跑 claude，claude 结束后回到 TUI。 */
+/** 全屏 TUI 循环：Ctrl+O 接管会话时退出 TUI 跑 claude，claude 结束后回到 TUI。 */
 async function runTui(initial: Context): Promise<void> {
   let ctx = initial;
-  let view: View = "main";
+  let view: View = "home";
   let prepare = true;
   for (;;) {
     if (prepare) {
@@ -60,7 +60,7 @@ async function runTui(initial: Context): Promise<void> {
       prepare = true;
       continue;
     }
-    view = "main";
+    view = "chat";
     const { session } = result;
     console.log(`接管会话 ${session.sessionId}（${session.cwd || "未知目录"}），退出 claude 后回到 cr\n`);
     await resumeInTerminal(session, ctx.env.envFile);

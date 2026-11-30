@@ -8,6 +8,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import type { LaunchProgram } from "./launchd.js";
 
@@ -16,7 +17,7 @@ export interface AttachedOptions {
   logFile: string;
   pidFile: string;
   /** daemon 是否已经在响应（任何来源）。 */
-  healthy: () => Promise<boolean>;
+  healthy: (signal?: AbortSignal) => Promise<boolean>;
   waitHealthy: () => Promise<boolean>;
   spawnImpl?: typeof spawn;
   kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
@@ -75,7 +76,8 @@ export class AttachedDaemon {
   }
 
   /** 确保 daemon 在跑。返回 "started" | "adopted" | "shared"（别的 cr 或手工起的）。 */
-  async ensure(): Promise<"started" | "adopted" | "shared" | "owned"> {
+  async ensure(waitHealthy = this.#opts.waitHealthy, signal?: AbortSignal): Promise<"started" | "adopted" | "shared" | "owned"> {
+    signal?.throwIfAborted();
     if (this.#ownedPid !== undefined && this.#alive(this.#ownedPid)) return "owned";
     const rec = this.#readPid();
     if (rec !== undefined && this.#alive(rec.pid)) {
@@ -87,12 +89,13 @@ export class AttachedDaemon {
       }
       return "shared";
     }
-    if (await this.#opts.healthy()) return "shared";
-    await this.start();
+    if (await this.#opts.healthy(signal)) return "shared";
+    signal?.throwIfAborted();
+    await this.start(waitHealthy);
     return "started";
   }
 
-  async start(): Promise<boolean> {
+  async start(waitHealthy = this.#opts.waitHealthy): Promise<boolean> {
     const program = this.#opts.program();
     mkdirSync(dirname(this.#opts.logFile), { recursive: true });
     const fd = openSync(this.#opts.logFile, "a");
@@ -120,7 +123,7 @@ export class AttachedDaemon {
     } finally {
       closeSync(fd);
     }
-    return this.#opts.waitHealthy();
+    return waitHealthy();
   }
 
   #own(pid: number): void {
@@ -150,7 +153,8 @@ export class AttachedDaemon {
   }
 
   /** 停止本进程拥有（或可认领）的 daemon，等它退出（最多 15 秒）。 */
-  async stop(): Promise<boolean> {
+  async stop(signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted();
     let pid = this.#ownedPid;
     if (pid === undefined) {
       const rec = this.#readPid();
@@ -162,7 +166,7 @@ export class AttachedDaemon {
     } catch {
       // 已退出
     }
-    for (let i = 0; i < 75 && this.#alive(pid); i += 1) await new Promise((r) => setTimeout(r, 200));
+    for (let i = 0; i < 75 && this.#alive(pid); i += 1) await delay(200, undefined, signal ? { signal } : {});
     if (this.#alive(pid)) {
       try {
         this.#kill(pid, "SIGKILL");
@@ -175,8 +179,9 @@ export class AttachedDaemon {
     return true;
   }
 
-  async restart(): Promise<boolean> {
-    await this.stop();
-    return this.start();
+  async restart(waitHealthy = this.#opts.waitHealthy, signal?: AbortSignal): Promise<boolean> {
+    await this.stop(signal);
+    signal?.throwIfAborted();
+    return this.start(waitHealthy);
   }
 }

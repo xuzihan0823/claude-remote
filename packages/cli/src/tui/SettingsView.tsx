@@ -1,0 +1,309 @@
+import { Box, Text, useInput } from "ink";
+import TextInput from "ink-text-input";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+
+import { displayWidth, fit } from "../format.js";
+import { snapshotRelayLine } from "../relay.js";
+import type { TuiExit } from "./App.js";
+import type { ConfigValue, DaemonSnapshot, TuiDeps } from "./deps.js";
+import { RelayForm } from "./RelayForm.js";
+import { theme } from "./theme.js";
+import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
+
+const tabs = [
+  { id: "settings", label: "Daemon 配置" },
+  { id: "pair", label: "手机配对" },
+  { id: "relay", label: "Relay 节点" },
+] as const;
+export type SettingsTab = (typeof tabs)[number]["id"];
+export type RelayAction = "status" | "on" | "off" | "add" | "remove";
+
+type SettingsControls = {
+  deps: TuiDeps;
+  snap: DaemonSnapshot | undefined;
+  width: number;
+  rows: number;
+  active: boolean;
+  close: () => void;
+  commands: () => void;
+  switchTab: (delta: number) => void;
+  flash: (message: string) => void;
+  popover?: ReactNode;
+};
+
+export function SettingsView({ tab, relayAction, selectTab, finish, refresh, ...props }: Omit<SettingsControls, "switchTab"> & {
+  tab: SettingsTab;
+  relayAction: RelayAction | undefined;
+  selectTab: (tab: SettingsTab) => void;
+  finish: (exit: TuiExit) => void;
+  refresh: () => void;
+}): React.JSX.Element {
+  const selected = tabs.findIndex(({ id }) => id === tab);
+  const switchTab = (delta: number): void => selectTab(tabs[(selected + delta + tabs.length) % tabs.length]!.id);
+  const controls = { ...props, switchTab };
+  return (
+    <Box flexDirection="column">
+      <Box gap={props.width < 48 ? 1 : 3}>
+        {tabs.map(({ id, label }) => (
+          <Text key={id} bold={id === tab} color={id === tab ? theme.highlight : theme.muted} wrap="truncate-end">
+            {id === tab ? "▎ " : ""}{label}
+          </Text>
+        ))}
+      </Box>
+      <Rule width={props.width} />
+      {tab === "settings" && <ConfigTab {...controls} finish={finish} refresh={refresh} />}
+      {tab === "pair" && <PairTab {...controls} />}
+      {tab === "relay" && <RelayTab {...controls} initialAction={relayAction} refresh={refresh} />}
+      {props.popover}
+    </Box>
+  );
+}
+
+function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab, flash, finish, refresh, popover }: SettingsControls & {
+  finish: (exit: TuiExit) => void;
+  refresh: () => void;
+}): React.JSX.Element {
+  const [values, setValues] = useState(deps.config.read);
+  const [index, setIndex] = useState(0);
+  const [editing, setEditing] = useState<string>();
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  const applying = useRef<AbortController | undefined>(undefined);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; applying.current?.abort(); };
+  }, []);
+  const time = useClock(busy, 80);
+  const entry = values[index];
+
+  const apply = async (message: string, reloadTo?: SettingsTab): Promise<void> => {
+    setValues(deps.config.read());
+    if (!deps.control.available || !snap?.reachable) {
+      if (reloadTo) finish({ kind: "reload", then: reloadTo });
+      else flash(`${message}，daemon 下次启动时生效`);
+      return;
+    }
+    const controller = new AbortController();
+    applying.current = controller;
+    setBusy(true);
+    try {
+      const restart = reloadTo && deps.control.restartConfigured ? deps.control.restartConfigured : deps.control.restart;
+      const ready = await restart(controller.signal);
+      if (controller.signal.aborted) return;
+      if (reloadTo) finish({ kind: "reload", then: reloadTo });
+      else flash(ready ? `${message}，daemon 已重启` : `${message}，重启后未检测到 daemon · /logs 查看日志`);
+    } catch (error) {
+      if (!controller.signal.aborted) flash(`${message}，重启失败：${errorText(error)}`);
+    } finally {
+      applying.current = undefined;
+      if (!controller.signal.aborted && mounted.current) {
+        setBusy(false);
+        refresh();
+      }
+    }
+  };
+
+  function save(value: ConfigValue, raw: string): void {
+    if (applying.current) return;
+    try {
+      deps.config.set(value.field, raw);
+      setEditing(undefined);
+      if (value.field.hosting) finish({ kind: "reload", then: "settings" });
+      else void apply(`${value.field.label} ${raw.trim() === "" ? "已恢复默认" : "已保存"}`, value.field.affectsCli ? "settings" : undefined);
+    } catch (error) {
+      flash(errorText(error));
+    }
+  }
+
+  useInput((input, key) => {
+    if (applying.current) return;
+    if (confirm) {
+      setConfirm(false);
+      if (input !== "y" || key.ctrl || key.meta || key.eventType === "repeat") { flash("已取消"); return; }
+      try {
+        deps.config.rotateToken();
+        void apply("已生成新 token", "pair");
+      } catch (error) { flash(errorText(error)); }
+      return;
+    }
+    if (editing !== undefined) {
+      if (key.escape) setEditing(undefined);
+      return;
+    }
+    if (key.escape || input === "q") close();
+    else if (input === "/" || (key.shift && key.tab)) commands();
+    else if (key.tab || key.rightArrow) switchTab(1);
+    else if (key.leftArrow) switchTab(-1);
+    else if (key.upArrow || input === "k") setIndex((i) => Math.max(0, i - 1));
+    else if (key.downArrow || input === "j") setIndex((i) => Math.min(values.length, i + 1));
+    else if (key.return) {
+      if (!entry) setConfirm(true);
+      else if (entry.field.hosting) save(entry, (entry.value ?? entry.field.fallback) === "on" ? "off" : "on");
+      else setEditing(entry.value ?? "");
+    } else if (input === "d" && entry?.value !== undefined) save(entry, "");
+  }, { isActive: active });
+  const maxRows = Math.max(1, rows - (popover ? 14 : 7));
+  const start = Math.max(0, index - maxRows + 1);
+  const labelWidth = Math.min(22, Math.floor(width * 0.45));
+  return (
+    <Box flexDirection="column">
+      {[...values, undefined].slice(start, start + maxRows).map((item, i) => {
+        const current = i + start === index;
+        return (
+          <Selection key={item?.field.key ?? "token"} active={current}>
+            <Box>
+              <Text color={current ? theme.highlight : theme.text}>{fit(item?.field.label ?? "重置 token", labelWidth)}</Text>
+              {item && (current && editing !== undefined
+                ? <Box height={1} overflow="hidden" minWidth={0}>
+                    <TextInput value={editing} focus={active} onChange={setEditing}
+                      placeholder={`留空恢复默认（${item.field.fallback}）`} onSubmit={(raw) => save(item, raw)} />
+                  </Box>
+                : <Text color={item.value === undefined ? theme.muted : theme.text} wrap="truncate-end">
+                    {noticeLine(item.value ?? `${item.field.fallback}  默认`, width - labelWidth - 4)}
+                  </Text>)}
+            </Box>
+          </Selection>
+        );
+      })}
+      <Hint>relay  {snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
+      <Text color={confirm ? theme.warning : theme.muted} wrap="truncate-end">
+        {confirm ? "旧 token 会失效，手机需重新扫码。按 y 确认，其他键取消"
+          : noticeLine(entry?.field.hint ?? "生成新的访问凭据", width)}
+      </Text>
+      {busy ? <Text color={theme.accent}>{spinnerAt(time)} 重启中…</Text>
+        : <Hint>{editing === undefined ? "↑↓ 选择 · Enter 修改 · d 恢复默认 · Tab 切换 · Esc 返回" : "Enter 保存 · Esc 取消"}</Hint>}
+    </Box>
+  );
+}
+
+function PairTab({ deps, width, active, close, commands, switchTab }: SettingsControls): React.JSX.Element {
+  const [state, setState] = useState<{ qr?: string; bases?: string[]; error?: string }>();
+  const [cycle, setCycle] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setState(undefined);
+    void deps.pair(controller.signal).then(
+      (data) => { if (!controller.signal.aborted) setState(data ?? {}); },
+      (error: unknown) => { if (!controller.signal.aborted) setState({ error: errorText(error) }); },
+    );
+    return () => controller.abort();
+  }, [cycle, deps]);
+  useInput((input, key) => {
+    if (key.escape || input === "q") close();
+    else if (input === "/" || (key.shift && key.tab)) commands();
+    else if (key.tab || key.rightArrow) switchTab(1);
+    else if (key.leftArrow) switchTab(-1);
+    else if (input === "r") setCycle((value) => value + 1);
+  }, { isActive: active });
+  const fits = state?.qr?.split("\n").every((line) => displayWidth(plainText(line)) <= width);
+  return (
+    <Box flexDirection="column">
+      {state === undefined ? <Hint>正在生成二维码…</Hint>
+        : state.qr === undefined ? <Text color={theme.warning} wrap="truncate-end">{state.error ?? "没有可配对的地址，请检查本机通道或添加 Relay"}</Text>
+          : <>
+              {fits ? <Text>{state.qr.trimEnd()}</Text> : <Text color={theme.warning} wrap="truncate-end">窗口太窄，放宽终端后可显示二维码</Text>}
+              {fits && <Hint>用手机相机扫码 · 二维码含访问凭据</Hint>}
+              {state.bases?.map((base) => <Hint key={base}>{plainText(base)}</Hint>)}
+            </>}
+      <Hint>r 刷新 · Tab 切换 · / 命令 · Esc 返回</Hint>
+    </Box>
+  );
+}
+
+function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab, refresh, popover, initialAction }: SettingsControls & {
+  initialAction: RelayAction | undefined;
+  refresh: () => void;
+}): React.JSX.Element {
+  const [form, setForm] = useState(initialAction === "add");
+  const [confirm, setConfirm] = useState<string>();
+  const [index, setIndex] = useState(0);
+  const [output, setOutput] = useState<{ action: RelayAction; lines: string[]; code?: number }>();
+  const [offset, setOffset] = useState<number | undefined>();
+  const request = useRef<AbortController | undefined>(undefined);
+  const time = useClock(output?.code === undefined && output !== undefined, 80);
+  const entries = snap?.relayFile?.relays ?? [];
+  const selected = Math.min(index, Math.max(0, entries.length - 1));
+  const run = (action: RelayAction, ...args: string[]): void => {
+    if (request.current !== undefined) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setForm(false);
+    setOffset(undefined);
+    setOutput({ action, lines: [] });
+    const report = (line: string): void => {
+      if (!controller.signal.aborted) setOutput((value) => value && { ...value, lines: [...value.lines, ...line.split("\n")] });
+    };
+    const complete = (code: number): void => {
+      if (controller.signal.aborted) return;
+      request.current = undefined;
+      setOutput((value) => value && { ...value, code });
+      refresh();
+    };
+    void deps.relay([action, ...args], report, controller.signal).then(complete, (error: unknown) => {
+      report(`✗ ${errorText(error)}`);
+      complete(1);
+    });
+  };
+  // Commands mount a fresh panel. Cleanup invalidates callbacks from its previous request.
+  useEffect(() => {
+    if (initialAction && initialAction !== "add" && initialAction !== "remove") run(initialAction);
+    return () => { request.current?.abort(); request.current = undefined; };
+  }, [deps, initialAction]);
+
+  const capacity = Math.max(1, Math.min(entries.length, Math.floor((rows - 9) / 2)));
+  const first = Math.max(0, selected - capacity + 1);
+  const height = Math.max(1, rows - Math.min(entries.length, capacity) - (popover ? 15 : 8));
+  const end = Math.max(0, (output?.lines.length ?? 0) - height);
+  const start = Math.min(offset ?? end, end);
+  useInput((input, key) => {
+    if (confirm !== undefined) {
+      setConfirm(undefined);
+      if (input === "y" && !key.ctrl && !key.meta && key.eventType !== "repeat") run("remove", confirm);
+      return;
+    }
+    if (key.escape) {
+      if (form) setForm(false);
+      else close();
+      return;
+    }
+    if (form) return;
+    if (input === "/" || (key.shift && key.tab)) commands();
+    else if (key.tab || key.rightArrow) switchTab(1);
+    else if (key.leftArrow) switchTab(-1);
+    else if (input === "q") close();
+    else if (key.upArrow || input === "k") setIndex(Math.max(0, selected - 1));
+    else if (key.downArrow || input === "j") setIndex(Math.min(entries.length - 1, selected + 1));
+    else if (key.pageUp) setOffset(Math.max(0, start - height));
+    else if (key.pageDown) setOffset(start + height >= end ? undefined : start + height);
+    else if (request.current === undefined) {
+      if (input === "a") setForm(true);
+      else if (input === "g" || key.return) run("status");
+      else if (input === "e") run(snap?.relayFile?.enabled ? "off" : "on");
+      else if (input === "d") setConfirm(entries[selected]?.url);
+    }
+  }, { isActive: active });
+  if (form) return <RelayForm width={width} active={active} save={(url, secret) => run("add", url, secret)} />;
+  return (
+    <Box flexDirection="column">
+      {entries.slice(first, first + capacity).map((entry, i) => {
+        const state = snap?.connect?.relays.find((relay) => relay.base === entry.base && entry.base !== undefined)?.state;
+        return (
+          <Selection key={entry.url} active={i + first === selected}>
+            <Text wrap="truncate-end"><Text color={state === "connected" ? theme.online : state === "error" ? theme.error : theme.muted}>
+              {state === "connected" ? "●" : state === "connecting" ? "◐" : "○"}</Text> {plainText(entry.url)}</Text>
+          </Selection>
+        );
+      })}
+      <Hint>Relay {snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
+      {output && <>
+        {output.lines.slice(start, start + height).map((line, i) => (
+          <Text key={i} color={line.startsWith("✗") ? theme.error : theme.text} wrap="truncate-end">{noticeLine(line, width)}</Text>
+        ))}
+        {output.code === undefined && <Text color={theme.accent}>{spinnerAt(time)} 处理中…</Text>}
+      </>}
+      {confirm !== undefined ? <Text color={theme.warning} wrap="truncate-end">移除 {plainText(confirm)}？按 y 确认</Text>
+        : <Hint>a 添加 · e 启用/停用 · d 移除 · g 诊断 · Tab 切换 · Esc 返回</Hint>}
+    </Box>
+  );
+}

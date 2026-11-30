@@ -1,26 +1,53 @@
 import { CONFIG_FIELDS } from "../src/config.js";
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { afterEach, test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { render } from "ink-testing-library";
+import { render as inkRender } from "ink-testing-library";
+import type { ReactElement } from "react";
 
-import type { ApprovalCard, Decision, ServerFrame, SessionSummary } from "../src/api.js";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { Api, ApiError, type ApprovalCard, type Decision, type RenderMessage, type ServerFrame, type SessionSummary } from "../src/api.js";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { readConfig, rotateToken, setConfig } from "../src/config.js";
 import { configuredRelayBases, type DaemonSnapshot } from "../src/daemon-control.js";
 import { readRelayFile, runRelay } from "../src/relay.js";
+import { PixelLogo } from "../src/tui/PixelLogo.js";
 import { App, type TuiExit } from "../src/tui/App.js";
 import type { TuiDeps } from "../src/tui/deps.js";
 
+type Screen = ReturnType<typeof inkRender>;
+const screens: Screen[] = [];
+const fixtures: string[] = [];
+afterEach(() => {
+  for (const screen of screens.splice(0)) { screen.unmount(); screen.cleanup(); }
+  for (const root of fixtures.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+
+function resize(screen: Screen, columns: number, rows = 30): void {
+  Object.defineProperties(screen.stdout, { columns: { value: columns, configurable: true }, rows: { value: rows, configurable: true } });
+  screen.stdout.emit("resize");
+}
+
+function render(tree: ReactElement, columns = 100, rows = 30): Screen {
+  const screen = inkRender(tree);
+  screens.push(screen);
+  resize(screen, columns, rows);
+  return screen;
+}
+
+async function key(screen: Screen, input: string): Promise<void> {
+  screen.stdin.write(input);
+  await settle();
+}
+
 const now = Date.now();
 const sessions: SessionSummary[] = [
-  { sessionId: "a1b2c3d4-0000-4000-8000-000000000001", cwd: "/Users/mac/code/claude-remote", projectDirName: "x",
+  { sessionId: "a1b2c3d4-0000-4000-8000-000000000001", cwd: "/projects/claude-remote", projectDirName: "x",
     title: "修复 WS 半开连接检测", lastPreview: "", lastActiveAt: now - 3_600_000, sizeBytes: 1, status: "idle" },
-  { sessionId: "e5f6a7b8-0000-4000-8000-000000000002", cwd: "/Users/mac/code/pi-remote", projectDirName: "y",
+  { sessionId: "e5f6a7b8-0000-4000-8000-000000000002", cwd: "/projects/pi-remote", projectDirName: "y",
     title: "Relay 重连丢消息", lastPreview: "", lastActiveAt: now - 60_000, sizeBytes: 1, status: "daemon-driving" },
 ];
 const card: ApprovalCard = {
@@ -29,10 +56,13 @@ const card: ApprovalCard = {
 };
 
 function fakeDeps(overrides: Partial<TuiDeps> = {}) {
-  const calls = { decide: [] as Array<[string, Decision]>, search: [] as Array<[string, boolean]>, sent: [] as string[], restarts: 0 };
-  const envFile = join(mkdtempSync(join(tmpdir(), "cr-tui-")), ".env");
+  const calls = { decide: [] as Array<[string, Decision]>, search: [] as Array<[string, boolean]>, sent: [] as Array<[string, string]>, steered: [] as Array<[string, string, string | undefined]>, aborted: [] as Array<[string, string | undefined]>, subscriptions: [] as string[], unsubscriptions: [] as string[], closed: 0, restarts: 0 };
+  const root = mkdtempSync(join(tmpdir(), "cr-tui-"));
+  fixtures.push(root);
+  const envFile = join(root, ".env");
   writeFileSync(envFile, "BRIDGE_TOKEN=old-token\n");
   let push: ((f: ServerFrame) => void) | undefined;
+  let connection: ((connected: boolean) => void) | undefined;
   const snap: DaemonSnapshot = {
     launchd: { loaded: true, installed: true, pid: 1 }, reachable: true, unauthorized: false,
     version: "0.1.0", claudeCliVersion: "2.1.0", uptimeMs: 3 * 86_400_000, sessions, pending: [card],
@@ -46,21 +76,27 @@ function fakeDeps(overrides: Partial<TuiDeps> = {}) {
       },
       messages: async () => ({ messages: [{ seq: 1, blockIndex: 0, uuid: "u", role: "user", kind: "text", text: "你好" }], hasMore: false }),
       send: async (_id: string, text: string) => {
-        calls.sent.push(text);
+        calls.sent.push([_id, text]);
         return { runId: "r" };
       },
-      abort: async () => ({}),
+      steer: async (sessionId, text, options) => {
+        calls.steered.push([sessionId, text, options?.runId]);
+        return { sessionId, runId: options?.runId ?? "r", clientMessageId: options?.clientMessageId ?? "steer",
+          state: "queued", revision: 1, text };
+      },
+      abort: async (id, options) => { calls.aborted.push([id, options?.runId]); return {}; },
       decide: async (id: string, d: Decision) => {
         calls.decide.push([id, d]);
         return { status: d.type === "allow_once" ? "allowed" : "denied" };
       },
       pending: async () => [card],
-    } as unknown as TuiDeps["api"],
+    },
     snapshot: async () => snap,
     connect: (handlers) => {
       push = handlers.onFrame;
-      handlers.onConnection?.(true);
-      return { subscribe() {}, unsubscribe() {}, close() {} };
+      connection = handlers.onConnection;
+      connection?.(true);
+      return { subscribe: (id) => { calls.subscriptions.push(id); }, unsubscribe: (id) => { calls.unsubscriptions.push(id); }, close: () => { calls.closed += 1; } };
     },
     control: {
       available: true,
@@ -77,11 +113,11 @@ function fakeDeps(overrides: Partial<TuiDeps> = {}) {
       rotateToken: () => void rotateToken(envFile),
     },
     relay: async () => 0,
-    pair: async () => ({ qr: "[QR]", bases: ["http://100.64.0.10:8787"] }),
+    pair: async () => ({ qr: "[QR]", bases: ["http://203.0.113.10:8787"] }),
     readLogTail: () => ["line 1", "error: boom"],
     ...overrides,
   };
-  return { deps, calls, envFile, push: (f: ServerFrame) => push?.(f) };
+  return { deps, calls, envFile, push: (f: ServerFrame) => push?.(f), connection: (up: boolean) => connection?.(up) };
 }
 
 async function settle(ms = 80): Promise<void> {
@@ -97,18 +133,51 @@ async function slashCommand(ui: ReturnType<typeof render>, name: string): Promis
   await settle();
 }
 
-test("主界面：会话列表、运行状态、待审批横幅、预览", async () => {
-  const { deps } = fakeDeps();
-  const ui = render(<App deps={deps} onExit={() => {}} />);
-  await settle(300);
+test("首页：像素 Logo、运行摘要、五项菜单与数字直达", async () => {
+  const { deps, calls } = fakeDeps();
+  const exits: TuiExit[] = [];
+  const ui = render(<App deps={deps} onExit={(exit) => exits.push(exit)} />);
+  await settle();
   const frame = ui.lastFrame() ?? "";
-  assert.match(frame, /Claude Remote/);
+  assert.match(frame, /[█▀▄]{2,}/);
   assert.match(frame, /运行中\s+3d 0h/);
-  assert.match(frame, /claude-remote\s+修复 WS 半开连接检测/);
-  assert.match(frame, /pi-remote\s+Relay 重连丢消息/);
-  assert.match(frame, /1 个待审批：Bash rm -rf build/);
-  assert.match(frame, /你\s+你好/);
-  ui.unmount();
+  assert.match(frame, /claude 2\.1\.0 · Relay 未配置/);
+  assert.match(frame, /1 个待审批/);
+  for (const [index, label] of ["进入聊天接管", "配置设置", "检测", "重启", "退出"].entries()) {
+    assert.ok(frame.includes(`${index + 1}  ${label}`));
+  }
+  await key(ui, "1");
+  assert.match(ui.lastFrame() ?? "", /会话列表/);
+  await key(ui, "\x1b");
+  await key(ui, "2");
+  assert.match(ui.lastFrame() ?? "", /Daemon 配置/);
+  await key(ui, "\x1b");
+  await key(ui, "3");
+  assert.match(ui.lastFrame() ?? "", /Admin Socket/);
+  await key(ui, "\x1b");
+  await key(ui, "4");
+  assert.equal(calls.restarts, 1);
+  assert.match(ui.lastFrame() ?? "", /daemon 已重启/);
+  assert.deepEqual(exits, []);
+  await key(ui, "5");
+  assert.deepEqual(exits, [{ kind: "quit" }]);
+});
+
+test("Logo：宽屏同排、中屏堆叠、窄屏徽章单行", async () => {
+  const ui = render(<PixelLogo columns={88} />, 88);
+  await settle();
+  const wide = (ui.lastFrame() ?? "").trimEnd().split("\n");
+  assert.equal(wide.length, 3);
+  assert.ok(wide.every((line) => line.trimEnd().length >= 55));
+  ui.rerender(<PixelLogo columns={52} />);
+  await settle();
+  const medium = (ui.lastFrame() ?? "").trimEnd().split("\n");
+  assert.equal(medium.length, 7);
+  assert.ok(medium.every((line) => line.trimEnd().length < 35));
+  resize(ui, 24);
+  ui.rerender(<PixelLogo columns={24} />);
+  await settle();
+  assert.equal(ui.lastFrame()?.trimEnd(), "▟█▙ CLAUDE REMOTE");
 });
 
 test("审批：a 进入、y 允许一次；WS resolved 后横幅消失", async () => {
@@ -129,10 +198,10 @@ test("审批：a 进入、y 允许一次；WS resolved 后横幅消失", async (
   await settle();
   push({ type: "approval", interaction: { ...card, interactionId: "int-2", toolName: "Edit", input: { file_path: "/a.ts" } } });
   await settle();
-  assert.match(ui.lastFrame() ?? "", /1 个待审批：Edit \/a\.ts/);
+  assert.match(ui.lastFrame() ?? "", /1 个待审批 · a 处理/);
   push({ type: "approval.resolved", interactionId: "int-2", status: "allowed" });
   await settle();
-  assert.doesNotMatch(ui.lastFrame() ?? "", /待审批/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /\d 个待审批/);
   ui.unmount();
 });
 
@@ -152,39 +221,61 @@ test("搜索：/search 输入关键词，Tab 切全文，结果带片段", async
   ui.unmount();
 });
 
-test("o：空闲会话退出 TUI 去 resume；运行中的会话拒绝接管", async () => {
+test("聊天：窄屏切换列表/对话，Ctrl+O 只接管空闲会话", async () => {
   const exits: TuiExit[] = [];
-  const { deps } = fakeDeps();
-  const ui = render(<App deps={deps} onExit={(e) => exits.push(e)} />);
-  await settle(200);
-  ui.stdin.write("j"); // 选中运行中的 pi-remote
+  const { deps, calls } = fakeDeps();
+  const ui = render(<App deps={deps} onExit={(e) => exits.push(e)} initialView="main" />, 80);
   await settle();
-  ui.stdin.write("o");
-  await settle();
-  assert.equal(exits.length, 0);
-  assert.match(ui.lastFrame() ?? "", /会话正运行中，现在接管会和另一端抢/);
-  ui.stdin.write("k");
-  await settle();
-  ui.stdin.write("o");
-  await settle();
-  assert.equal(exits.length, 1);
-  assert.equal(exits[0]?.kind, "resume");
-  ui.unmount();
+  assert.match(ui.lastFrame() ?? "", /会话列表/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /你好/);
+  assert.deepEqual(calls.subscriptions, []);
+  await key(ui, "j");
+  await key(ui, "\r");
+  assert.doesNotMatch(ui.lastFrame() ?? "", /会话列表/);
+  assert.match(ui.lastFrame() ?? "", /你好/);
+  await key(ui, "\x0f");
+  assert.deepEqual(exits, []);
+  assert.match(ui.lastFrame() ?? "", /空闲后可接管/);
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /会话列表/);
+  assert.deepEqual(calls.unsubscriptions, [sessions[1]!.sessionId]);
+  await key(ui, "k");
+  await key(ui, "\x0f");
+  assert.deepEqual(exits, [{ kind: "resume", session: sessions[0] }]);
 });
 
-test("会话视图：Enter 进入，输入回复经 daemon 发送", async () => {
-  const { deps, calls } = fakeDeps();
-  const ui = render(<App deps={deps} onExit={() => {}} />);
-  await settle(200);
-  ui.stdin.write("\r");
+test("聊天：宽屏双栏随选切换，空闲发送与运行中引导、中止", async () => {
+  const { deps, calls, push } = fakeDeps();
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="chat" />, 114);
   await settle();
-  assert.match(ui.lastFrame() ?? "", /经 daemon 发送/);
-  ui.stdin.write("继续");
-  await settle(30);
-  ui.stdin.write("\r");
+  assert.match(ui.lastFrame() ?? "", /会话列表.*空闲/);
+  assert.match(ui.lastFrame() ?? "", /你好/);
+  assert.deepEqual(calls.subscriptions, [sessions[0]!.sessionId]);
+  await key(ui, "\t");
+  await key(ui, "继续");
+  await key(ui, "\r");
+  assert.deepEqual(calls.sent, [[sessions[0]!.sessionId, "继续"]]);
+  assert.match(ui.lastFrame() ?? "", /已发送[\s\S]*继续/);
+  await key(ui, "\x1b");
+  await key(ui, "j");
+  assert.deepEqual(calls.subscriptions, sessions.map(({ sessionId }) => sessionId));
+  assert.deepEqual(calls.unsubscriptions, [sessions[0]!.sessionId]);
+  push({ type: "session-state", sessionId: sessions[1]!.sessionId, status: "daemon-driving", activeRunId: "run-2" });
+  await key(ui, "\t");
+  await key(ui, "补充要求");
+  await key(ui, "\r");
+  assert.deepEqual(calls.steered, [[sessions[1]!.sessionId, "补充要求", "run-2"]]);
+  assert.match(ui.lastFrame() ?? "", /引导已排队[\s\S]*补充要求/);
+  await key(ui, "\x03");
+  assert.deepEqual(calls.aborted, [[sessions[1]!.sessionId, "run-2"]]);
+  assert.match(ui.lastFrame() ?? "", /已请求中止当前轮次/);
+  resize(ui, 103);
   await settle();
-  assert.deepEqual(calls.sent, ["继续"]);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /会话列表/);
+  assert.match(ui.lastFrame() ?? "", /引导已排队/);
   ui.unmount();
+  assert.equal(calls.closed, 1);
+  assert.deepEqual(calls.unsubscriptions, sessions.map(({ sessionId }) => sessionId));
 });
 
 test("daemon 未运行：提示按 s 启动，s 调用 up", async () => {
@@ -195,7 +286,7 @@ test("daemon 未运行：提示按 s 启动，s 调用 up", async () => {
   });
   const ui = render(<App deps={deps} onExit={() => {}} />);
   await settle(200);
-  assert.match(ui.lastFrame() ?? "", /未运行 · 按 s 启动/);
+  assert.match(ui.lastFrame() ?? "", /离线[\s\S]*s 启动/);
   ui.stdin.write("s");
   await settle();
   assert.equal(upCalled, true);
@@ -335,7 +426,7 @@ test("会话详情：PgUp 翻历史停在原地，PgDn 回到底部跟随新消�
   const many = Array.from({ length: 40 }, (_, i) => ({ seq: i + 1, blockIndex: 0, uuid: `u${i}`, role: "user" as const, kind: "text" as const, text: `第${i}行` }));
   const { deps, push } = fakeDeps();
   deps.api = { ...deps.api!, messages: async () => ({ messages: many, hasMore: false }) } as NonNullable<TuiDeps["api"]>;
-  const ui = render(<App deps={deps} onExit={() => {}} />);
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="chat" />);
   await settle(200);
   ui.stdin.write("\r");
   await settle();
@@ -385,15 +476,15 @@ test("命令面板：筛选、方向键执行与 Esc 恢复搜索", async (t) =>
 
   ui.stdin.write("\x1b[Z");
   await settle();
-  ui.stdin.write("\x1b[B");
+  ui.stdin.write("aprvl");
   await settle();
   ui.stdin.write("\r");
   await settle();
   assert.match(ui.lastFrame() ?? "", /Run Bash\?/);
-  assert.deepEqual(calls.decide, []);
+  assert.equal(calls.decide.length, 0);
   ui.stdin.write("\x1b");
   await settle();
-  ui.stdin.write(":");
+  ui.stdin.write("\x1b[Z");
   await settle();
   ui.stdin.write("配对");
   await settle();
@@ -528,14 +619,14 @@ test("会话详情：长回复完整换行，保留代码缩进和空行", async
     messages: [{ seq: 1, blockIndex: 0, uuid: "u", role: "assistant", kind: "text", text: `回复开头\n${longLine}\n\n代码：\n    const value = 1;` }],
     hasMore: false,
   }) };
-  const ui = render(<App deps={deps} onExit={() => {}} />);
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="chat" />);
   t.after(ui.unmount);
   await settle(200);
   ui.stdin.write("\r");
   await settle();
   const frame = ui.lastFrame() ?? "";
   assert.match(frame, /回复开头/);
-  assert.match(frame, /回答末尾\n *\n *代码：\n {12}const value = 1;/);
+  assert.match(frame, /回答(?:\n +)?末尾\n *\n *代码：\n {8}const value = 1;/);
   assert.doesNotMatch(frame, /中…/);
 });
 
@@ -553,4 +644,367 @@ test("底部提示只留常用键，其余收进帮助页", async () => {
   assert.match(help, /cr pair \/ logs \/ status \/ relay/);
   assert.match(help, /PgUp\/PgDn/);
   ui.unmount();
+});
+
+function block(seq: number, fields: Partial<RenderMessage>): RenderMessage {
+  return { seq, blockIndex: 0, uuid: `message-${seq}`, role: "assistant", kind: "text", ...fields };
+}
+
+test("聊天流按会话与 UTF-16 offset 拼接，重复、冲突、缺口、落盘和 clear", async () => {
+  const { deps, push } = fakeDeps();
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="session" />, 82);
+  await settle();
+  const id = sessions[0]!.sessionId;
+  const stream = (offset: number, text: string, key = "response:0", sessionId = id): void =>
+    push({ type: "stream", sessionId, key, offset, text });
+  stream(0, "甲🙂");
+  stream(3, "乙");
+  stream(3, "乙");
+  stream(2, "错误重叠");
+  stream(9, "错误缺口");
+  stream(0, "其他会话", "response:0", sessions[1]!.sessionId);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /甲🙂乙/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /乙乙|错误重叠|错误缺口|其他会话/);
+  push({ type: "message", sessionId: id, message: block(3, { blockIndex: 2, apiMessageId: "response", text: "甲🙂乙" }) });
+  stream(0, "甲🙂乙");
+  stream(0, "临时草稿", "other:0");
+  await settle();
+  assert.equal(ui.lastFrame()?.match(/甲🙂乙/g)?.length, 1);
+  assert.match(ui.lastFrame() ?? "", /临时草稿/);
+  push({ type: "stream", sessionId: id, clear: true });
+  await settle();
+  assert.doesNotMatch(ui.lastFrame() ?? "", /临时草稿/);
+  assert.match(ui.lastFrame() ?? "", /甲🙂乙/);
+});
+
+test("聊天将工具调用和结果按 ID 配对，展示任务、思考与详情", async () => {
+  const { deps, push } = fakeDeps();
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="session" />, 95, 36);
+  await settle();
+  const id = sessions[0]!.sessionId;
+  push({ type: "session-state", sessionId: id, status: "daemon-driving", activeRunId: "run" });
+  const message = (seq: number, fields: Partial<RenderMessage>): void => push({ type: "message", sessionId: id, message: block(seq, fields) });
+  message(2, { kind: "thinking", text: "检查入口\n继续推演边界" });
+  message(3, { kind: "tool_use", toolUseId: "test", toolName: "Bash", toolInput: { command: "pnpm test" } });
+  message(4, { kind: "tool_use", toolUseId: "bad", toolName: "Edit", toolInput: { file_path: "packages/cli/src/tui/App.tsx" } });
+  message(5, { kind: "tool_use", toolUseId: "running", toolName: "Read", toolInput: { file_path: "README.md" } });
+  message(6, { kind: "tool_result", toolUseId: "bad", role: "user", text: "文件不可写", isError: true });
+  message(7, { kind: "tool_result", toolUseId: "test", role: "user", text: "通过 15 项\n没有跳过" });
+  push({ type: "task", sessionId: id, runId: "run", taskId: "worker", status: "running", revision: 1, description: "检查后台任务" });
+  push({ type: "task", sessionId: id, runId: "run", taskId: "worker", status: "completed", revision: 2, description: "检查后台任务" });
+  push({ type: "task", sessionId: id, runId: "run", taskId: "worker", status: "failed", revision: 1, description: "旧事件" });
+  await settle();
+  const frame = ui.lastFrame() ?? "";
+  assert.match(frame, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] +Read +README\.md/);
+  assert.match(frame, /✓ Bash +pnpm test · 通过 15 项/);
+  assert.match(frame, /✗ Edit +packages\/cli\/src\/tui\/App\.tsx · 文件不可写/);
+  assert.match(frame, /✓ 检查后台任务/);
+  assert.match(frame, /◇ 思考 · 检查入口/);
+  assert.doesNotMatch(frame, /继续推演边界|没有跳过|旧事件/);
+  await key(ui, "\x14");
+  assert.match(ui.lastFrame() ?? "", /继续推演边界/);
+  assert.match(ui.lastFrame() ?? "", /没有跳过/);
+  await key(ui, "\x14");
+  assert.doesNotMatch(ui.lastFrame() ?? "", /继续推演边界|没有跳过/);
+});
+
+test("聊天内联审批：草稿和粘贴不触发快捷键，空输入可审批和问答", async () => {
+  const { deps, calls, push } = fakeDeps();
+  const id = sessions[0]!.sessionId;
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="session" />, 87, 33);
+  await settle();
+  push({ type: "approval", interaction: { ...card, interactionId: "inline", sessionId: id } });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /Bash[\s\S]*Run Bash\?[\s\S]*y 允许一次/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /会话列表/);
+  await key(ui, "h");
+  await key(ui, "y");
+  await key(ui, "n");
+  assert.equal(calls.decide.length, 0);
+  assert.match(ui.lastFrame() ?? "", /hyn/);
+  await key(ui, "\x7f");
+  await key(ui, "\x7f");
+  await key(ui, "\x7f");
+  await key(ui, "\x1b[200~y\x1b[201~");
+  assert.equal(calls.decide.length, 0);
+  await key(ui, "\x7f");
+  await key(ui, "y");
+  assert.deepEqual(calls.decide, [["inline", { type: "allow_once" }]]);
+  assert.match(ui.lastFrame() ?? "", /已允许 Bash/);
+  push({ type: "approval", interaction: { ...card, interactionId: "question", sessionId: id, toolName: "AskUserQuestion",
+    kind: "question", questions: [
+      { question: "使用哪种布局？", options: [{ label: "单栏" }, { label: "双栏" }] },
+      { question: "运行哪些检查？", multiSelect: true, options: [{ label: "类型" }, { label: "测试" }] },
+    ] } });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /使用哪种布局/);
+  await key(ui, "2");
+  assert.match(ui.lastFrame() ?? "", /运行哪些检查/);
+  await key(ui, "1");
+  await key(ui, "2");
+  assert.equal(calls.decide.length, 1);
+  await key(ui, "\r");
+  assert.deepEqual(calls.decide[1], ["question", { type: "answer", answers: { "使用哪种布局？": "双栏", "运行哪些检查？": "类型, 测试" } }]);
+  push({ type: "approval", interaction: { ...card, interactionId: "deny", sessionId: id } });
+  await settle();
+  await key(ui, "n");
+  assert.equal(calls.decide[2]?.[1].type, "deny");
+});
+
+test("聊天原地浮层保留会话，Esc 关闭且非空草稿可输入斜杠", async () => {
+  const { deps, calls } = fakeDeps();
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="session" />, 78);
+  await settle();
+  await key(ui, "/");
+  assert.match(ui.lastFrame() ?? "", /你好[\s\S]*命令面板[\s\S]*\/home/);
+  await key(ui, "re");
+  await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /命令面板|\/resume|\/relay/);
+  await key(ui, "\x1b");
+  assert.doesNotMatch(ui.lastFrame() ?? "", /命令面板/);
+  assert.match(ui.lastFrame() ?? "", /你好/);
+  await key(ui, "src");
+  await key(ui, "/");
+  assert.match(ui.lastFrame() ?? "", /src\//);
+  await key(ui, "\r");
+  assert.deepEqual(calls.sent, [[sessions[0]!.sessionId, "src/"]]);
+  await slashCommand(ui, "sttngs");
+  assert.match(ui.lastFrame() ?? "", /Daemon 配置/);
+  assert.deepEqual(calls.unsubscriptions, [sessions[0]!.sessionId]);
+});
+
+test("聊天抢占和旧 daemon 的错误提示，失败时保留草稿", async () => {
+  const { deps, push } = fakeDeps();
+  deps.api!.send = async () => { throw new ApiError(409, "not_idle", undefined, "terminal-driving"); };
+  delete deps.api!.steer;
+  const id = sessions[0]!.sessionId;
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="session" />, 78);
+  await settle();
+  push({ type: "status", sessionId: id, status: "terminal-driving" });
+  await key(ui, "怎么处理");
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /会话正被终端占用/);
+  assert.match(ui.lastFrame() ?? "", /❯ 怎么处理/);
+  push({ type: "session-state", sessionId: id, status: "daemon-driving", activeRunId: "run" });
+  await settle();
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /不支持运行中补充指令/);
+  assert.match(ui.lastFrame() ?? "", /❯ 怎么处理/);
+});
+
+test("聊天切换立即中止旧请求，迟到的历史与旧 WS 帧不污染新会话", async () => {
+  const { deps, push } = fakeDeps();
+  const first = sessions[0]!.sessionId;
+  const second = sessions[1]!.sessionId;
+  let firstSignal: AbortSignal | undefined;
+  let finishOld: ((page: { messages: RenderMessage[]; hasMore: boolean }) => void) | undefined;
+  deps.api!.messages = (id, _limit, options) => id === first
+    ? new Promise((resolve) => { finishOld = resolve; firstSignal = options?.signal; })
+    : Promise.resolve({ messages: [block(1, { text: "新会话正文" })], hasMore: false });
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="chat" />, 110);
+  await settle();
+  await key(ui, "j");
+  assert.equal(firstSignal?.aborted, true);
+  finishOld?.({ messages: [block(200, { text: "旧会话迟到" })], hasMore: false });
+  push({ type: "stream", sessionId: first, key: "old:0", offset: 0, text: "旧会话流帧" });
+  push({ type: "message", sessionId: second, message: block(2, { text: "新会话实时" }) });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /新会话正文[\s\S]*新会话实时/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /旧会话迟到|旧会话流帧/);
+});
+
+test("会话列表加载下一页，历史 PgUp 请求带 beforeSeq", async () => {
+  const { deps } = fakeDeps();
+  const third: SessionSummary = { ...sessions[0]!, sessionId: "third", title: "更早的会话" };
+  const offsets: number[] = [];
+  const before: Array<number | undefined> = [];
+  const base = await deps.snapshot();
+  deps.snapshot = async () => ({ ...base, totalSessions: 3 });
+  deps.api!.sessions = async (_limit, offset) => { offsets.push(offset ?? -1); return { sessions: [third], total: 3 }; };
+  deps.api!.messages = async (_id, _limit, options) => {
+    before.push(options?.beforeSeq);
+    return options?.beforeSeq === undefined ? { messages: [block(12, { text: "最新正文" })], firstSeq: 11, hasMore: true }
+      : { messages: [block(10, { text: "更早正文" })], firstSeq: 10, hasMore: false };
+  };
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="chat" />, 80);
+  await settle();
+  await key(ui, "j");
+  assert.deepEqual(offsets, [2]);
+  await key(ui, "j");
+  assert.match(ui.lastFrame() ?? "", /更早的会话/);
+  await key(ui, "\r");
+  await key(ui, "\x1b[5~");
+  assert.deepEqual(before, [undefined, 11]);
+  assert.match(ui.lastFrame() ?? "", /更早正文[\s\S]*最新正文/);
+});
+
+test("设置 Tab 切换、本机配对与 Relay 启停、移除确认", async () => {
+  const { deps, envFile } = fakeDeps();
+  const url = "https://relay.example.com";
+  const args: string[][] = [];
+  const base = await deps.snapshot();
+  writeFileSync(envFile, `RELAY_URL=${url}\nRELAY_SECRET=${"x".repeat(38)}\n`);
+  deps.snapshot = async () => ({ ...base, relayFile: readRelayFile(envFile) });
+  deps.relay = (command, out, signal) => {
+    args.push(command);
+    return runRelay(command, {
+      envFile, out, signal, fetch, reload: async () => ({ kind: "reloaded" }),
+      restart: async () => assert.fail("应使用热加载"),
+      connectInfo: async () => ({ bases: [], relays: [] }), waitMs: 0,
+    });
+  };
+  let pairSignal: AbortSignal | undefined;
+  deps.pair = async (signal) => { pairSignal = signal; return { qr: "[QR]", bases: ["https://device.example.com"] }; };
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="settings" />);
+  await settle();
+  await key(ui, "\t");
+  assert.match(ui.lastFrame() ?? "", /▎ 手机配对[\s\S]*\[QR\][\s\S]*https:\/\/device\.example\.com/);
+  await key(ui, "\x1b[C");
+  assert.equal(pairSignal?.aborted, true);
+  assert.match(ui.lastFrame() ?? "", /▎ Relay 节点[\s\S]*relay\.example\.com/);
+  await key(ui, "e");
+  assert.equal(readRelayFile(envFile).enabled, false);
+  await key(ui, "e");
+  assert.equal(readRelayFile(envFile).enabled, true);
+  await key(ui, "d");
+  assert.match(ui.lastFrame() ?? "", /按 y 确认/);
+  await key(ui, "x");
+  assert.equal(readRelayFile(envFile).configured, true);
+  await key(ui, "d");
+  await key(ui, "y");
+  assert.equal(readRelayFile(envFile).configured, false);
+  assert.deepEqual(args, [["off"], ["on"], ["remove", url]]);
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /▎ 手机配对/);
+});
+
+test("检测自动执行，重测、日志和离开会中止三个检查分支", async () => {
+  const { deps } = fakeDeps();
+  const base = await deps.snapshot();
+  const signals: Record<"snapshot" | "channels" | "relay", AbortSignal[]> = { snapshot: [], channels: [], relay: [] };
+  deps.snapshot = async (signal, withSessions) => {
+    if (!signal || withSessions !== false) return base;
+    signals.snapshot.push(signal);
+    return base;
+  };
+  deps.localChannels = async (signal) => { signals.channels.push(signal); return ["https://device.example.com"]; };
+  deps.relay = async (args, out, signal) => {
+    assert.deepEqual(args, ["status"]);
+    signals.relay.push(signal);
+    out("阶段1：公网进程在线\n阶段2：认证通过\n阶段3：WS 已连接");
+    await delay(10_000, undefined, { signal });
+    return 0;
+  };
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="doctor" />);
+  await settle();
+  const original = ui.lastFrame() ?? "";
+  assert.match(original, /Daemon +可达 · 0\.1\.0 · 3d 0h · launchd 托管/);
+  assert.match(original, /Claude +2\.1\.0/);
+  assert.match(original, /Admin Socket +可用[\s\S]*device\.example\.com/);
+  assert.match(original, /阶段1：[\s\S]*阶段2：[\s\S]*阶段3：/);
+  for (const group of Object.values(signals)) assert.equal(group.length, 1);
+  await key(ui, "r");
+  assert.equal(signals.relay.length, 2);
+  assert.equal(signals.relay[0]?.aborted, true);
+  await key(ui, "l");
+  assert.match(ui.lastFrame() ?? "", /daemon 日志[\s\S]*error: boom/);
+  for (const group of [signals.channels, signals.relay]) assert.ok(group.every((signal) => signal.aborted));
+  assert.ok(signals.relay.every((signal) => signals.snapshot.includes(signal) && signal.aborted));
+  await key(ui, "l");
+  assert.equal(signals.relay.length, 3);
+  await key(ui, "\x1b");
+  assert.equal(signals.relay[2]?.aborted, true);
+  assert.match(ui.lastFrame() ?? "", /进入聊天接管/);
+});
+
+test("诊断离线时探测本机 CLI 版本，迟到结果不会覆盖日志页", async () => {
+  const { deps } = fakeDeps();
+  const base = await deps.snapshot();
+  let finishVersion: ((version: string) => void) | undefined;
+  let versionSignal: AbortSignal | undefined;
+  deps.snapshot = async () => ({ ...base, reachable: false, claudeCliVersion: "unknown" });
+  deps.claudeVersion = (signal) => new Promise((resolve) => { versionSignal = signal; finishVersion = resolve; });
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="doctor" />);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /离线/);
+  await key(ui, "l");
+  assert.equal(versionSignal?.aborted, true);
+  finishVersion?.("2.5.0 (Claude Code)");
+  await settle();
+  assert.doesNotMatch(ui.lastFrame() ?? "", /2\.5\.0/);
+});
+
+test("Api.steer 发送 daemon 所需轮次与客户端 UUID，显式轮次不再探测", async (t) => {
+  const sessionId = sessions[0]!.sessionId;
+  const trace: Array<{ path: string; method: string | undefined; body: unknown }> = [];
+  t.mock.method(globalThis, "fetch", async (input: string, options?: RequestInit) => {
+    const { pathname } = new URL(input);
+    const body: unknown = typeof options?.body === "string" ? JSON.parse(options.body) : undefined;
+    trace.push({ path: pathname, method: options?.method, body });
+    if (pathname.endsWith("/state")) return Response.json({ activeRunId: "run-current" });
+    return Response.json({ sessionId, state: "queued", revision: 1, ...(body as object) }, { status: 202 });
+  });
+  const api = new Api("http://example.com", "fixture-token");
+  const receipt = await api.steer(sessionId, "引导");
+  assert.deepEqual(trace.map(({ path, method }) => [path, method]), [
+    [`/api/sessions/${sessionId}/state`, "GET"], [`/api/sessions/${sessionId}/steer`, "POST"],
+  ]);
+  assert.match(receipt.clientMessageId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(trace[1]?.body, { runId: "run-current", clientMessageId: receipt.clientMessageId, text: "引导" });
+  await api.steer(sessionId, "显式轮次", { runId: "specific", clientMessageId: "specific-message" });
+  assert.equal(trace.length, 3);
+  assert.deepEqual(trace[2]?.body, { runId: "specific", clientMessageId: "specific-message", text: "显式轮次" });
+});
+
+test("断开 WS 立即禁用审批并清除草稿，重连重新拉取历史", async () => {
+  const { deps, calls, push, connection } = fakeDeps();
+  let historyReads = 0;
+  const id = sessions[1]!.sessionId;
+  deps.api!.messages = async () => {
+    historyReads += 1;
+    return { messages: [block(1, { text: historyReads === 1 ? "旧历史" : "重连正文" })], hasMore: false };
+  };
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="chat" />, 80);
+  await settle();
+  await key(ui, "j");
+  await key(ui, "\r");
+  push({ type: "stream", sessionId: id, key: "before:0", offset: 0, text: "断线前的草稿" });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /断线前的草稿/);
+  connection(false);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /等待实时连接/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /断线前的草稿/);
+  await key(ui, "y");
+  assert.equal(calls.decide.length, 0);
+  await key(ui, "\x7f");
+  connection(true);
+  await settle();
+  assert.equal(historyReads, 2);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /旧历史/);
+  assert.match(ui.lastFrame() ?? "", /重连正文/);
+  assert.equal(calls.subscriptions.length, 1);
+  ui.unmount();
+  assert.deepEqual(calls.unsubscriptions, [id]);
+  assert.equal(calls.closed, 1);
+  assert.equal(ui.stdout.listenerCount("resize"), 0);
+});
+
+test("首页重启有 spinner，重复按键只派发一次，完成后仍可导航", async () => {
+  const { deps } = fakeDeps();
+  let calls = 0;
+  let complete: ((result: boolean) => void) | undefined;
+  deps.control.restart = () => new Promise((resolve) => { calls += 1; complete = resolve; });
+  const ui = render(<App deps={deps} onExit={() => assert.fail("重启应留在 TUI")} />);
+  await settle();
+  await key(ui, "4");
+  assert.match(ui.lastFrame() ?? "", /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] 重启中/);
+  await key(ui, "4");
+  assert.equal(calls, 1);
+  complete?.(true);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /daemon 已重启/);
+  await key(ui, "2");
+  assert.match(ui.lastFrame() ?? "", /Daemon 配置/);
 });
