@@ -58,6 +58,7 @@ async function harness(t: TestContext, options: Pick<DaemonServerOptions, "effor
       cooldownMs: 120000, interactionsDbPath: ":memory:", permissionTimeoutMs: 5000, relays: [] },
     tracker, watcher, approvals, runner, version: "fixture", notifier: async () => {}, claudeCliVersion: () => "2.1.330",
     isCliAlive: async (id) => terminal.has(id),
+    staticExtensionPaths: { configDir: join(root, "claude-config"), globalConfigPath: join(root, "claude.json") },
     ...options,
   });
   t.after(async () => {
@@ -361,6 +362,118 @@ test("P1 /btw is isolated, denies tools, validates requests and preserves the tr
   assert.equal(await readFile(h.sessionFile, "utf8"), original);
 });
 
+test("home workspace shares the cwd whitelist and keeps tracked MCP config out of Git output", async (t) => {
+  const h = await harness(t);
+  const routeFor = (cwd: string) => "/api/workspace?" + new URLSearchParams({ cwd });
+  assert.equal((await h.unauthenticated(routeFor(h.root))).status, 401);
+  for (const path of ["/api/workspace", routeFor(""), routeFor("relative/path"), routeFor("\0")]) {
+    assert.deepEqual(await h.get(path), { status: 400, json: { error: "invalid_cwd" } });
+  }
+  const unlisted = join(h.root, "not-indexed");
+  await mkdir(unlisted);
+  for (const path of ["/api/workspace", "/api/commands", "/api/effort-levels", "/api/files/list"]) {
+    assert.deepEqual(await h.get(path + "?" + new URLSearchParams({ cwd: unlisted })), {
+      status: 400, json: { error: "unknown_cwd" },
+    });
+  }
+  assert.deepEqual(await h.get(routeFor(h.root)), {
+    status: 200, json: { git: { isGitRepo: false }, extensions: { status: "static", mcp: [], plugins: [] } },
+  });
+  const git = (...args: string[]) => runGit("git", args, { cwd: h.root });
+  await git("init", "-q", "-b", "home-fixture");
+  await writeFile(join(h.root, ".mcp.json"), "{}\n");
+  await git("add", ".mcp.json");
+  await git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-qm", "fixture");
+  await writeFile(join(h.root, ".mcp.json"), JSON.stringify({ mcpServers: {
+    "project-web": {
+      type: "http", url: "https://example.com/mcp?secret=fixture-url-secret",
+      headers: { Authorization: "Bearer fixture-header-secret" },
+    },
+    "project-stdio": { command: "/private/workspace/fixture-command", args: ["fixture-args-secret"], env: { TOKEN: "fixture-env-secret" } },
+  } }) + "\n");
+  await mkdir(join(h.root, "claude-config", "plugins"), { recursive: true });
+  await writeFile(join(h.root, "claude-config", "plugins", "installed_plugins.json"), JSON.stringify({
+    version: 2, plugins: { "fixture-plugin@demo": [{ scope: "user", installPath: join(h.root, "private-cache") }] },
+  }));
+  const response = await h.get(routeFor(h.root));
+  assert.equal(response.status, 200);
+  const gitSummary = response.json.git as { branch: string; dirty: boolean; files: Array<Record<string, unknown>> };
+  assert.equal(gitSummary.branch, "home-fixture");
+  assert.equal(gitSummary.dirty, true);
+  assert.equal(Object.hasOwn(gitSummary, "diff"), false);
+  assert.deepEqual(gitSummary.files.find((file) => file.path === ".mcp.json"),
+    { path: ".mcp.json", status: " M", additions: 1, deletions: 1 });
+  assert.deepEqual(response.json.extensions, {
+    status: "static",
+    mcp: [
+      { name: "project-stdio", source: "project", status: "configured" },
+      { name: "project-web", source: "project", status: "configured" },
+    ],
+    plugins: [{ name: "fixture-plugin@demo", source: "user", installed: true }],
+  });
+  assert.deepEqual((await h.get(route("extensions"))).json, response.json.extensions);
+  assert.doesNotMatch(JSON.stringify(response.json), /https?:|private-cache|fixture-command|fixture-[a-z]+-secret/);
+  assert.equal(h.queries.length, 0);
+});
+
+test("workspace file listing HTTP routes hide sensitive entries and cap directory-first results", async (t) => {
+  const h = await harness(t);
+  const outside = await mkdtemp(join(tmpdir(), "cr-list-outside-"));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  const homeList = (path?: string, cwd = h.root) => "/api/files/list?" +
+    new URLSearchParams({ cwd, ...(path === undefined ? {} : { path }) });
+  const sessionList = (path: string, id = ID) => route("files/list", id) + "?" + new URLSearchParams({ path });
+  const big = join(h.root, "big");
+  await Promise.all([mkdir(join(big, "z-directory"), { recursive: true }), mkdir(join(h.root, ".ssh"))]);
+  for (let base = 0; base < 500; base += 50) {
+    await Promise.all(Array.from({ length: 50 }, (_, offset) =>
+      writeFile(join(big, `entry-${String(base + offset).padStart(3, "0")}.txt`), "")));
+  }
+  await Promise.all([
+    ...[".env", ".ENV.local", "key.pem", "signing.key", "key.p8", "push-devices.json", "id_rsa-copy", ".npmrc", ".netrc"]
+      .map((file) => writeFile(join(h.root, file), "fixture")),
+    writeFile(join(outside, "outside-only.txt"), "fixture"),
+    writeFile(join(h.root, "visible.txt"), "fixture"),
+    symlink(outside, join(h.root, "escape")),
+    symlink(".ssh", join(h.root, "sensitive-alias")),
+    symlink(".env", join(h.root, "secret-alias")),
+    symlink("big", join(h.root, "internal-alias")),
+  ]);
+  assert.equal((await h.unauthenticated(homeList())).status, 401);
+  assert.equal((await h.unauthenticated(sessionList(""))).status, 401);
+  assert.deepEqual(await h.get("/api/files/list"), { status: 400, json: { error: "invalid_cwd" } });
+  assert.deepEqual(await h.get(homeList("", outside)), { status: 400, json: { error: "unknown_cwd" } });
+  assert.deepEqual(await h.get(sessionList("", randomUUID())), { status: 404, json: { error: "session_not_found" } });
+  assert.deepEqual(await h.get(sessionList("", "%2e%2e%2Fsecret")), { status: 400, json: { error: "invalid_session_id" } });
+  for (const makeRoute of [homeList, sessionList]) {
+    for (const path of ["../", "big/..", "/absolute", "big\\..", "\0"]) {
+      assert.deepEqual(await h.get(makeRoute(path)), { status: 400, json: { error: "invalid_path" } });
+    }
+    for (const path of [".ssh", "sensitive-alias", "secret-alias", ".ENV.local", ".git"]) {
+      assert.deepEqual(await h.get(makeRoute(path)), { status: 403, json: { error: "sensitive_file" } });
+    }
+    assert.deepEqual(await h.get(makeRoute("escape")), { status: 403, json: { error: "path_outside_workspace" } });
+    assert.deepEqual(await h.get(makeRoute("missing")), { status: 404, json: { error: "file_not_found" } });
+  }
+  const root = await h.get(homeList());
+  assert.deepEqual(root, await h.get(sessionList("")));
+  assert.deepEqual(root, { status: 200, json: { path: "", truncated: false, entries: [
+    { name: "big", path: "big", type: "directory" },
+    { name: "internal-alias", path: "internal-alias", type: "directory" },
+    { name: "projects", path: "projects", type: "directory" },
+    { name: "visible.txt", path: "visible.txt", type: "file" },
+  ] } });
+  const capped = await h.get(homeList("big"));
+  assert.equal(capped.status, 200);
+  assert.deepEqual(capped, await h.get(sessionList("./big/")));
+  assert.equal(capped.json.truncated, true);
+  const entries = capped.json.entries as Array<Record<string, unknown>>;
+  assert.equal(entries.length, 500);
+  assert.deepEqual(entries[0], { name: "z-directory", type: "directory", path: "big/z-directory" });
+  assert.deepEqual(entries[1], { name: "entry-000.txt", type: "file", path: "big/entry-000.txt" });
+  assert.deepEqual(entries.at(-1), { name: "entry-498.txt", type: "file", path: "big/entry-498.txt" });
+});
+
 test("P1 workspace reports Git branch, combined diff and bounded output, projecting MCP status only", { timeout: 8000 }, async (t) => {
   const h = await harness(t);
   assert.deepEqual(await h.get(route("workspace")), {
@@ -535,7 +648,7 @@ test("explicit release protects a run started before or during the live CLI prob
   assert.equal(h.queries[0]?.interrupts, 0);
 });
 
-test("concurrent subscribers recover when a new transcript lands and effort uses its active cwd", async (t) => {
+test("a new session exposes its active cwd before concurrent subscribers see a transcript", async (t) => {
   const cwdSeen: string[] = [];
   const h = await harness(t, {
     effortOptions: async (cwd) => { cwdSeen.push(cwd); return { levels: ["high"], verified: true }; },
@@ -543,10 +656,14 @@ test("concurrent subscribers recover when a new transcript lands and effort uses
   const started = await h.post("/api/sessions", { cwd: h.root, text: "new turn" });
   assert.equal(started.status, 202);
   const sessionId = String(started.json.sessionId);
-  const [first, second, effort] = await Promise.all([
+  const [first, second, effort, files] = await Promise.all([
     h.subscribe(sessionId), h.subscribe(sessionId), h.get(`/api/effort-levels?sessionId=${sessionId}`),
+    h.get(route("files/list?cwd=/ignored", sessionId)),
   ]);
   assert.deepEqual(effort, { status: 200, json: { levels: ["high"], verified: true } });
+  assert.deepEqual(files, { status: 200, json: { path: "", truncated: false, entries: [
+    { name: "projects", path: "projects", type: "directory" },
+  ] } });
   assert.deepEqual(cwdSeen, [h.root]);
   await writeFile(join(dirname(h.sessionFile), `${sessionId}.jsonl`),
     jsonl({ type: "user", uuid: "u1", cwd: h.root, sessionId }));

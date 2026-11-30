@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, mkdir, appendFile, readFile, writeFile, rm, symlink, truncate, utimes } from "node:fs/promises";
 import { request } from "node:http";
@@ -198,6 +199,7 @@ async function startHarness(
     isCliAlive,
     modelCatalog: () => readModelCatalog(settingsPath),
     effortOptions: async () => ({ levels: ["low", "high", "max"], verified: true }),
+    staticExtensionPaths: { configDir: join(root, "claude-config"), globalConfigPath: join(root, "claude.json") },
     ...(reloadRelays === undefined ? {} : { reloadRelays }),
     ...(tailscaleServeUrl === undefined ? {} : { tailscaleServeUrl }),
     ...(sessionOperations === undefined ? {} : { sessionOperations }),
@@ -2410,12 +2412,18 @@ test("历史原生媒体：分页和 WS 只投影描述，按物理行和块索�
 test("extensions HTTP contracts redact SDK fields and reject persistent or stale controls", async (t) => {
   const h = await startHarness();
   t.after(h.dispose);
+  const globalConfig = join(h.uploadsDir, "..", "claude.json");
+  await writeFile(globalConfig, JSON.stringify({ mcpServers: {
+    "idle-tool": { command: "/private/launcher", args: ["fixture-secret"], env: { TOKEN: "fixture-token-value" } },
+  } }));
+  const idleSnapshot = { status: "static", mcp: [{ name: "idle-tool", source: "user", status: "configured" }], plugins: [] };
   const base = `${h.base}/api/sessions/${SESSION_ID}/`;
   const request = async (path: string, body?: object) => {
     const res = await fetch(base + path, authed(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }));
     return { code: res.status, json: await res.json() };
   };
-  assert.deepEqual(await request("extensions"), { code: 200, json: { status: "unavailable", reason: "no_active_sdk" } });
+  assert.deepEqual(await request("extensions"), { code: 200, json: idleSnapshot });
+  assert.equal((await fetch(`${h.base}/api/sessions/${randomUUID()}/extensions`, authed())).status, 404);
   assert.equal((await request("plugins/reload", {})).code, 409);
   assert.equal((await request("mcp/%C2%80/reconnect", {})).code, 400);
   assert.equal((await request("mcp/%20/reconnect", {})).code, 400);
@@ -2451,7 +2459,7 @@ test("extensions HTTP contracts redact SDK fields and reject persistent or stale
   h.sdk.finish();
   await delay(0);
   h.tracker.noteWrite(SESSION_ID, Date.now() + 5000);
-  assert.deepEqual(await request("extensions"), { code: 200, json: { status: "unavailable", reason: "terminal_driving" } });
+  assert.deepEqual(await request("extensions"), { code: 200, json: idleSnapshot });
   assert.deepEqual(await request("plugins/reload", {}), { code: 409, json: { error: "terminal_driving" } });
 });
 

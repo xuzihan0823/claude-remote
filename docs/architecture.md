@@ -259,6 +259,17 @@ App 把 HTML 当作不可信内容：不注入令牌，不提供 `onMessage`，�
 
 WebView 只在首次请求带请求头，所以目前只保证单文件 HTML，同目录资源会加载失败，视频音频也不能边传边播。解决办法是增加短期预览地址，长期令牌不能放进 URL。
 
+#### 项目目录列表
+
+| 请求 | 列表根目录 |
+| --- | --- |
+| `GET /api/files/list?cwd=<knownCwd>&path=<relPath>` | 与 `/api/commands`、`/api/effort-levels` 相同的 cwd 白名单。仅接受 daemon 用户主目录或会话索引中记录的原始 cwd。cwd 必填，格式无效或未登记分别返回 400 `invalid_cwd`、`unknown_cwd` |
+| `GET /api/sessions/:id/files/list?path=<relPath>` | 当前 daemon run 的 cwd 或会话 JSONL 记录的 cwd。非法 UUID 返回 400 `invalid_session_id`，未知会话返回 404 `session_not_found`，会话没有有效 cwd 时返回 400 `invalid_path` |
+
+两条路由使用 Bearer 鉴权。省略 `path` 或传空值、`.` 时列出根目录。子目录以 `/` 分隔，绝对路径、`..` 段、反斜杠和控制字符返回 400 `invalid_path`。敏感路径返回 403 `sensitive_file`，越过根目录的符号链接返回 403 `path_outside_workspace`，不存在、不可读或目标为非目录时返回 404 `file_not_found`。
+
+响应为 `200 { path, entries: [{ name, path, type }], truncated }`。两个 `path` 均相对列表根目录，根目录的 `path` 为 `""`，`type` 为 `directory` 或 `file`。仅列出一层目录，目录优先，再按名称稳定排序。可见项超过 500 条时只返回前 500 条并设 `truncated: true`。返回项沿用会话文件的敏感规则，另外隐藏 Claude 配置和凭据文件，包括 `.claude.json`、`.mcp.json`、`.credentials.json`、`.claude/settings.json`、`.claude/settings.local.json`，以及 `.claude/plugins/installed_plugins.json`。每一级符号链接由 `lstat` 和 `realpath` 校验，越界、指向敏感路径、断链及循环链接均从列表过滤。
+
 ### WS 订阅、运行事件与状态恢复
 
 客户端发送 `{ "type": "subscribe", "sessionId": "<uuid>" }`，取消用 `unsubscribe`。指定会话订阅成功后，服务器先发送当前权威快照，再补发活跃 run 的拒绝/提示和尚存的流草稿；新会话尚未落盘时也提供状态快照。未知会话订阅静默忽略；同连接重复订阅不重发快照，需要重连或取消后重新订阅。
@@ -392,20 +403,32 @@ Runner 在生成或工具执行期间接收请求，常规发送在 SDK Query �
 - diff 为统一补丁，比较 HEAD 和最终工作树，纳入已跟踪文件的暂存和未暂存变化。未跟踪路径出现在 files。现有敏感路径规则同时作用于列表和补丁。Git 查询无 shell，禁用外部 diff、textconv 和仓库内容过滤器，查询预算为 3 秒。补丁输出最多 128 KiB，输出或路径预算导致截断时 `truncated: true`。
 - mcp 为 `{ status: "available", servers: [{ name, status }] }` 或 `{ status: "unavailable" }`。从活跃 SDK 查询，只投影服务器名和连接状态 `connected | failed | needs-auth | pending | disabled`。控制失败、超时、查询切换或无活跃 SDK 时返回 unavailable。配置、URL、环境变量、请求头和错误正文均留在 daemon 内部。
 
+`GET /api/workspace?cwd=<knownCwd>` 可在进入会话前读取目录摘要。使用 Bearer 鉴权及与 `/api/commands`、`/api/effort-levels` 相同的 cwd 白名单。cwd 必填，非法或未登记分别返回 400 `invalid_cwd`、`unknown_cwd`。Git 查询失败返回 503 `workspace_unavailable`。
+
+成功返回 `200 { git, extensions }`。git 沿用会话工作区的分支、变更文件和行数统计，省略补丁文本。这样即使含凭据的 Claude 配置文件被 Git 跟踪，响应也只包含相对路径和变更统计。extensions 为下文的静态配置摘要。
+
 #### MCP 与插件状态和控制（V2-08）
 
 | HTTP | 请求与成功响应 |
 | --- | --- |
-| `GET /api/sessions/:id/extensions` | `200 { status: "available", runId, mcp, plugins }` |
+| `GET /api/sessions/:id/extensions` | 活跃 SDK 返回 `200 { status: "available", runId, mcp, plugins }`。无活跃 SDK 时返回 `200 { status: "static", mcp, plugins }` |
 | `POST /api/sessions/:id/mcp/:name/reconnect` | 可传 `{ runId? }`。重连后返回 `200 { status: "available", runId, server }`，`server` 是该服务的最新状态 |
 | `POST /api/sessions/:id/mcp/:name/toggle` | 请求 `{ enabled: boolean, runId? }`。仅允许会话级启停。当前 CLI 的限制见下文 |
 | `POST /api/sessions/:id/plugins/reload` | 可传 `{ runId? }`。重载后返回 `200 { status: "available", runId, mcp, plugins, commands }` |
 
 `mcp` 为只含 `name`、`status` 的数组，状态取值沿用工作区接口。`plugins` 为已加载插件的 `[{ name }]`，来自当前 SDK 初始化或最近一次成功重载。响应省略原始 SDK 错误、配置、插件路径与来源、服务 URL、请求头、环境变量以及 MCP 启动命令与参数。重载按 SDK 返回值刷新命令目录，只有命令目录变化时才向该会话的订阅者发送现有 `commands` 帧。`/workspace` 的 `mcp` 响应形状保持原契约。
 
-GET 无法读取当前 Query 时返回 `200 { status: "unavailable", reason }`。reason 为 `no_active_sdk`、`terminal_driving`、`initializing`、`session_changed`、`extension_busy` 或 `sdk_unavailable`。POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非布尔 `enabled` 返回 400。无活跃 Query、终端占用、运行身份不匹配、Query 切换或扩展控制正在进行时返回 409 和对应的 `error`，身份不匹配为 `run_mismatch`。SDK 控制失败或超时返回 503 `sdk_unavailable`。重连完成后取不到目标状态时返回 404 `server_not_found`。
+GET 在已知会话没有活跃 daemon SDK 时读取静态配置，包括只由外部终端驱动的会话。非法会话 ID 返回 400 `invalid_session_id`，会话未知返回 404 `session_not_found`。活跃 Query 无法读取或在读取期间切换时返回 `200 { status: "unavailable", reason }`。reason 为 `terminal_driving`、`initializing`、`session_changed`、`extension_busy` 或 `sdk_unavailable`。
+
+POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非布尔 `enabled` 返回 400。无活跃 Query、终端占用、运行身份不匹配、Query 切换或扩展控制正在进行时返回 409 和对应的 `error`，身份不匹配为 `run_mismatch`。SDK 控制失败或超时返回 503 `sdk_unavailable`。重连完成后取不到目标状态时返回 404 `server_not_found`。
 
 控制目标是请求受理时的活跃 SDK Query。可传 `runId` 限定轮次，Query 被替换时旧请求不会交给新 Query。重连和重载使用当前运行态。SDK 0.3.212 随附 Claude Code 的 `toggleMcpServer()` 会更新 `.claude.json` 中的项目级 MCP 启停设置，因此当前 `toggle` 路由通过校验后返回 501 `session_toggle_unsupported`，保护持久设置。
+
+静态配置摘要每次从磁盘重新读取。MCP 项仅含 `{ name, source, status }`。从 `~/.claude.json` 读取用户和当前目录的本地定义，从 `<cwd>/.mcp.json` 读取共享定义，重复名称按本地、共享、用户的顺序覆盖。读取用户、项目和项目本地设置中的禁用记录。静态状态为 `configured` 或 `disabled`，只表示配置记录。权限审批、组织策略、运行时加载和连接状态由 Claude Code 判定。[Claude Code MCP 配置范围](https://code.claude.com/docs/en/mcp#scope-hierarchy-and-precedence)
+
+插件项仅含 `{ name, source, installed, enabled? }`，结合用户配置目录的 `plugins/installed_plugins.json` 及用户和项目的 `enabledPlugins`。设置覆盖顺序为项目本地、项目共享、用户。项目与本地安装记录只在所属目录内显示。只有显式配置了布尔值时才返回 `enabled`。两类项目的 `source` 都使用 `user | project | local`，`name` 只接收安全的标识符，插件可带 `@marketplace` 后缀。[Claude Code 设置位置与优先级](https://code.claude.com/docs/en/settings#settings-precedence)
+
+用户配置目录默认 `~/.claude`，可通过 `CLAUDE_CONFIG_DIR` 设置。项目设置从 `.claude/settings.json` 和 `.claude/settings.local.json` 读取。缺失、不可读、符号链接目标、超限和坏 JSON 分文件跳过。每个文件最多读取 16 MiB。整个过程只读，响应里没有 URL、请求头、环境变量、认证材料、启动命令、参数或本机路径，也不会启动 SDK、MCP 服务或插件。
 
 #### MCP 用户交互（V2-08）
 

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
 
-import { fileTypeOf, openRequestedFile, parseRange, resolveRequestedFile } from "../src/session-file-access.js";
+import { fileTypeOf, listWorkspaceFiles, openRequestedFile, parseRange, resolveRequestedFile } from "../src/session-file-access.js";
 
 let root: string;
 let workspace: string;
@@ -110,6 +110,72 @@ test("工作目录外的敏感文件同样拒绝", async () => {
   await writeFile(join(dir, ".ssh", "config"), "x");
   await rejects(workspace, join(dir, ".env"), "sensitive_file");
   await rejects(workspace, join(dir, ".ssh", "config"), "sensitive_file");
+});
+
+test("file listing confines paths and every symlink hop, and exposes only relative names", async () => {
+  const tree = join(root, "list");
+  await Promise.all([
+    mkdir(join(tree, "lib"), { recursive: true }),
+    mkdir(join(tree, ".git"), { recursive: true }),
+    mkdir(join(tree, ".claude"), { recursive: true }),
+  ]);
+  await Promise.all([
+    writeFile(join(tree, "a.txt"), "one"),
+    writeFile(join(tree, "lib", "含 空格.md"), "two"),
+    writeFile(join(tree, ".mcp.json"), "{}"),
+    writeFile(join(tree, ".claude", "settings.local.json"), "{}"),
+    writeFile(join(tree, "auth.P8"), "fixture"),
+    symlink("lib", join(tree, "via-dir")),
+    symlink("a.txt", join(tree, "b.txt")),
+    symlink("lib", join(tree, "via-chain-end")),
+    symlink("via-chain-end", join(tree, "via-chain")),
+    symlink("../lib", join(tree, ".git", "returns")),
+    symlink(".git/returns", join(tree, "sensitive-hop")),
+    symlink(".mcp.json", join(tree, "config-alias")),
+    symlink("../a/bc", join(tree, "outside")),
+    symlink(tree, join(root, "reentry")),
+    symlink("../reentry/lib", join(tree, "outside-hop")),
+    symlink("lost", join(tree, "dangling")),
+    symlink("loop", join(tree, "loop")),
+  ]);
+  execFileSync("mkfifo", [join(tree, "pipe")]);
+  const result = await listWorkspaceFiles(tree, null);
+  assert.deepEqual(result, {
+    path: "", truncated: false,
+    entries: [
+      { name: ".claude", path: ".claude", type: "directory" },
+      { name: "lib", path: "lib", type: "directory" },
+      { name: "via-chain", path: "via-chain", type: "directory" },
+      { name: "via-chain-end", path: "via-chain-end", type: "directory" },
+      { name: "via-dir", path: "via-dir", type: "directory" },
+      { name: "a.txt", path: "a.txt", type: "file" },
+      { name: "b.txt", path: "b.txt", type: "file" },
+    ],
+  });
+  assert.deepEqual(await listWorkspaceFiles(tree, "./via-dir//"), {
+    path: "via-dir", truncated: false,
+    entries: [{ name: "含 空格.md", path: "via-dir/含 空格.md", type: "file" }],
+  });
+  const selected = join(root, "selected-tree");
+  await symlink(tree, selected);
+  await symlink(join(selected, "lib"), join(tree, "absolute-alias"));
+  assert.deepEqual(await listWorkspaceFiles(selected, "absolute-alias"), {
+    path: "absolute-alias", truncated: false,
+    entries: [{ name: "含 空格.md", path: "absolute-alias/含 空格.md", type: "file" }],
+  });
+  assert.deepEqual(await listWorkspaceFiles(tree, ".claude"), { path: ".claude", truncated: false, entries: [] });
+  for (const path of ["./lib/../../outside", "lib/..", "/lib", "C:/lib", "lib\\..", "\0", "via-dir\n"]) {
+    await assert.rejects(listWorkspaceFiles(tree, path), { code: "invalid_path" }, path);
+  }
+  for (const path of [".git", ".GIT/returns", "sensitive-hop", "config-alias", ".claude/settings.local.json"]) {
+    await assert.rejects(listWorkspaceFiles(tree, path), { code: "sensitive_file" }, path);
+  }
+  for (const path of ["outside", "outside/neighbor.txt", "outside-hop"]) {
+    await assert.rejects(listWorkspaceFiles(tree, path), { code: "path_outside_workspace" }, path);
+  }
+  for (const path of ["missing", "a.txt", "loop", "dangling", "pipe"]) {
+    await assert.rejects(listWorkspaceFiles(tree, path), { code: "file_not_found" }, path);
+  }
 });
 
 test("previewKind 按扩展名判断，大小写无关，未知类型为 none", () => {
