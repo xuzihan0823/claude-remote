@@ -20,7 +20,7 @@ export const SESSION_ID_LENGTH = 32;
 export const HEADER_LENGTH = SESSION_ID_LENGTH + 1 + 1 + 8;
 export const FRAME_VERSION = 1;
 export const TAG_LENGTH = 16;
-/** 单条 E2EE 帧密文上限，留 AEAD 开销与 header。relay 单 WS 消息上限默认 25 MiB。 */
+/** 单条 E2EE 帧明文上限，预留 nonce 和认证标签开销。relay 单 WS 消息上限默认 25 MiB。 */
 export const MAX_FRAME_PLAINTEXT = 24 * 1024 * 1024;
 
 export interface E2eeKeyPair {
@@ -162,8 +162,25 @@ export function parseE2eeHello(raw: unknown): E2eeHello | null {
   if (typeof cap !== "object" || cap === null) return null;
   const c = cap as Record<string, unknown>;
   if (!Array.isArray(c["framing"]) || c["framing"].length !== 1 || c["framing"][0] !== 1) return null;
-  if (!Array.isArray(c["payloadKinds"]) || c["payloadKinds"].join(",") !== "text,binary") return null;
+  if (!isPayloadKinds(c["payloadKinds"])) return null;
   return raw as E2eeHello;
+}
+
+export function parseE2eeReady(raw: unknown): E2eeReady | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const m = raw as Record<string, unknown>;
+  if (m["type"] !== "cr_e2ee_ready" || m["v"] !== 1 ||
+    typeof m["desktopPublicKeyB64"] !== "string" || typeof m["clientNonceB64"] !== "string" ||
+    typeof m["desktopNonceB64"] !== "string" || !isValidContext(m["context"])) return null;
+  const selection = m["selection"];
+  if (typeof selection !== "object" || selection === null) return null;
+  const s = selection as Record<string, unknown>;
+  if (s["framing"] !== 1 || !isPayloadKinds(s["payloadKinds"])) return null;
+  return raw as E2eeReady;
+}
+
+function isPayloadKinds(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 2 && value[0] === "text" && value[1] === "binary";
 }
 
 function isValidContext(ctx: unknown): ctx is E2eeContext {

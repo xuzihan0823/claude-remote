@@ -1,6 +1,7 @@
 // daemon HTTP / WS 客户端（字段见 docs/api-contract.md）。
 
 import WebSocket from "ws";
+import { createE2eeClientHandshake, type E2eeFrameSession } from "@claude-remote/daemon/e2ee-session";
 
 export type SessionStatus = "idle" | "terminal-driving" | "daemon-driving";
 
@@ -186,38 +187,93 @@ export function connectEvents(
   baseUrl: string,
   token: string,
   handlers: { onFrame: (frame: ServerFrame) => void; onConnection?: (up: boolean) => void },
+  e2eeDesktopPublicKey?: string,
 ): EventStream {
   const subs = new Set<string>(["*"]);
   let ws: WebSocket | undefined;
   let closed = false;
   let backoff = 500;
   let timer: NodeJS.Timeout | undefined;
+  let send: ((frame: unknown) => void) | undefined;
   const wsUrl = `${baseUrl.replace(/^http/, "ws")}/ws?token=${encodeURIComponent(token)}`;
-
-  const send = (frame: unknown): void => {
-    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
-  };
 
   const open = (): void => {
     if (closed) return;
     const socket = new WebSocket(wsUrl);
     ws = socket;
-    socket.on("open", () => {
-      backoff = 500;
-      handlers.onConnection?.(true);
-      for (const id of subs) send({ type: "subscribe", sessionId: id });
-    });
-    socket.on("message", (data) => {
+    const handshake = e2eeDesktopPublicKey === undefined ? undefined : createE2eeClientHandshake(e2eeDesktopPublicKey);
+    let session: E2eeFrameSession | undefined;
+    let handshakeTimer: NodeJS.Timeout | undefined;
+    const sendFrame = (frame: unknown): void => {
+      if (socket.readyState !== WebSocket.OPEN) return;
       try {
-        handlers.onFrame(JSON.parse(data.toString()) as ServerFrame);
+        const json = JSON.stringify(frame);
+        socket.send(session ? session.sealFrame(Buffer.from(json), "binary") : json, (error) => {
+          if (error) socket.terminate();
+        });
       } catch {
-        // 忽略坏帧
+        socket.terminate();
       }
+    };
+    const connected = (): void => {
+      clearTimeout(handshakeTimer);
+      backoff = 500;
+      send = sendFrame;
+      handlers.onConnection?.(true);
+      for (const id of subs) sendFrame({ type: "subscribe", sessionId: id });
+    };
+    socket.on("open", () => {
+      if (!handshake) {
+        connected();
+        return;
+      }
+      handshakeTimer = setTimeout(() => socket.terminate(), 5000);
+      sendFrame(handshake.hello);
+    });
+    socket.on("message", (data, isBinary) => {
+      if (socket.readyState !== WebSocket.OPEN) return;
+      let frame: unknown;
+      try {
+        if (session) {
+          const plaintext = isBinary && Buffer.isBuffer(data) ? session.openFrame(data, "binary") : null;
+          if (plaintext === null) {
+            socket.close(1008, "e2ee protocol error");
+            return;
+          }
+          frame = JSON.parse(plaintext.toString("utf8"));
+        } else {
+          if (handshake && isBinary) {
+            socket.close(1008, "e2ee protocol error");
+            return;
+          }
+          frame = JSON.parse(data.toString());
+        }
+      } catch {
+        if (handshake) socket.close(1008, "e2ee protocol error");
+        return;
+      }
+      if (handshake && !session) {
+        const accepted = handshake.acceptReady(frame);
+        if (!accepted) {
+          socket.close(1008, "e2ee protocol error");
+          return;
+        }
+        session = accepted;
+        // 首条认证过的帧证明对端持有已校验公钥对应的私钥。
+        sendFrame({ type: "ping" });
+        return;
+      }
+      if (!send) connected();
+      if (session && (frame as { type?: unknown } | null)?.type === "pong") return;
+      try { handlers.onFrame(frame as ServerFrame); } catch { /* 保留调用方异常隔离 */ }
     });
     socket.on("error", () => {
       // close 事件里统一重连
     });
     socket.on("close", () => {
+      clearTimeout(handshakeTimer);
+      session = undefined;
+      send = undefined;
       handlers.onConnection?.(false);
       if (closed) return;
       timer = setTimeout(open, backoff);
@@ -229,12 +285,12 @@ export function connectEvents(
   return {
     subscribe(id) {
       subs.add(id);
-      send({ type: "subscribe", sessionId: id });
+      send?.({ type: "subscribe", sessionId: id });
     },
     unsubscribe(id) {
       if (id === "*") return;
       subs.delete(id);
-      send({ type: "unsubscribe", sessionId: id });
+      send?.({ type: "unsubscribe", sessionId: id });
     },
     close() {
       closed = true;

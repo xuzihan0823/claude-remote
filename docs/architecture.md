@@ -27,7 +27,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 ## 安全边界
 
-- 应用层只有一个 Bearer token（`BRIDGE_TOKEN`），不自建加密协议。网络边界是 Tailscale 或 relay，Mac 不开公网端口。
+- HTTP 和 WebSocket upgrade 继续使用 `BRIDGE_TOKEN` 鉴权。配置 `DAEMON_E2EE_PRIVATE_KEY` 后，客户端须在发送 WS 应用消息前完成 E2EE v1 握手。Mac 不开公网端口。
 - 审批和问答遇到超时、断线、daemon 重启或异常时一律拒绝。MCP elicitation 在这些情况下返回 `cancel`。
 - 配对端点 `/api/pair-info`、`/api/pair-qr.svg` 会返回 token，只允许本机访问，并且有两层保护：
   1. daemon 判断来源是否 loopback，同时用 `looksProxied()` 检查代理特征头（`x-forwarded-*`、`forwarded`、`cf-*` 等），有就 403。原因是 cloudflared、nginx、relay connector 这类本机代理转发过来的请求，来源也是 127.0.0.1。
@@ -37,6 +37,14 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 ## iOS 通知
 
 [APNs 旁路](apns.md)只转发通用文案和跳转所需元数据。设备登记走既有 Bearer 鉴权和用户自建通道，Apple 私钥只部署在发布者的独立推送网关。推送投递不参与会话状态或审批决定。
+
+## WebSocket E2EE v1
+
+- `cr setup` 生成或保留 `DAEMON_E2EE_PRIVATE_KEY`。它是 daemon 的持久 X25519 私钥，与 relay 设备密钥用途独立。[E2EE 协议源码](../packages/relay/src/e2ee.ts)
+- WS upgrade 鉴权成功后，客户端用明文 JSON 发送 `cr_e2ee_hello`，携带临时公钥、随机 nonce 和直连或 relay 上下文。daemon 用明文 JSON 返回 `cr_e2ee_ready`，携带持久公钥、客户端 nonce 回显和 daemon 随机 nonce。客户端应使用从可信渠道取得的 daemon 公钥校验对端身份。`cr` 控制台从本机配置推导该公钥，并用首条通过认证的入站帧验证对端持有对应私钥。
+- 握手用 X25519 和 HKDF-SHA256 从转录和双方 nonce 派生两个方向的会话密钥。应用消息通过 ChaCha20-Poly1305 加密，使用 WS 二进制帧传输，线上载荷顺序为 12 字节 nonce、16 字节认证标签、密文。方向、载荷类型和 counter 参与认证。每个方向的 counter 从 0 起按顺序递增。应用层心跳、订阅、会话快照、实时广播、审批和 MCP elicitation 均走同一加密路径。
+- 配置私钥时，握手阶段唯一的服务端明文消息是 `cr_e2ee_ready`。握手错误、应用明文、重复 hello、认证失败或 counter 不符会关闭连接并清除连接状态。未配置私钥的 daemon 收到 hello 后返回明文 `cr_e2ee_not_supported`，继续支持旧版明文 WS。
+- 覆盖范围是客户端与 daemon 之间的 WS 应用帧载荷，直连和经 relay 的连接都适用。HTTP 请求与响应、WS upgrade 的 token 和请求元数据、WS 控制帧、帧大小与发送时机仍可被相应的中间节点观察。
 
 ## Relay 协议
 
@@ -52,7 +60,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 - 多 relay 配置：第一项沿用 `RELAY_URL` / `RELAY_SECRET`，后续为 `_2`、`_3` 等连续编号。`loadRelaySettings` 返回数组；缺配对密钥、编号空位、规范化后地址重复或非法时拒启，错误指出编号。`RELAY_ENABLED=off` 时返回空数组。
 - daemon 用 `RelayManager` 管理这些 connector：各自退避、重连和发送心跳，单台失败不影响其他连接。不改变 relay 服务端或隧道协议。
 - 运行中改 relay 配置不必重启 daemon：`cr relay add/remove/on/off` 写完文件后调用仅本机的 `POST /api/relay/reload`，daemon 重读配置文件里的 `RELAY_*`，按地址 diff 增删 connector。参数（地址、密钥、设备身份）完全没变的连接原样保留，所以活跃轮次和手机连接都不受影响；成功后向所有 WS 连接广播 `{"type":"channels"}`。旧 daemon 没有这个接口时 cr 退回重启；端口、token、通知等进程级配置仍要重启。
-- 所有 relay 共用 `RELAY_DEVICE_ID` / `RELAY_DEVICE_KEY`。`add` 追加地址或更新已有地址的密钥；`remove <地址>` 重排编号并保留设备身份；`remove --all` 清除身份。每台 relay 都会收到设备私钥，并能看到转发的 token 和内容，因此仅适用于自己控制的服务器。
+- 所有 relay 共用 `RELAY_DEVICE_ID` / `RELAY_DEVICE_KEY`。`add` 追加地址或更新已有地址的密钥；`remove <地址>` 重排编号并保留设备身份；`remove --all` 清除身份。每台 relay 都会收到 relay 设备密钥，并能看到转发的 token、HTTP 内容和未加密的 WS 载荷，因此仅适用于自己控制的服务器。
 - 配对码和 `GET /api/connect-info` 都在直连地址后追加所有已启用的 relay 地址，暂时故障的 relay 也保留。`connect-info` 返回 `{ bases: string[], relays: RelayStatus[], daemonId: string }`。未启用时 `relays` 为空，状态只含 `state`、`base`、`since` 和可选 `error`。
 - `cr pair --tailscale` 写入私有 HTTPS Serve 地址，配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。CLI 通过仅本机可用的 `POST /api/channels/refresh` 通知在线手机同步地址。
 - `daemonId` 是用于多端配对设备去重的安装标识。daemon 启动或 `cr setup` 首次需要时生成随机 UUID，保存在配置文件同目录的 `.data/DAEMON_ID`。进程环境或配置文件可显式设置 `DAEMON_ID`，有效值统一为小写。标识与 token、relay 密钥、主机名和通道地址独立，重启及 token 轮换后保持稳定。

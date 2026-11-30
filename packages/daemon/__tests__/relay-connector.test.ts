@@ -16,10 +16,12 @@ import { fileURLToPath } from "node:url";
 
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
 import { startRelay, type RelayHandle } from "@claude-remote/relay";
+import type { E2eeReady } from "@claude-remote/relay/e2ee";
 import { deriveDeviceId, generateDeviceKey } from "@claude-remote/relay/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 
 import type { DaemonConfig, RelaySettings } from "../src/config.js";
+import { generateE2eeKeyPair } from "../src/e2ee-session.js";
 import { looksProxied, pairPayload } from "../src/pair.js";
 import { RelayConnector, forwardHeaders, type ConnectorTimings } from "../src/relay/connector.js";
 import type { ApnsMessage } from "../../push-gateway/src/apns.ts";
@@ -30,6 +32,7 @@ import { PushDevices } from "../src/run/push-devices.js";
 import { DaemonServer } from "../src/server.js";
 import { ActivityTracker } from "../src/watch/activity.js";
 import { SessionWatcher } from "../src/watch/watcher.js";
+import { beginE2ee } from "./fixtures/e2ee-client.js";
 
 const TOKEN = "relay-it-token";
 const SECRET = "relay-it-secret-0123456789-abcdefghijkl";
@@ -47,7 +50,9 @@ interface Daemon {
   dispose(): Promise<void>;
 }
 
-async function startDaemon(relayStatuses?: () => ReturnType<RelayConnector["status"]>[], gatewayUrl?: string): Promise<Daemon> {
+async function startDaemon(
+  relayStatuses?: () => ReturnType<RelayConnector["status"]>[], gatewayUrl?: string, e2eePrivateKeyB64?: string,
+): Promise<Daemon> {
   const root = await mkdtemp(join(tmpdir(), "claude-remote-relay-it-"));
   const projectsDir = join(root, "projects");
   await mkdir(projectsDir, { recursive: true });
@@ -62,6 +67,7 @@ async function startDaemon(relayStatuses?: () => ReturnType<RelayConnector["stat
     interactionsDbPath: ":memory:",
     permissionTimeoutMs: 300_000,
     relays: [],
+    ...(e2eePrivateKeyB64 === undefined ? {} : { e2eePrivateKeyB64 }),
   };
   const store = new InteractionStore(":memory:");
   const manager = new InteractionManager(store, { defaultTtlMs: 300_000 });
@@ -436,6 +442,48 @@ test("WS：经 relay 收发 ping/pong；token 错误时 daemon 的 401 原样返
     wsConnect(`ws://127.0.0.1:${relay.port}/d/${ID}/ws?token=wrong`),
     (error: Error & { status?: number }) => error.status === 401,
   );
+});
+
+test("WS E2EE: relay forwards the plaintext handshake, encrypted frames, and policy close", { timeout: 8000 }, async (t) => {
+  const keys = generateE2eeKeyPair();
+  const deviceKey = generateDeviceKey();
+  const deviceId = deriveDeviceId(deviceKey);
+  const ownConnector = new RelayConnector({
+    settings: settingsFor(relay.port, { deviceId, deviceKey }), timings: FAST, log: () => {},
+  });
+  const encryptedDaemon = await startDaemon(undefined, undefined, keys.privateKeyB64);
+  t.after(async () => {
+    await ownConnector.stop();
+    await encryptedDaemon.dispose();
+  });
+  ownConnector.start(encryptedDaemon.server.address());
+  await until(() => ownConnector.status().state === "connected");
+  const phone = await wsConnect(`ws://127.0.0.1:${relay.port}/d/${deviceId}/ws?token=${encodeURIComponent(TOKEN)}`);
+  t.after(() => phone.close());
+  const handshake = beginE2ee("relay", "relay.example.com");
+  const nextFrame = () => new Promise<{ data: Buffer; isBinary: boolean }>((resolve, reject) => {
+    phone.once("message", (data, isBinary) => {
+      if (Buffer.isBuffer(data)) resolve({ data, isBinary });
+      else reject(new Error("unexpected WS message representation"));
+    });
+  });
+  const readyFrame = nextFrame();
+  phone.send(JSON.stringify(handshake.hello));
+  const ready = await readyFrame;
+  assert.equal(ready.isBinary, false);
+  const reply = JSON.parse(ready.data.toString()) as E2eeReady;
+  assert.equal(reply.desktopPublicKeyB64, keys.publicKeyB64);
+  assert.deepEqual(reply.context, handshake.hello.context);
+  const client = handshake.complete(reply);
+  assert.ok(client);
+  const encryptedPong = nextFrame();
+  phone.send(client.sealFrame(Buffer.from('{"type":"ping"}'), "binary"));
+  const pong = await encryptedPong;
+  assert.equal(pong.isBinary, true);
+  assert.deepEqual(client.openFrame(pong.data, "binary"), Buffer.from('{"type":"pong"}'));
+  const closed = once(phone, "close");
+  phone.send('{"type":"ping"}');
+  assert.equal((await closed)[0], 1008);
 });
 
 test("relay 重启后 connector 自动重连", async () => {

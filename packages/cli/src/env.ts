@@ -12,6 +12,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ensureDaemonId as ensureInstallationId } from "@claude-remote/daemon/config";
+import { e2eePublicKey } from "@claude-remote/daemon/e2ee-session";
 
 export type TokenSource = "env" | "dotenv" | "keychain" | "none";
 
@@ -39,6 +40,7 @@ export interface CliEnv {
   baseUrl: string;
   token: string | undefined;
   tokenSource: TokenSource;
+  e2eeDesktopPublicKey?: string;
   logDir: string;
   logFile: string;
 }
@@ -152,6 +154,8 @@ export function loadCliEnv(deps: LoadEnvDeps = {}): CliEnv {
   const host = env.BRIDGE_HOST?.trim() || dotenv.BRIDGE_HOST || "127.0.0.1";
   const reachable = host === "0.0.0.0" || host === "::" || host === "" ? "127.0.0.1" : host;
   const hostPart = reachable.includes(":") ? `[${reachable}]` : reachable;
+  const e2eePrivateKey = (env.DAEMON_E2EE_PRIVATE_KEY ?? dotenv.DAEMON_E2EE_PRIVATE_KEY)?.trim();
+  const e2eeDesktopPublicKey = e2eePrivateKey === undefined ? undefined : e2eePublicKey(e2eePrivateKey);
 
   const logDir = join(home, "Library", "Logs", "claude-remote");
   return {
@@ -165,6 +169,7 @@ export function loadCliEnv(deps: LoadEnvDeps = {}): CliEnv {
     baseUrl: `http://${hostPart}:${port}`,
     token,
     tokenSource,
+    ...(e2eeDesktopPublicKey === undefined ? {} : { e2eeDesktopPublicKey }),
     logDir,
     logFile: join(logDir, "daemon.log"),
   };
@@ -193,10 +198,6 @@ export function generateToken(): string {
   return randomBytes(32).toString("base64url");
 }
 
-/**
- * 保证 .env 里有 BRIDGE_TOKEN（setup 用）。
- * 已有 → 不动；Keychain 里有旧 token → 迁移进 .env（手机不用重新配对）；都没有 → 生成新的。
- */
 /** 生成 X25519 私钥（base64 32 字节原始私钥），写入 .env DAEMON_E2EE_PRIVATE_KEY。幂等。 */
 export function ensureE2eeKey(cliEnv: CliEnv): { action: "kept" | "generated" } {
   const dotenv = readDotenv(cliEnv.envFile);
@@ -210,6 +211,10 @@ export function ensureE2eeKey(cliEnv: CliEnv): { action: "kept" | "generated" } 
   return { action: "generated" };
 }
 
+/**
+ * 保证 .env 里有 BRIDGE_TOKEN（setup 用）。
+ * 已有 → 不动；Keychain 里有旧 token → 迁移进 .env（手机不用重新配对）；都没有 → 生成新的。
+ */
 export function ensureToken(cliEnv: CliEnv): { token: string; action: "kept" | "migrated" | "generated" } {
   const dotenv = readDotenv(cliEnv.envFile);
   if (dotenv.BRIDGE_TOKEN) return { token: dotenv.BRIDGE_TOKEN, action: "kept" };

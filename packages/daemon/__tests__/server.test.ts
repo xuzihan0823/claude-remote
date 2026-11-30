@@ -15,8 +15,10 @@ import { WebSocket } from "ws";
 
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
 import { createPermissionAdapter, type QueryFactory } from "@claude-remote/agent-bridge";
+import { NONCE_LENGTH, type E2eeReady } from "@claude-remote/relay/e2ee";
 
 import { ConfigError, loadConfig, type DaemonConfig } from "../src/config.js";
+import { generateE2eeKeyPair } from "../src/e2ee-session.js";
 import { readModelCatalog } from "../src/model-config.js";
 import { pairPayload } from "../src/pair.js";
 import type { SessionOperations } from "../src/session-operations.js";
@@ -29,6 +31,7 @@ import { SessionWatcher } from "../src/watch/watcher.js";
 import type { ProjectCatalog } from "../src/transcript/projects.js";
 import type { RenderMessage, SessionSummary } from "../src/transcript/types.js";
 import { projectWorkspaces } from "./fixtures/project-workspaces.js";
+import { beginE2ee } from "./fixtures/e2ee-client.js";
 
 const SESSION_ID = "11111111-2222-3333-4444-555555555555";
 const SESSION_CWD = "/tmp/claude-remote-it";
@@ -141,6 +144,7 @@ async function startHarness(
   reloadRelays?: () => Promise<RelayStatus[]>,
   tailscaleServeUrl?: () => string | undefined,
   sessionOperations?: SessionOperations,
+  e2eePrivateKeyB64?: string,
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "claude-remote-it-"));
   const settingsPath = join(root, "settings.json");
@@ -167,6 +171,7 @@ async function startHarness(
     interactionsDbPath: ":memory:",
     permissionTimeoutMs: 300_000,
     relays: [],
+    ...(e2eePrivateKeyB64 === undefined ? {} : { e2eePrivateKeyB64 }),
   };
 
   const store = new InteractionStore(":memory:");
@@ -225,11 +230,25 @@ class FrameSink {
   readonly frames: Array<Record<string, unknown>> = [];
   readonly ws: WebSocket;
   #opened: Promise<void>;
+  #e2ee: ReturnType<ReturnType<typeof beginE2ee>["complete"]> = null;
+  #frameError: unknown;
 
   constructor(url: string) {
     this.ws = new WebSocket(url);
-    this.ws.on("message", (data) => {
-      this.frames.push(JSON.parse(data.toString()) as Record<string, unknown>);
+    this.ws.on("message", (data, isBinary) => {
+      try {
+        assert.equal(isBinary, this.#e2ee !== null, "unexpected WS frame kind");
+        let json = data.toString();
+        if (this.#e2ee) {
+          assert.ok(Buffer.isBuffer(data));
+          const opened = this.#e2ee.openFrame(data, "binary");
+          assert.ok(opened, "WS frame must authenticate and decrypt in order");
+          json = Buffer.from(opened).toString("utf8");
+        }
+        this.frames.push(JSON.parse(json) as Record<string, unknown>);
+      } catch (error) {
+        this.#frameError ??= error;
+      }
     });
     this.#opened = new Promise((resolvePromise, rejectPromise) => {
       this.ws.once("open", resolvePromise);
@@ -242,12 +261,30 @@ class FrameSink {
   }
 
   send(frame: unknown): void {
-    this.ws.send(JSON.stringify(frame));
+    this.ws.send(this.#e2ee ? this.seal(frame) : JSON.stringify(frame));
+  }
+
+  async negotiate(expectedDesktopPublicKey: string) {
+    const handshake = beginE2ee();
+    this.send(handshake.hello);
+    const ready = await this.waitFor((frame) => frame.type === "cr_e2ee_ready");
+    assert.equal(ready.desktopPublicKeyB64, expectedDesktopPublicKey);
+    assert.equal(ready.clientNonceB64, handshake.hello.clientNonceB64);
+    assert.deepEqual(ready.context, handshake.hello.context);
+    this.#e2ee = handshake.complete(ready as unknown as E2eeReady);
+    assert.ok(this.#e2ee);
+    return handshake.hello;
+  }
+
+  seal(frame: unknown): Buffer {
+    assert.ok(this.#e2ee);
+    return Buffer.from(this.#e2ee.sealFrame(Buffer.from(JSON.stringify(frame)), "binary"));
   }
 
   async waitFor(match: (frame: Record<string, unknown>) => boolean, timeoutMs = 3000): Promise<Record<string, unknown>> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
+      if (this.#frameError !== undefined) throw this.#frameError;
       const hit = this.frames.find(match);
       if (hit !== undefined) return hit;
       if (Date.now() > deadline) throw new Error(`frame not received; got: ${JSON.stringify(this.frames)}`);
@@ -264,6 +301,114 @@ class FrameSink {
 
 const harness = await startHarness();
 after(() => harness.dispose());
+
+test("WS E2EE: encrypts heartbeats, subscription state, approval, and elicitation", async (t) => {
+  const keys = generateE2eeKeyPair();
+  const h = await startHarness(undefined, {}, undefined, undefined, undefined, keys.privateKeyB64);
+  const sink = new FrameSink(h.wsUrl());
+  t.after(async () => { sink.close(); await h.dispose(); });
+  await sink.open();
+  await sink.negotiate(keys.publicKeyB64);
+  sink.send({ type: "ping" });
+  assert.deepEqual(await sink.waitFor((frame) => frame.type === "pong"), { type: "pong" });
+  sink.send({ type: "subscribe", sessionId: SESSION_ID });
+  const snapshot = await sink.waitFor((frame) => frame.type === "session-state");
+  assert.equal(snapshot.sessionId, SESSION_ID);
+  assert.deepEqual(snapshot.tasks, []);
+  h.watcher.emit("resync", { sessionId: SESSION_ID });
+  await sink.waitFor((frame) => frame.type === "resync");
+
+  const lifetime = new AbortController();
+  const approval = h.bridge.request({
+    requestId: "fixture-approval", sessionKey: SESSION_ID, userId: "fixture", kind: "approval",
+    toolName: "Bash", input: {}, prompt: "Fixture approval",
+  }, lifetime.signal);
+  const elicitation = h.bridge.requestElicitation({
+    sessionKey: SESSION_ID, userId: "fixture", runId: "fixture-run",
+    payload: { mode: "form", serverName: "fixture", message: "Choose a region", requestedSchema: { type: "object" } },
+  }, lifetime.signal);
+  try {
+    const approve = await sink.waitFor((frame) => frame.type === "approval");
+    assert.equal((approve.interaction as { prompt: string }).prompt, "Fixture approval");
+    const elicit = await sink.waitFor((frame) => frame.type === "elicitation");
+    assert.equal((elicit.interaction as { message: string }).message, "Choose a region");
+  } finally {
+    lifetime.abort();
+    await Promise.all([approval, elicitation]);
+  }
+  await sink.waitFor((frame) => frame.type === "approval.resolved");
+  await sink.waitFor((frame) => frame.type === "elicitation.resolved");
+});
+
+test("WS E2EE: unconfigured daemon returns not_supported and retains legacy heartbeats", async (t) => {
+  const sink = new FrameSink(harness.wsUrl());
+  t.after(() => sink.close());
+  await sink.open();
+  sink.send(beginE2ee().hello);
+  assert.deepEqual(await sink.waitFor((frame) => frame.type === "cr_e2ee_not_supported"), { type: "cr_e2ee_not_supported" });
+  sink.send({ type: "ping" });
+  assert.deepEqual(await sink.waitFor((frame) => frame.type === "pong"), { type: "pong" });
+});
+
+test("WS E2EE: configured daemon sends no app frames before the handshake and closes on a bad hello", async (t) => {
+  const h = await startHarness(undefined, {}, undefined, undefined, undefined, generateE2eeKeyPair().privateKeyB64);
+  t.after(() => h.dispose());
+  for (const message of [{ type: "ping" }, { ...beginE2ee().hello, v: 2 }]) {
+    const sink = new FrameSink(h.wsUrl());
+    try {
+      await sink.open();
+      const closed = once(sink.ws, "close", { signal: AbortSignal.timeout(1500) });
+      sink.send(message);
+      assert.equal((await closed)[0], 1008);
+      assert.deepEqual(sink.frames, []);
+    } finally {
+      sink.close();
+    }
+  }
+});
+
+test("WS E2EE: plaintext, a duplicate hello, invalid authentication, and replay close the connection", async (t) => {
+  const keys = generateE2eeKeyPair();
+  const h = await startHarness(undefined, {}, undefined, undefined, undefined, keys.privateKeyB64);
+  t.after(() => h.dispose());
+  for (const badFrame of ["plaintext", "hello", "encrypted-hello", "tampered", "replay"] as const) {
+    await t.test(badFrame, async (subtest) => {
+      const sink = new FrameSink(h.wsUrl());
+      subtest.after(() => sink.close());
+      await sink.open();
+      const hello = await sink.negotiate(keys.publicKeyB64);
+      sink.send({ type: "subscribe", sessionId: SESSION_ID });
+      await sink.waitFor((frame) => frame.type === "session-state");
+      assert.deepEqual(h.watcher.watched, [SESSION_ID]);
+      const ping = { type: "ping" };
+      const sealed = sink.seal(ping);
+      if (badFrame === "replay") {
+        sink.ws.send(sealed);
+        await sink.waitFor((frame) => frame.type === "pong");
+      }
+      const frameCount = sink.frames.length;
+      const closed = once(sink.ws, "close", { signal: AbortSignal.timeout(1500) });
+      switch (badFrame) {
+        case "plaintext": sink.ws.send(JSON.stringify(ping)); break;
+        case "hello": sink.ws.send(JSON.stringify(hello)); break;
+        case "encrypted-hello":
+          // Use the next counter expected by the server for this connection.
+          sink.ws.send(sealed);
+          await sink.waitFor((frame) => frame.type === "pong");
+          sink.send(hello);
+          break;
+        case "tampered":
+          sealed[NONCE_LENGTH] = (sealed[NONCE_LENGTH] ?? 0) ^ 1;
+          sink.ws.send(sealed);
+          break;
+        case "replay": sink.ws.send(sealed); break;
+      }
+      assert.equal((await closed)[0], 1008);
+      assert.deepEqual(h.watcher.watched, []);
+      assert.equal(sink.frames.length, frameCount + (badFrame === "encrypted-hello" ? 1 : 0));
+    });
+  }
+});
 
 test("loadConfig: 缺 BRIDGE_TOKEN 拒绝启动；默认值正确", () => {
   assert.throws(() => loadConfig({}), ConfigError);

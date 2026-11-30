@@ -68,7 +68,7 @@ export function realDeps(ctx: Context): TuiDeps {
     connect:
       ctx.env.token === undefined
         ? undefined
-        : (handlers) => connectEvents(ctx.env.baseUrl, ctx.env.token as string, handlers),
+        : (handlers) => connectEvents(ctx.env.baseUrl, ctx.env.token as string, handlers, ctx.env.e2eeDesktopPublicKey),
     control: autostartEnabled(ctx.env)
       ? {
           available: darwin,

@@ -37,7 +37,7 @@ export interface DaemonConfig {
   cooldownMs: number;
   interactionsDbPath: string;
   permissionTimeoutMs: number;
-  /** 守护进程 X25519 私钥（base64 32 字节）；未配置时关闭 E2EE。用 cr init 生成写入 .env DAEMON_E2EE_PRIVATE_KEY。 */
+  /** 守护进程 X25519 私钥（base64 32 字节）；未配置时关闭 E2EE。由 cr setup 写入 DAEMON_E2EE_PRIVATE_KEY。 */
   e2eePrivateKeyB64?: string;
   barkUrl?: string;
   ntfyUrl?: string;

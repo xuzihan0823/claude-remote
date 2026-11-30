@@ -1,5 +1,5 @@
-// E2EE 服务端会话：daemon 收到 cr_e2ee_hello 后构建，派生密钥，收发加密 WS 帧。
-// 仅依赖 node:crypto，无额外依赖。iOS 端按 packages/relay/src/e2ee.ts 规格独立实现。
+// daemon 与 CLI 共用的 Node.js E2EE 握手与 WS 帧加密。
+// iOS 端按 packages/relay/src/e2ee.ts 规格独立实现。
 
 import {
   createCipheriv,
@@ -20,7 +20,6 @@ import {
   E2EE_INFO_LABEL,
   E2EE_SALT_LABEL,
   E2EE_PROTOCOL,
-  HEADER_LENGTH,
   KEY_LENGTH,
   MAX_FRAME_PLAINTEXT,
   NONCE_LENGTH,
@@ -30,6 +29,8 @@ import {
   encodeE2eeNonce,
   encodeE2eeTranscript,
   parseE2eeHello,
+  parseE2eeReady,
+  type E2eeContext,
   type E2eeDirection,
   type E2eeHandshake,
   type E2eeHello,
@@ -39,10 +40,10 @@ import {
 } from "@claude-remote/relay/e2ee";
 
 export interface E2eeServerSessionOptions {
-  /** 守护进程 X25519 私钥（cr init 生成写入 .env DAEMON_E2EE_PRIVATE_KEY，base64 标准 32 字节）。 */
+  /** cr setup 写入 DAEMON_E2EE_PRIVATE_KEY 的 32 字节 X25519 私钥，使用标准 base64。 */
   privateKeyB64: string;
   /** relay 还是 direct；写入握手 context。 */
-  transport: "direct" | "relay";
+  transport?: E2eeContext["transport"];
   /** relay host id（经 relay 时传入）；写入握手 context。 */
   relayHostId?: string;
 }
@@ -94,13 +95,82 @@ function deriveKeySchedule(args: {
   };
 }
 
-export class E2eeServerSession {
+const MAX_COUNTER = (1n << 64n) - 1n;
+
+export class E2eeFrameSession {
   readonly #schedule: E2eeKeySchedule;
+  readonly #inboundDirection: E2eeDirection;
+  readonly #outboundDirection: E2eeDirection;
+  readonly #inboundKey: Uint8Array;
+  readonly #outboundKey: Uint8Array;
   #inboundCounter = 0n;
   #outboundCounter = 0n;
 
-  private constructor(schedule: E2eeKeySchedule) {
+  constructor(schedule: E2eeKeySchedule, outboundDirection: E2eeDirection) {
     this.#schedule = schedule;
+    this.#outboundDirection = outboundDirection;
+    const isDesktop = outboundDirection === "desktop-to-mobile";
+    this.#inboundDirection = isDesktop ? "mobile-to-desktop" : "desktop-to-mobile";
+    this.#inboundKey = isDesktop ? schedule.mobileToDesktopKey : schedule.desktopToMobileKey;
+    this.#outboundKey = isDesktop ? schedule.desktopToMobileKey : schedule.mobileToDesktopKey;
+  }
+
+  /** 解密入站帧；counter 不匹配或认证失败返回 null。 */
+  openFrame(frame: Uint8Array, payloadKind: E2eePayloadKind): Buffer | null {
+    const overhead = NONCE_LENGTH + TAG_LENGTH;
+    if (frame.length < overhead || frame.length > MAX_FRAME_PLAINTEXT + overhead || this.#inboundCounter > MAX_COUNTER) return null;
+    const expectedCounter = this.#inboundCounter;
+    const nonce = encodeE2eeNonce({ direction: this.#inboundDirection, payloadKind, counter: expectedCounter });
+    if (!bufferEqual(frame.subarray(0, NONCE_LENGTH), nonce)) return null;
+
+    const tag = Buffer.from(frame.subarray(NONCE_LENGTH, NONCE_LENGTH + TAG_LENGTH));
+    const ciphertext = Buffer.from(frame.subarray(NONCE_LENGTH + TAG_LENGTH));
+    const header = encodeE2eeHeader({
+      sessionId: this.#schedule.sessionId,
+      direction: this.#inboundDirection,
+      payloadKind,
+      counter: expectedCounter,
+    });
+
+    let plaintext: Buffer | null = null;
+    try {
+      const dec = createDecipheriv("chacha20-poly1305", this.#inboundKey, nonce, { authTagLength: TAG_LENGTH }) as DecipherGCM;
+      dec.setAuthTag(tag);
+      dec.setAAD(Buffer.from(header));
+      plaintext = Buffer.concat([dec.update(ciphertext), dec.final()]);
+    } catch {
+      return null;
+    }
+    this.#inboundCounter++;
+    return plaintext;
+  }
+
+  /** 加密出站帧。 */
+  sealFrame(plaintext: Uint8Array, payloadKind: E2eePayloadKind): Uint8Array {
+    if (plaintext.length > MAX_FRAME_PLAINTEXT) {
+      throw new Error(`E2EE frame too large: ${plaintext.length} > ${MAX_FRAME_PLAINTEXT}`);
+    }
+    const counter = this.#outboundCounter;
+    if (counter > MAX_COUNTER) throw new Error("E2EE counter exhausted");
+    const nonce = encodeE2eeNonce({ direction: this.#outboundDirection, payloadKind, counter });
+    const header = encodeE2eeHeader({
+      sessionId: this.#schedule.sessionId,
+      direction: this.#outboundDirection,
+      payloadKind,
+      counter,
+    });
+    const cipher = createCipheriv("chacha20-poly1305", this.#outboundKey, nonce, { authTagLength: TAG_LENGTH }) as CipherGCM;
+    cipher.setAAD(Buffer.from(header));
+    const ct = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    this.#outboundCounter++;
+    return Buffer.concat([nonce, tag, ct]);
+  }
+}
+
+export class E2eeServerSession extends E2eeFrameSession {
+  private constructor(schedule: E2eeKeySchedule) {
+    super(schedule, "desktop-to-mobile");
   }
 
   /**
@@ -125,22 +195,25 @@ export class E2eeServerSession {
     const desktopPublicKeyRaw = desktopPubDer.subarray(-KEY_LENGTH);
     const desktopPublicKeyB64 = desktopPublicKeyRaw.toString("base64");
 
-    const clientPub = importRawPublicKey(clientPublicKey);
-    const sharedSecret = diffieHellman({ privateKey: desktopPriv, publicKey: clientPub });
+    const sharedSecret = exchange(desktopPriv, clientPublicKey);
+    if (sharedSecret === null) return null;
     const desktopNonce = randomBytes(KEY_LENGTH);
 
-    const context: import("@claude-remote/relay/e2ee").E2eeContext = {
+    const transport = options.transport ?? hello.context.transport;
+    const relayHostId = options.transport === undefined ? hello.context.relayHostId : options.relayHostId;
+    if (transport !== hello.context.transport || relayHostId !== hello.context.relayHostId) return null;
+    const context: E2eeContext = {
       protocol: E2EE_PROTOCOL,
       initiator: "mobile",
       responder: "desktop",
-      transport: options.transport,
-      ...(options.relayHostId === undefined ? {} : { relayHostId: options.relayHostId }),
+      transport,
+      ...(relayHostId === undefined ? {} : { relayHostId }),
     };
 
     const ready: E2eeReady = {
       type: "cr_e2ee_ready",
       v: 1,
-      desktopPublicKeyB64: desktopPublicKeyB64,
+      desktopPublicKeyB64,
       clientNonceB64: hello.clientNonceB64,
       desktopNonceB64: desktopNonce.toString("base64"),
       selection: { framing: 1, payloadKinds: ["text", "binary"] },
@@ -160,64 +233,55 @@ export class E2eeServerSession {
     const schedule = deriveKeySchedule({ sharedSecret, transcript, clientNonce, desktopNonce });
     return { ready, session: new E2eeServerSession(schedule) };
   }
+}
 
-  get isReady(): boolean {
-    return true;
+function exchange(privateKey: KeyObject, peerPublicKey: Buffer): Buffer | null {
+  try {
+    return diffieHellman({ privateKey, publicKey: importRawPublicKey(peerPublicKey) });
+  } catch {
+    return null;
   }
+}
 
-  /** 解密手机→desktop 帧；counter 不匹配或 MAC 失败返回 null。 */
-  openFrame(frame: Uint8Array, payloadKind: E2eePayloadKind): Uint8Array | null {
-    if (frame.length < NONCE_LENGTH + TAG_LENGTH) return null;
-    const expectedCounter = this.#inboundCounter;
-    const nonce = encodeE2eeNonce({ direction: "mobile-to-desktop", payloadKind, counter: expectedCounter });
-    if (!bufferEqual(frame.subarray(0, NONCE_LENGTH), nonce)) return null;
+/** 从 CLI 本地配置的私钥推导要校验的 daemon 公钥。 */
+export function e2eePublicKey(privateKeyB64: string): string | undefined {
+  const raw = Buffer.from(privateKeyB64, "base64");
+  if (raw.length !== KEY_LENGTH) return undefined;
+  return createPublicKey(importRawPrivateKey(raw)).export({ type: "spki", format: "der" })
+    .subarray(-KEY_LENGTH).toString("base64");
+}
 
-    const tag = Buffer.from(frame.subarray(NONCE_LENGTH, NONCE_LENGTH + TAG_LENGTH));
-    const ciphertext = Buffer.from(frame.subarray(NONCE_LENGTH + TAG_LENGTH));
-    const header = encodeE2eeHeader({
-      sessionId: this.#schedule.sessionId,
-      direction: "mobile-to-desktop",
-      payloadKind,
-      counter: expectedCounter,
-    });
-
-    let plaintext: Buffer | null = null;
-    try {
-      const dec = createDecipheriv("chacha20-poly1305", this.#schedule.mobileToDesktopKey, nonce, { authTagLength: TAG_LENGTH }) as DecipherGCM;
-      dec.setAuthTag(tag);
-      dec.setAAD(Buffer.from(header));
-      plaintext = Buffer.concat([dec.update(ciphertext), dec.final()]);
-    } catch {
-      return null;
-    }
-    this.#inboundCounter++;
-    return plaintext;
-  }
-
-  /** 加密 desktop→手机 帧。 */
-  sealFrame(plaintext: Uint8Array, payloadKind: E2eePayloadKind): Uint8Array {
-    if (plaintext.length > MAX_FRAME_PLAINTEXT) {
-      throw new Error(`E2EE frame too large: ${plaintext.length} > ${MAX_FRAME_PLAINTEXT}`);
-    }
-    const counter = this.#outboundCounter;
-    const nonce = encodeE2eeNonce({ direction: "desktop-to-mobile", payloadKind, counter });
-    const header = encodeE2eeHeader({
-      sessionId: this.#schedule.sessionId,
-      direction: "desktop-to-mobile",
-      payloadKind,
-      counter,
-    });
-    const cipher = createCipheriv("chacha20-poly1305", this.#schedule.desktopToMobileKey, nonce, { authTagLength: TAG_LENGTH }) as CipherGCM;
-    cipher.setAAD(Buffer.from(header));
-    const ct = Buffer.concat([cipher.update(Buffer.from(plaintext)), cipher.final()]);
-    const tag = cipher.getAuthTag();
-    this.#outboundCounter++;
-    return Buffer.concat([nonce, tag, ct]);
-  }
-
-  get sessionId(): Uint8Array {
-    return this.#schedule.sessionId;
-  }
+/** CLI 直连握手，每次连接生成一对临时密钥。 */
+export function createE2eeClientHandshake(expectedDesktopPublicKey: string) {
+  const { privateKey, publicKey } = generateKeyPairSync("x25519");
+  const clientPublicKey = publicKey.export({ type: "spki", format: "der" }).subarray(-KEY_LENGTH);
+  const clientNonce = randomBytes(KEY_LENGTH);
+  const hello: E2eeHello = {
+    type: "cr_e2ee_hello",
+    v: 1,
+    clientPublicKeyB64: clientPublicKey.toString("base64"),
+    clientNonceB64: clientNonce.toString("base64"),
+    capabilities: { framing: [1], payloadKinds: ["text", "binary"] },
+    context: { protocol: E2EE_PROTOCOL, initiator: "mobile", responder: "desktop", transport: "direct" },
+  };
+  return {
+    hello,
+    acceptReady(raw: unknown): E2eeFrameSession | null {
+      const ready = parseE2eeReady(raw);
+      if (ready === null || ready.desktopPublicKeyB64 !== expectedDesktopPublicKey ||
+        ready.clientNonceB64 !== hello.clientNonceB64 || ready.context.transport !== "direct" ||
+        ready.context.relayHostId !== undefined) return null;
+      const desktopNonce = Buffer.from(ready.desktopNonceB64, "base64");
+      const desktopPublicKey = Buffer.from(ready.desktopPublicKeyB64, "base64");
+      if (desktopNonce.length !== KEY_LENGTH || desktopPublicKey.length !== KEY_LENGTH) return null;
+      const sharedSecret = exchange(privateKey, desktopPublicKey);
+      if (sharedSecret === null) return null;
+      const transcript = encodeE2eeTranscript({
+        hello, ready, clientPublicKey, desktopPublicKey, clientNonce, desktopNonce,
+      });
+      return new E2eeFrameSession(deriveKeySchedule({ sharedSecret, transcript, clientNonce, desktopNonce }), "mobile-to-desktop");
+    },
+  };
 }
 
 function bufferEqual(a: Uint8Array, b: Uint8Array): boolean {

@@ -17,7 +17,7 @@ import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
-import { WebSocket, WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer, type RawData } from "ws";
 
 import { EFFORT_LEVELS, isTaskId, type EffortLevel, type ExternalPermissionMode, type NativeMediaInput, type WorkerEvent } from "@claude-remote/agent-bridge";
 import { isUuid as isPushDeviceId } from "@claude-remote/push-gateway/protocol";
@@ -205,9 +205,8 @@ export class DaemonServer {
       const payload = JSON.stringify(event);
       let sent = false;
       for (const [ws, state] of this.#clients) {
-        if (!state.subs.has(sessionId) || ws.readyState !== WebSocket.OPEN) continue;
-        ws.send(payload, (error) => { if (error) this.#options.approvals.cancelElicitation(interactionId); });
-        sent = true;
+        if (!state.subs.has(sessionId)) continue;
+        if (this.#sendToClient(ws, state, payload, () => this.#options.approvals.cancelElicitation(interactionId))) sent = true;
       }
       return sent;
     }
@@ -1815,73 +1814,87 @@ export class DaemonServer {
       state.alive = true;
     });
     ws.on("message", (data, isBinary) => {
-      if (isBinary && state.e2ee) {
-        // E2EE 帧：二进制，解密后得到 JSON 文本
-        const plaintext = state.e2ee.openFrame(data as Buffer, "binary");
-        if (plaintext === null) return; // MAC/counter 失败：静默丢弃
-        void this.#onClientFrame(ws, state, Buffer.from(plaintext).toString("utf8"));
-      } else {
-        void this.#onClientFrame(ws, state, (data as Buffer).toString());
-      }
+      void this.#onClientFrame(ws, state, data, isBinary).catch(() => {
+        ws.terminate();
+        this.#removeClient(ws);
+      });
     });
-    ws.on("close", () => {
-      this.#clients.delete(ws);
-      if (this.#clients.size === 0) this.#options.approvals.cancelPending();
-      state.subscribing.clear();
-      for (const sessionId of state.subs) {
-        this.#options.approvals.cancelElicitations(sessionId);
-        this.#releaseWatch(sessionId);
-      }
-    });
+    ws.on("close", () => this.#removeClient(ws));
     ws.on("error", () => ws.terminate());
   }
 
-  async #onClientFrame(ws: WebSocket, state: ClientState, raw: string): Promise<void> {
-    if (this.#closed) return;
+  #removeClient(ws: WebSocket): void {
+    const state = this.#clients.get(ws);
+    if (!state) return;
+    this.#clients.delete(ws);
+    delete state.e2ee;
+    state.subscribing.clear();
+    const canReceiveApprovals = this.#options.config.e2eePrivateKeyB64 === undefined
+      ? this.#clients.size > 0 : Array.from(this.#clients.values()).some((client) => client.e2ee !== undefined);
+    if (!canReceiveApprovals) this.#options.approvals.cancelPending();
+    for (const sessionId of state.subs) {
+      this.#options.approvals.cancelElicitations(sessionId);
+      this.#releaseWatch(sessionId);
+    }
+    state.subs.clear();
+  }
+
+  #rejectE2eeFrame(ws: WebSocket): void {
+    ws.close(1008, "e2ee protocol error");
+    this.#removeClient(ws);
+  }
+
+  async #onClientFrame(ws: WebSocket, state: ClientState, data: RawData, isBinary: boolean): Promise<void> {
+    if (this.#closed || ws.readyState !== WebSocket.OPEN) return;
+    const privateKeyB64 = this.#options.config.e2eePrivateKeyB64;
+    const needsHandshake = privateKeyB64 !== undefined && state.e2ee === undefined;
+    let raw: string;
+    if (state.e2ee) {
+      const plaintext = isBinary && Buffer.isBuffer(data) ? state.e2ee.openFrame(data, "binary") : null;
+      if (plaintext === null) {
+        this.#rejectE2eeFrame(ws);
+        return;
+      }
+      raw = plaintext.toString("utf8");
+    } else {
+      if (needsHandshake && isBinary) {
+        this.#rejectE2eeFrame(ws);
+        return;
+      }
+      raw = data.toString();
+    }
+
     let frame: unknown;
     try {
       frame = JSON.parse(raw);
     } catch {
+      if (needsHandshake) this.#rejectE2eeFrame(ws);
       return;
     }
+    if (needsHandshake) {
+      const accepted = E2eeServerSession.acceptHello(frame, { privateKeyB64 });
+      if (accepted === null) {
+        this.#rejectE2eeFrame(ws);
+        return;
+      }
+      // ready 是握手的最后一条明文帧。后续发送按同一 WS 的顺序排队。
+      if (this.#writeClientFrame(ws, JSON.stringify(accepted.ready))) {
+        state.e2ee = accepted.session;
+      }
+      return;
+    }
+
     if (typeof frame !== "object" || frame === null) return;
     const { type, sessionId } = frame as { type?: unknown; sessionId?: unknown };
-
-    // E2EE 握手：cr_e2ee_hello 在 token 鉴权之后、应用层消息之前完成
     if (type === "cr_e2ee_hello") {
-      const privKeyB64 = this.#options.config.e2eePrivateKeyB64;
-      if (privKeyB64 === undefined) {
-        // 未配置私钥：发 not_supported，客户端回退明文
-        this.#sendToClient(ws, state, { type: "cr_e2ee_not_supported" });
-        return;
-      }
-      // 检测请求是否经 relay（x-forwarded-host 存在）：由 connector.forwardHeaders 注入
-      // 注：握手已完成 upgrade，从 frame 的 context 读 transport/relayHostId 更可靠
-      const ctx = (frame as Record<string, unknown>)["context"];
-      const transport: "relay" | "direct" =
-        typeof ctx === "object" && ctx !== null && (ctx as Record<string, unknown>)["transport"] === "relay"
-          ? "relay" : "direct";
-      const relayHostId = typeof ctx === "object" && ctx !== null
-        ? ((ctx as Record<string, unknown>)["relayHostId"] as string | undefined)
-        : undefined;
-      const accepted = E2eeServerSession.acceptHello(frame, {
-        privateKeyB64: privKeyB64,
-        transport,
-        ...(relayHostId !== undefined ? { relayHostId } : {}),
-      });
-      if (accepted === null) {
-        this.#sendToClient(ws, state, { type: "cr_e2ee_error", reason: "bad_hello" });
-        return;
-      }
-      // ready 在 E2EE 建立前用明文发送（尚无会话密钥）
-      this.#sendToClient(ws, state, accepted.ready);
-      state.e2ee = accepted.session;
+      if (state.e2ee) this.#rejectE2eeFrame(ws);
+      else this.#sendToClient(ws, state, JSON.stringify({ type: "cr_e2ee_not_supported" }));
       return;
     }
 
     // 应用层心跳：RN 的 WebSocket 看不到协议层 ping，客户端靠 pong 判断半开连接
     if (type === "ping") {
-      this.#sendToClient(ws, state, { type: "pong" });
+      this.#sendToClient(ws, state, JSON.stringify({ type: "pong" }));
       return;
     }
     if (typeof sessionId !== "string" || !isSafeSessionId(sessionId)) return;
@@ -1917,7 +1930,7 @@ export class DaemonServer {
       state.subs.add(sessionId);
       if (sessionId !== "*") this.#sendSessionState(ws, sessionId);
       // 中途打开 / 断线重连：补发正在流式输出的草稿
-      for (const f of this.#streams.snapshot(sessionId)) this.#sendToClient(ws, state, f);
+      for (const f of this.#streams.snapshot(sessionId)) this.#sendToClient(ws, state, JSON.stringify(f));
       return;
     }
     if (type === "unsubscribe") {
@@ -1960,14 +1973,35 @@ export class DaemonServer {
   }
 
   /** 向单个客户端发送 JSON 帧；若 E2EE 已就绪则加密后以二进制发送。 */
-  #sendToClient(ws: WebSocket, state: ClientState, payload: unknown): void {
-    if (ws.readyState !== WebSocket.OPEN) return;
-    const json = JSON.stringify(payload);
-    if (state.e2ee) {
-      const frame = state.e2ee.sealFrame(Buffer.from(json, "utf8"), "binary");
-      ws.send(frame, { binary: true });
-    } else {
-      ws.send(json);
+  #sendToClient(ws: WebSocket, state: ClientState, json: string, onError?: () => void): boolean {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    if (!state.e2ee) {
+      if (this.#options.config.e2eePrivateKeyB64 !== undefined) return false;
+      return this.#writeClientFrame(ws, json, onError);
+    }
+    let frame: Uint8Array;
+    try {
+      frame = state.e2ee.sealFrame(Buffer.from(json, "utf8"), "binary");
+    } catch {
+      this.#rejectE2eeFrame(ws);
+      onError?.();
+      return false;
+    }
+    return this.#writeClientFrame(ws, frame, onError);
+  }
+
+  #writeClientFrame(ws: WebSocket, frame: string | Uint8Array, onError?: () => void): boolean {
+    const fail = (): void => {
+      ws.terminate();
+      this.#removeClient(ws);
+      onError?.();
+    };
+    try {
+      ws.send(frame, { binary: typeof frame !== "string" }, (error) => { if (error) fail(); });
+      return ws.readyState === WebSocket.OPEN;
+    } catch {
+      fail();
+      return false;
     }
   }
 
@@ -1975,12 +2009,12 @@ export class DaemonServer {
     if (ws.readyState !== WebSocket.OPEN) return;
     const state = this.#clients.get(ws);
     if (!state) return;
-    this.#sendToClient(ws, state, this.#sessionState(sessionId));
+    this.#sendToClient(ws, state, JSON.stringify(this.#sessionState(sessionId)));
     const { runner } = this.#options;
     for (const event of [...runner.activeDiagnostics(sessionId), ...runner.activeCommandReplay(sessionId)]) {
       if (event.type !== "worker") continue;
       const frame = this.#diagnosticFrame(sessionId, event.runId, event.event);
-      if (frame) this.#sendToClient(ws, state, frame);
+      if (frame) this.#sendToClient(ws, state, JSON.stringify(frame));
     }
   }
 
@@ -2093,13 +2127,7 @@ export class DaemonServer {
   #broadcast(frame: unknown, match: (subs: Set<string>) => boolean): void {
     const json = JSON.stringify(frame);
     for (const [ws, state] of this.#clients) {
-      if (ws.readyState !== WebSocket.OPEN || !match(state.subs)) continue;
-      if (state.e2ee) {
-        const encrypted = state.e2ee.sealFrame(Buffer.from(json, "utf8"), "binary");
-        ws.send(encrypted, { binary: true });
-      } else {
-        ws.send(json);
-      }
+      if (match(state.subs)) this.#sendToClient(ws, state, json);
     }
   }
 }
