@@ -3,10 +3,10 @@
 // 缺 BRIDGE_TOKEN 抛 ConfigError 由入口拒绝启动；数值变量非法同样拒启
 // （静默回退默认值会掩盖配置错误，宁可启动失败）。
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 
 import { deriveDeviceId, isDeviceId, isDeviceKey } from "@claude-remote/relay/protocol";
@@ -31,6 +31,8 @@ export interface DaemonConfig {
   daemonId: string;
   host: string;
   port: number;
+  dataDir: string;
+  adminSocketPath: string;
   projectsDir: string;
   /** 手机端上传文件的落盘目录（daemon 按 sessionId 分子目录）。 */
   uploadsDir: string;
@@ -159,10 +161,39 @@ function normalizeDaemonId(value: string): string {
   return id;
 }
 
+function dataDirFor(envFile: string): string {
+  return resolve(dirname(envFile), ".data");
+}
+
+/** daemon 和 cr 共用；相对覆盖路径以配置文件所在目录为基准。 */
+export function resolveAdminSocketPath(
+  envFile: string,
+  override?: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const configured = override?.trim() || undefined;
+  if (platform === "win32") {
+    const prefix = "\\\\.\\pipe\\";
+    const id = createHash("sha256").update(dataDirFor(envFile).toLowerCase()).digest("hex").slice(0, 16);
+    const path = configured ?? `${prefix}claude-remote-admin-${id}`;
+    if (!path.toLowerCase().startsWith(prefix) || !/^[\w.-]+$/.test(path.slice(prefix.length))) {
+      throw new ConfigError("ADMIN_SOCKET_PATH must name a local Windows Named Pipe (\\\\.\\pipe\\<name>)");
+    }
+    return path;
+  }
+  const path = configured === undefined ? join(dataDirFor(envFile), "admin.sock") : resolve(dirname(envFile), configured);
+  // sun_path includes the terminating NUL. Reject paths that Node would silently truncate.
+  const maxBytes = platform === "linux" ? 107 : 103;
+  if (path.includes("\0") || Buffer.byteLength(path) > maxBytes) {
+    throw new ConfigError(`admin socket path must fit in ${maxBytes} UTF-8 bytes without NUL; set ADMIN_SOCKET_PATH to a shorter filesystem path`);
+  }
+  return path;
+}
+
 export function ensureDaemonId(envFile: string, configured?: string): string {
   if (configured?.trim()) return normalizeDaemonId(configured);
 
-  const dir = join(dirname(envFile), ".data");
+  const dir = dataDirFor(envFile);
   const file = join(dir, "DAEMON_ID");
   try {
     return normalizeDaemonId(readFileSync(file, "utf8"));
@@ -210,11 +241,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): DaemonConfig {
   const notifyLocale = readString(env, "NOTIFY_LOCALE") ?? "zh";
   if (notifyLocale !== "zh" && notifyLocale !== "en") throw new ConfigError("NOTIFY_LOCALE must be zh or en");
   const relays = loadRelaySettings(env);
+  const envFile = readString(env, "CLAUDE_REMOTE_ENV_FILE") ?? ".env";
+  const adminSocketPath = resolveAdminSocketPath(envFile, env.ADMIN_SOCKET_PATH);
   return {
     token,
-    daemonId: ensureDaemonId(readString(env, "CLAUDE_REMOTE_ENV_FILE") ?? ".env", env.DAEMON_ID),
+    daemonId: ensureDaemonId(envFile, env.DAEMON_ID),
     host: readString(env, "BRIDGE_HOST") ?? "127.0.0.1",
     port,
+    dataDir: dataDirFor(envFile),
+    adminSocketPath,
     projectsDir: readString(env, "CLAUDE_PROJECTS_DIR") ?? claudeProjectsDir(env),
     uploadsDir: readString(env, "UPLOADS_DIR") ?? join(homedir(), ".claude-remote", "uploads"),
     cooldownMs: readInt(env, "ACTIVITY_COOLDOWN_MS", 120_000),

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { loadConfig } from "@claude-remote/daemon/config";
+import { loadConfig, resolveAdminSocketPath } from "@claude-remote/daemon/config";
 import { ensureDaemonId, ensureToken, loadCliEnv, parseDotenv, upsertDotenv } from "../src/env.js";
 
 test("parseDotenv：引号、注释、export 前缀、空值", () => {
@@ -103,4 +103,20 @@ test("DAEMON_ID persists across setup, daemon startup and token rotation", (t) =
   assert.equal(ensureDaemonId(otherEnv, {}), id);
   assert.equal(ensureDaemonId(otherEnv, { DAEMON_ID: otherId }), otherId);
   assert.throws(() => ensureDaemonId(otherEnv, { DAEMON_ID: "not-a-uuid" }), /DAEMON_ID must be a UUID/);
+});
+
+test("CLI and daemon share the admin endpoint default and override precedence", (t) => {
+  const envFileValue = process.platform === "win32" ? "\\\\.\\pipe\\admin-from-file" : "private/file#admin.sock";
+  const processValue = process.platform === "win32" ? "\\\\.\\pipe\\admin-from-process" : "private/process.sock";
+  const dir = repo(`BRIDGE_TOKEN=test-token\nADMIN_SOCKET_PATH="${envFileValue}"\n`);
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const envFile = join(dir, ".env");
+  const install = { mode: "repo" as const, root: dir };
+  for (const [env, selected] of [[{}, envFileValue], [{ ADMIN_SOCKET_PATH: processValue }, processValue],
+    [{ ADMIN_SOCKET_PATH: "" }, ""]] as const) {
+    const cliEnv = loadCliEnv({ env, install });
+    const daemon = loadConfig({ CLAUDE_REMOTE_ENV_FILE: envFile, BRIDGE_TOKEN: "test-token", ADMIN_SOCKET_PATH: selected });
+    assert.equal(cliEnv.adminSocketPath, daemon.adminSocketPath);
+    assert.equal(cliEnv.adminSocketPath, resolveAdminSocketPath(envFile, selected));
+  }
 });

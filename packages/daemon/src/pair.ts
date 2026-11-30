@@ -14,14 +14,7 @@ export function isLoopbackAddress(address: string | undefined): boolean {
 }
 
 /**
- * 隧道/反向代理特征头检测。
- *
- * 配对端点靠 socket 源地址判 loopback，前提是「loopback = 物理在本机的人」。
- * cloudflared / ngrok / nginx 等代理跑在本机时源地址同样是 127.0.0.1，该前提被打破：
- * 隧道一开，公网任何人都能无鉴权读到 pair-info 里的 token。
- *
- * 故只要出现任一代理特征头就拒绝（fail-closed）。直连场景下攻击者伪造这些头
- * 只会让自己被拒，不构成提权，因此宁可误杀。
+ * 管理 Socket 收到明显的代理流量时拒绝。TCP 监听与管理 Socket 的隔离独立于这些头。
  */
 export function looksProxied(headers: IncomingHttpHeaders): boolean {
   const markers = [

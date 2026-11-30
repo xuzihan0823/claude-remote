@@ -8,9 +8,9 @@ import { join } from "node:path";
 import { loadRelaySettings, relayBase } from "@claude-remote/daemon/config";
 import { isLoopbackAddress, pairBases, pairPayload, readTailscaleServeUrl, type PairInfo } from "@claude-remote/daemon/pair";
 
-import { Api, ApiError, type ApprovalCard, type ConnectInfo, type SessionSummary } from "./api.js";
+import { AdminApi, AdminSocketError, Api, ApiError, type ApprovalCard, type ConnectInfo, type SessionSummary } from "./api.js";
 import { AttachedDaemon } from "./attached.js";
-import { ensureDaemonId, readDotenv, type CliEnv } from "./env.js";
+import { readDotenv, type CliEnv } from "./env.js";
 import { Launchd, packageProgram, repoProgram, type LaunchdState, type LaunchProgram } from "./launchd.js";
 import { readRelayFile, runRelay, type RelayFileState, type RestartResult } from "./relay.js";
 
@@ -20,6 +20,7 @@ export interface Context {
   /** 开机自启关闭时：daemon 随 cr 运行。 */
   attached: AttachedDaemon;
   api: Api | undefined;
+  admin: AdminApi;
 }
 
 /** 开机自启（launchd 托管）是否打开：.env 的 AUTOSTART=on；默认关，daemon 随 cr 启停。非 macOS 永远随 cr。 */
@@ -31,8 +32,8 @@ export function autostartEnabled(env: CliEnv): boolean {
 const attachedByPidFile = new Map<string, AttachedDaemon>();
 
 export function makeContext(env: CliEnv): Context {
-  const program = (): LaunchProgram =>
-    env.mode === "repo"
+  const program = (): LaunchProgram => {
+    const launch = env.mode === "repo"
       ? repoProgram(env.repoDir)
       : packageProgram({
           nodePath: process.execPath,
@@ -42,6 +43,10 @@ export function makeContext(env: CliEnv): Context {
           claudeBin: readDotenv(env.envFile).CLAUDE_BIN,
           home: homedir(),
         });
+    // launchd does not inherit the cr process environment.
+    if (process.env.ADMIN_SOCKET_PATH !== undefined) launch.env.ADMIN_SOCKET_PATH = env.adminSocketPath;
+    return launch;
+  };
   const pidFile = join(env.logDir, "daemon.pid");
   let attached = attachedByPidFile.get(pidFile);
   if (attached === undefined) {
@@ -59,6 +64,7 @@ export function makeContext(env: CliEnv): Context {
     launchd: new Launchd({ logFile: env.logFile, program }),
     attached,
     api: env.token === undefined ? undefined : new Api(env.baseUrl, env.token),
+    admin: new AdminApi(env.adminSocketPath),
   };
 }
 
@@ -204,16 +210,12 @@ export function configuredRelayBases(envFile: string): string[] {
   }
 }
 
-export function pairInfo(ctx: Context): PairInfo | undefined {
-  if (ctx.env.token === undefined) return undefined;
-  const base = readTailscaleServeUrl(ctx.env.envFile);
-  const loopbackOnly = ctx.env.host === "localhost" || isLoopbackAddress(ctx.env.host);
+/** Fallback for status diagnostics while the daemon is offline. */
+export function configuredPairBases(env: CliEnv): string[] {
+  const base = readTailscaleServeUrl(env.envFile);
+  const loopbackOnly = env.host === "localhost" || isLoopbackAddress(env.host);
   const serve = base === undefined ? undefined : { base, loopbackOnly };
-  return {
-    bases: pairBases(ctx.env.port, configuredRelayBases(ctx.env.envFile), serve),
-    token: ctx.env.token,
-    daemonId: ensureDaemonId(ctx.env.envFile),
-  };
+  return pairBases(env.port, configuredRelayBases(env.envFile), serve);
 }
 
 /**
@@ -245,15 +247,18 @@ export function runContextRelay(
     reload: async () => {
       if (api === undefined) return { kind: "inactive", note: "已保存。没有找到 BRIDGE_TOKEN，启动 daemon 后生效" };
       try {
-        await api.reloadRelay();
+        await ctx.admin.reloadRelay();
         return { kind: "reloaded" };
       } catch (error) {
         if (error instanceof ApiError) {
-          // 旧 daemon 没有这个接口，或 daemon 只监听非回环地址：退回重启
-          if (error.status === 404 || error.status === 403) return { kind: "unsupported" };
+          if (error.status === 404) return { kind: "unsupported" };
           if (error.status === 400) return { kind: "invalid", message: error.detail ?? error.code };
         }
-        return { kind: "inactive", note: "已保存。daemon 没在运行：下次启动（打开 cr）时生效" };
+        if (error instanceof AdminSocketError && error.unavailable && await probeHealth(ctx.env.baseUrl)) {
+          return { kind: "unsupported" };
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        return { kind: "inactive", note: `已保存。${message}` };
       }
     },
     connectInfo: () => {

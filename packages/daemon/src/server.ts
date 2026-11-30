@@ -9,9 +9,11 @@
 // 匹配，见 05 报告对表第 4 条）。
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { chmodSync } from "node:fs";
 import { lstat, mkdir, realpath, writeFile, type FileHandle } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createServer } from "node:http";
+import type { ListenOptions } from "node:net";
 import { homedir, hostname } from "node:os";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -21,6 +23,7 @@ import { WebSocket, WebSocketServer } from "ws";
 
 import { EFFORT_LEVELS, isTaskId, type EffortLevel, type ExternalPermissionMode, type NativeMediaInput, type WorkerEvent } from "@claude-remote/agent-bridge";
 import { isUuid as isPushDeviceId } from "@claude-remote/push-gateway/protocol";
+import { ADMIN_PATHS, prepareAdminSocket } from "./admin-socket.js";
 import { readEffortOptions, type EffortOptions } from "./effort-levels.js";
 import { readGitWorkspace } from "./git-workspace.js";
 import type { DaemonConfig } from "./config.js";
@@ -125,11 +128,36 @@ function isEnoent(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+function listenHttp(server: Server, options: ListenOptions): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const onError = (error: unknown): void => {
+      server.off("listening", onListening);
+      rejectPromise(error);
+    };
+    const onListening = (): void => {
+      server.off("error", onError);
+      resolvePromise();
+    };
+    server.once("error", onError);
+    try {
+      server.listen(options, onListening);
+    } catch (error) {
+      server.off("error", onError);
+      onError(error);
+    }
+  });
+}
+
+function closeHttp(server: Server): Promise<void> {
+  return new Promise((resolvePromise) => server.close(() => resolvePromise()));
+}
+
 export class DaemonServer {
   readonly #options: DaemonServerOptions;
   #pairPort: number;
   readonly #tokenHash: Buffer;
   readonly #http: Server;
+  readonly #admin: Server;
   readonly #wss: WebSocketServer;
   readonly #clients = new Map<WebSocket, ClientState>();
   readonly #activeRuns = new Map<string, TurnHandle>();
@@ -140,37 +168,56 @@ export class DaemonServer {
   readonly #watchRetryTimers = new Map<string, NodeJS.Timeout>();
   readonly #streams = new StreamBuffer({ emit: (frame) => this.#broadcastToSubscribers(frame.sessionId, frame) });
   #heartbeat: NodeJS.Timeout | undefined;
+  #starting: Promise<void> | undefined;
+  #closing: Promise<void> | undefined;
+  #releaseAdminSocket: (() => void) | undefined;
+  #adminReady = false;
   #closed = false;
 
   constructor(options: DaemonServerOptions) {
     this.#options = options;
     this.#pairPort = options.config.port;
     this.#tokenHash = sha256(options.config.token);
-    this.#http = createServer((req, res) => {
-      void this.#handleRequest(req, res).catch((error) => {
-        console.error("request handler failed:", error);
-        if (!res.headersSent) this.#json(res, 500, { error: "internal" });
-        else res.destroy();
-      });
-    });
+    this.#http = this.#createHttpServer((req, res) => this.#handleRequest(req, res));
+    this.#admin = this.#createHttpServer((req, res) => this.#handleAdminRequest(req, res));
     this.#wss = new WebSocketServer({ noServer: true });
     this.#http.on("upgrade", (req, socket, head) => this.#handleUpgrade(req, socket, head));
     this.#wireEvents();
   }
 
-  /** 监听端口。 */
-  listen(): Promise<void> {
-    const { host, port } = this.#options.config;
-    return new Promise((resolvePromise, rejectPromise) => {
-      this.#http.once("error", rejectPromise);
-      this.#http.listen(port, host, () => {
-        this.#http.off("error", rejectPromise);
-        this.#pairPort = this.address().port;
-        this.#heartbeat = setInterval(() => this.#pingClients(), WS_HEARTBEAT_MS);
-        this.#heartbeat.unref();
-        resolvePromise();
+  #createHttpServer(handle: (req: IncomingMessage, res: ServerResponse) => Promise<void>): Server {
+    return createServer((req, res) => {
+      void handle(req, res).catch((error) => {
+        console.error("request handler failed:", error);
+        if (!res.headersSent) this.#json(res, 500, { error: "internal" });
+        else res.destroy();
       });
     });
+  }
+
+  /** 先准备本机管理 Socket，再启动业务 TCP 监听。 */
+  listen(): Promise<void> {
+    if (this.#closed) return Promise.reject(new Error("server is closed"));
+    return this.#starting ??= this.#listen();
+  }
+
+  async #listen(): Promise<void> {
+    const { adminSocketPath, dataDir, host, port } = this.#options.config;
+    this.#releaseAdminSocket = await prepareAdminSocket(adminSocketPath, dataDir);
+    try {
+      if (this.#closed) throw new Error("server is closed");
+      await listenHttp(this.#admin, { path: adminSocketPath, exclusive: true });
+      if (process.platform !== "win32") chmodSync(adminSocketPath, 0o600);
+      if (this.#closed) throw new Error("server is closed");
+      await listenHttp(this.#http, { port, host });
+      this.#pairPort = this.address().port;
+      this.#adminReady = true;
+      this.#heartbeat = setInterval(() => this.#pingClients(), WS_HEARTBEAT_MS);
+      this.#heartbeat.unref();
+    } catch (error) {
+      await this.#closeAdmin();
+      throw error;
+    }
   }
 
   /** 配对信息（候选地址每次现查——Tailscale 可能在 daemon 启动后才拉起）；listen() 后用实际端口。 */
@@ -230,9 +277,26 @@ export class DaemonServer {
   }
 
   /** 优雅退出：停收新连接、关 WS、abort 活跃 run 并等 settle。 */
-  async close(): Promise<void> {
-    if (this.#closed) return;
+  close(): Promise<void> {
     this.#closed = true;
+    return this.#closing ??= this.#close();
+  }
+
+  async #closeAdmin(): Promise<void> {
+    // Node first stops accepting connections and automatically unlinks its Unix socket.
+    const closed = closeHttp(this.#admin);
+    this.#admin.closeAllConnections();
+    try {
+      await closed;
+    } finally {
+      this.#releaseAdminSocket?.();
+      this.#releaseAdminSocket = undefined;
+    }
+  }
+
+  async #close(): Promise<void> {
+    await this.#starting?.catch(() => {});
+    const closingAdmin = this.#closeAdmin();
     this.#options.runner.closeMetadata();
     this.#options.approvals.cancelPending();
     if (this.#heartbeat !== undefined) clearInterval(this.#heartbeat);
@@ -244,7 +308,7 @@ export class DaemonServer {
     for (const runId of this.#activeRuns.keys()) this.#options.runner.abort(runId);
     await Promise.allSettled(completions);
     this.#wss.close();
-    await new Promise<void>((resolvePromise) => this.#http.close(() => resolvePromise()));
+    await Promise.all([closingAdmin, closeHttp(this.#http)]);
   }
 
   // -- 鉴权 -------------------------------------------------------------------
@@ -267,6 +331,10 @@ export class DaemonServer {
     const url = new URL(req.url ?? "/", "http://local");
     const path = url.pathname;
 
+    if (ADMIN_PATHS.has(path)) {
+      this.#json(res, 404, { error: "not_found" });
+      return;
+    }
     if (path.startsWith("/api/")) {
       // 保留 API 跨域兼容；鉴权使用 Bearer token。
       res.setHeader("Access-Control-Allow-Origin", "*");
@@ -277,11 +345,6 @@ export class DaemonServer {
           "Access-Control-Max-Age": "86400",
         });
         res.end();
-        return;
-      }
-      // 配对路由不走 Bearer：token 本身就是它要下发的内容，改用 loopback-only 门禁。
-      if (path === "/api/pair-info" || path === "/api/pair-qr.svg") {
-        await this.#handlePair(req, res, path);
         return;
       }
       if (!this.#bearerOk(req)) {
@@ -327,22 +390,6 @@ export class DaemonServer {
     if (method === "GET" && path === "/api/connect-info") {
       const relays = this.#options.relayStatuses?.() ?? [];
       this.#json(res, 200, { bases: this.#connectionBases(relays), relays, daemonId: this.#options.config.daemonId });
-      return;
-    }
-
-    if (method === "POST" && path === "/api/channels/refresh") {
-      if (!isLoopbackAddress(req.socket.remoteAddress) || looksProxied(req.headers)) {
-        this.#json(res, 403, { error: "loopback_only" });
-        return;
-      }
-      req.resume();
-      this.#broadcastAll({ type: "channels" });
-      this.#json(res, 200, { ok: true });
-      return;
-    }
-
-    if (method === "POST" && path === "/api/relay/reload") {
-      await this.#handleRelayReload(req, res);
       return;
     }
 
@@ -514,23 +561,43 @@ export class DaemonServer {
     this.#json(res, 404, { error: "not_found" });
   }
 
-  /** loopback-only 配对端点：pair-info 返回候选地址与 token，pair-qr.svg 返回二维码。 */
-  async #handlePair(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
-    if (!isLoopbackAddress(req.socket.remoteAddress) || looksProxied(req.headers)) {
-      this.#json(res, 403, { error: "loopback_only" });
+  /** Only bound to the private IPC listener. */
+  async #handleAdminRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    if (this.#rejectClosing(res)) return;
+    if (!this.#adminReady) {
+      this.#json(res, 503, { error: "starting" });
       return;
     }
-    if (req.method !== "GET") {
+    const path = new URL(req.url ?? "/", "http://local").pathname;
+    if (!ADMIN_PATHS.has(path)) {
       this.#json(res, 404, { error: "not_found" });
       return;
     }
-    if (path === "/api/pair-info") {
+    if (looksProxied(req.headers)) {
+      this.#json(res, 403, { error: "admin_socket_only" });
+      return;
+    }
+    if (req.method === "GET" && path === "/api/pair-info") {
       this.#json(res, 200, this.pairInfo);
       return;
     }
-    const svg = await QRCode.toString(pairPayload(this.pairInfo), { type: "svg" });
-    res.writeHead(200, { "Content-Type": "image/svg+xml", "Cache-Control": "no-store" });
-    res.end(svg);
+    if (req.method === "GET" && path === "/api/pair-qr.svg") {
+      const svg = await QRCode.toString(pairPayload(this.pairInfo), { type: "svg" });
+      res.writeHead(200, { "Content-Type": "image/svg+xml", "Cache-Control": "no-store" });
+      res.end(svg);
+      return;
+    }
+    if (req.method === "POST" && path === "/api/channels/refresh") {
+      req.resume();
+      this.#broadcastAll({ type: "channels" });
+      this.#json(res, 200, { ok: true });
+      return;
+    }
+    if (req.method === "POST" && path === "/api/relay/reload") {
+      await this.#handleRelayReload(req, res);
+      return;
+    }
+    this.#json(res, 404, { error: "not_found" });
   }
 
   /**
@@ -538,10 +605,6 @@ export class DaemonServer {
    * 配置没变的连接原样保留，活跃轮次和手机连接都不受影响；成功后广播 channels，手机重新同步地址。
    */
   async #handleRelayReload(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!isLoopbackAddress(req.socket.remoteAddress) || looksProxied(req.headers)) {
-      this.#json(res, 403, { error: "loopback_only" });
-      return;
-    }
     req.resume();
     const reload = this.#options.reloadRelays;
     if (reload === undefined) {
@@ -1794,6 +1857,10 @@ export class DaemonServer {
     const url = new URL(req.url ?? "/", "http://local");
     if (this.#closed) {
       socket.end("HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      return;
+    }
+    if (ADMIN_PATHS.has(url.pathname)) {
+      socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
     if (url.pathname !== "/ws" || !this.#tokenOk(url.searchParams.get("token") ?? undefined)) {

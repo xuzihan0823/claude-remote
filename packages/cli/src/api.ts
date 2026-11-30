@@ -1,5 +1,7 @@
-// daemon HTTP / WS 客户端（字段见 docs/api-contract.md）。
+// daemon 的业务 HTTP / WS 与本机管理 Socket 客户端。
 
+import { request } from "node:http";
+import type { PairInfo } from "@claude-remote/daemon/pair";
 import WebSocket from "ws";
 
 export type SessionStatus = "idle" | "terminal-driving" | "daemon-driving";
@@ -94,6 +96,82 @@ export class ApiError extends Error {
   }
 }
 
+function decodeJson<T>(status: number, body: string): T {
+  let parsed: unknown;
+  try {
+    parsed = body === "" ? {} : JSON.parse(body);
+  } catch {
+    parsed = {};
+  }
+  if (status < 200 || status >= 300) {
+    const error = parsed as { error?: unknown; message?: unknown } | null;
+    throw new ApiError(status, typeof error?.error === "string" ? error.error : "http_error",
+      typeof error?.message === "string" ? error.message : undefined);
+  }
+  return parsed as T;
+}
+
+export class AdminSocketError extends Error {
+  readonly unavailable: boolean;
+
+  constructor(error: NodeJS.ErrnoException) {
+    const unavailable = error.code === "ENOENT" || error.code === "ECONNREFUSED";
+    const denied = error.code === "EACCES" || error.code === "EPERM";
+    const detail = unavailable ? "请确认 daemon 已启动、已升级，且 ADMIN_SOCKET_PATH 一致"
+      : denied ? "请用启动 daemon 的本机用户运行 cr，并检查 Socket 权限"
+      : error.message;
+    super(`无法连接 daemon 的本机管理 Socket：${detail}`, { cause: error });
+    this.unavailable = unavailable;
+  }
+}
+
+export class AdminApi {
+  constructor(readonly socketPath: string, readonly timeoutMs = 8_000) {}
+
+  async #request(method: string, path: string): Promise<{ status: number; body: string }> {
+    try {
+      return await new Promise((resolve, reject) => {
+        const req = request({
+          socketPath: this.socketPath, method, path, agent: false, signal: AbortSignal.timeout(this.timeoutMs),
+        }, (res) => {
+          const chunks: string[] = [];
+          res.setEncoding("utf8");
+          res.on("data", (chunk: string) => chunks.push(chunk));
+          res.once("error", reject);
+          res.once("end", () => resolve({ status: res.statusCode ?? 0, body: chunks.join("") }));
+        });
+        req.once("error", reject);
+        req.end();
+      });
+    } catch (error) {
+      throw new AdminSocketError(error as NodeJS.ErrnoException);
+    }
+  }
+
+  async #json<T>(method: string, path: string): Promise<T> {
+    const { status, body } = await this.#request(method, path);
+    return decodeJson(status, body);
+  }
+
+  pairInfo(): Promise<PairInfo> {
+    return this.#json("GET", "/api/pair-info");
+  }
+
+  async pairQr(): Promise<string> {
+    const { status, body } = await this.#request("GET", "/api/pair-qr.svg");
+    if (status < 200 || status >= 300) return decodeJson<never>(status, body);
+    return body;
+  }
+
+  refreshChannels(): Promise<{ ok: boolean }> {
+    return this.#json("POST", "/api/channels/refresh");
+  }
+
+  reloadRelay(): Promise<{ relays: RelayStatus[] }> {
+    return this.#json("POST", "/api/relay/reload");
+  }
+}
+
 export class Api {
   constructor(
     readonly baseUrl: string,
@@ -111,19 +189,7 @@ export class Api {
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
-    const text = await res.text();
-    let parsed: unknown;
-    try {
-      parsed = text === "" ? {} : JSON.parse(text);
-    } catch {
-      parsed = {};
-    }
-    if (!res.ok) {
-      const code = (parsed as { error?: unknown }).error;
-      const detail = (parsed as { message?: unknown }).message;
-      throw new ApiError(res.status, typeof code === "string" ? code : "http_error", typeof detail === "string" ? detail : undefined);
-    }
-    return parsed as T;
+    return decodeJson(res.status, await res.text());
   }
 
   health(): Promise<{ ok: boolean; version: string; claudeCliVersion: string; daemonId?: string }> {
@@ -132,15 +198,6 @@ export class Api {
 
   connectInfo(): Promise<ConnectInfo> {
     return this.#request("GET", "/api/connect-info");
-  }
-
-  refreshChannels(): Promise<{ ok: boolean }> {
-    return this.#request("POST", "/api/channels/refresh");
-  }
-
-  /** 仅本机：让 daemon 重读 relay 配置（不重启）。旧版本 daemon 没有这个接口，返回 404。 */
-  reloadRelay(): Promise<{ relays: RelayStatus[] }> {
-    return this.#request("POST", "/api/relay/reload");
   }
 
   async sessions(limit = 200): Promise<{ sessions: SessionSummary[]; total: number }> {

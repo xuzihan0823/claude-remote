@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, mkdir, appendFile, readFile, writeFile, rm, symlink, truncate, utimes } from "node:fs/promises";
+import { mkdtemp, mkdir, appendFile, readFile, writeFile, rm, stat, symlink, truncate, utimes } from "node:fs/promises";
 import { request } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -16,7 +16,7 @@ import { WebSocket } from "ws";
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
 import { createPermissionAdapter, type QueryFactory } from "@claude-remote/agent-bridge";
 
-import { ConfigError, loadConfig, type DaemonConfig } from "../src/config.js";
+import { ConfigError, loadConfig, resolveAdminSocketPath, type DaemonConfig } from "../src/config.js";
 import { readModelCatalog } from "../src/model-config.js";
 import { pairPayload } from "../src/pair.js";
 import type { SessionOperations } from "../src/session-operations.js";
@@ -29,6 +29,7 @@ import { SessionWatcher } from "../src/watch/watcher.js";
 import type { ProjectCatalog } from "../src/transcript/projects.js";
 import type { RenderMessage, SessionSummary } from "../src/transcript/types.js";
 import { projectWorkspaces } from "./fixtures/project-workspaces.js";
+import { adminRequest } from "./fixtures/admin-request.js";
 
 const SESSION_ID = "11111111-2222-3333-4444-555555555555";
 const SESSION_CWD = "/tmp/claude-remote-it";
@@ -123,6 +124,8 @@ function fakeSdk(): FakeSdk {
 interface Harness {
   server: DaemonServer;
   base: string;
+  adminSocketPath: string;
+  admin: (path: string, method?: string, headers?: Parameters<typeof adminRequest>[3]) => ReturnType<typeof adminRequest>;
   wsUrl: (token?: string) => string;
   watcher: SessionWatcher;
   tracker: ActivityTracker;
@@ -161,6 +164,8 @@ async function startHarness(
     daemonId: DAEMON_ID,
     host: "127.0.0.1",
     port: 0,
+    dataDir: join(root, ".data"),
+    adminSocketPath: resolveAdminSocketPath(join(root, ".env")),
     projectsDir,
     uploadsDir: join(root, "uploads"),
     cooldownMs: 120_000,
@@ -202,7 +207,8 @@ async function startHarness(
   const base = `http://127.0.0.1:${port}`;
 
   return {
-    server, base,
+    server, base, adminSocketPath: config.adminSocketPath,
+    admin: (path, method, headers) => adminRequest(config.adminSocketPath, path, method, headers),
     wsUrl: (token = TOKEN) => `ws://127.0.0.1:${port}/ws?token=${encodeURIComponent(token)}`,
     watcher, tracker, bridge, sdk, notifications, sessionFile, projectsDir, uploadsDir: config.uploadsDir,
     dispose: async () => {
@@ -309,13 +315,37 @@ test("CORS：/api 预检 204 无需鉴权；普通响应带 Allow-Origin", async
   assert.equal(normal.headers.get("access-control-allow-origin"), "*");
 });
 
-// pair-info 在 Bearer 校验之前按 socket 源地址放行，前提是「loopback = 物理在本机的人」。
-// cloudflared/ngrok/nginx 等代理跑在本机时源地址同样是 127.0.0.1，该前提失效：
-// 隧道一开，公网任何人无需鉴权即可读走 token。故带任何代理特征头一律拒绝。
-test("配对端点：本机直连放行；带代理特征头（隧道/反代）一律 403，防 token 经隧道泄露", async () => {
-  const direct = await fetch(`${harness.base}/api/pair-info`);
+test("TCP loopback: all admin paths return 404, regardless of Bearer or proxy headers", { timeout: 5_000 }, async (t) => {
+  for (const [method, path] of [
+    ["GET", "/api/pair-info"], ["GET", "/api/pair-qr.svg"],
+    ["POST", "/api/channels/refresh"], ["POST", "/api/relay/reload"],
+  ] as const) {
+    for (const init of [{ method }, authed({ method }), { method, headers: { "x-forwarded-for": "203.0.113.7" } }, { method: "OPTIONS" }]) {
+      const res = await fetch(`${harness.base}${path}`, init);
+      assert.equal(res.status, 404, `${init.method} ${path}`);
+      assert.deepEqual(await res.json(), { error: "not_found" });
+    }
+  }
+  const ws = new WebSocket(`${harness.base.replace("http:", "ws:")}/api/pair-info?token=${TOKEN}`);
+  ws.on("error", () => {});
+  t.after(() => ws.terminate());
+  const [, res] = await once(ws, "unexpected-response");
+  res.resume();
+  assert.equal(res.statusCode, 404);
+});
+
+test("管理 Socket 无需 Bearer 提供配对信息和 SVG，仅处理管理接口", async () => {
+  if (process.platform !== "win32") {
+    const socket = await stat(harness.adminSocketPath);
+    assert.equal(socket.isSocket(), true);
+    assert.equal(socket.mode & 0o7777, 0o600);
+    assert.equal((await stat(dirname(harness.adminSocketPath))).mode & 0o7777, 0o700);
+  }
+  const direct = await harness.admin("/api/pair-info");
   assert.equal(direct.status, 200);
-  const info = await direct.json();
+  assert.equal(direct.headers["cache-control"], "no-store");
+  assert.equal(direct.headers["access-control-allow-origin"], undefined);
+  const info = JSON.parse(direct.body.toString());
   assert.equal(info.token, TOKEN);
   assert.equal(info.daemonId, DAEMON_ID);
   const payload = new URL(pairPayload(harness.server.pairInfo));
@@ -324,14 +354,26 @@ test("配对端点：本机直连放行；带代理特征头（隧道/反代）�
   assert.equal(payload.searchParams.get("daemonId"), DAEMON_ID);
   assert.ok(Array.isArray(info.bases));
 
-  for (const header of ["x-forwarded-for", "cf-connecting-ip", "cf-ray", "x-real-ip", "forwarded"]) {
-    const viaProxy = await fetch(`${harness.base}/api/pair-info`, { headers: { [header]: "1.2.3.4" } });
-    assert.equal(viaProxy.status, 403, `${header} 应被拒绝`);
-    assert.deepEqual(await viaProxy.json(), { error: "loopback_only" });
-  }
+  const qr = await harness.admin("/api/pair-qr.svg");
+  assert.equal(qr.status, 200);
+  assert.equal(qr.headers["content-type"], "image/svg+xml");
+  assert.equal(qr.headers["cache-control"], "no-store");
+  assert.match(qr.body.toString(), /^<svg\b/);
+  assert.equal((await harness.admin("/api/health", "GET", { Authorization: `Bearer ${TOKEN}` })).status, 404);
+  assert.equal((await harness.admin("/api/pair-info", "POST")).status, 404);
+  const viaProxy = await harness.admin("/api/pair-info", "GET", { "x-forwarded-for": "203.0.113.7" });
+  assert.equal(viaProxy.status, 403);
+  assert.deepEqual(JSON.parse(viaProxy.body.toString()), { error: "admin_socket_only" });
+});
 
-  const qr = await fetch(`${harness.base}/api/pair-qr.svg`, { headers: { "x-forwarded-for": "1.2.3.4" } });
-  assert.equal(qr.status, 403);
+test("close() stops the admin listener and unlinks the Unix socket", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const closing = h.server.close();
+  assert.equal(h.server.close(), closing);
+  await closing;
+  if (process.platform !== "win32") await assert.rejects(stat(h.adminSocketPath), { code: "ENOENT" });
+  await assert.rejects(h.admin("/api/pair-info"), { code: "ENOENT" });
 });
 
 test("GET /api/connect-info：需鉴权；返回直连地址与 relay 状态，不含 token", async () => {
@@ -356,20 +398,17 @@ test("配置 Serve 后在线手机收到 channels，同步新地址，代理无�
   await sink.open();
 
   serve = "https://mac.example.ts.net:8443";
-  const refresh = `${h.base}/api/channels/refresh`;
   const headers = { "x-forwarded-host": "mac.example.ts.net", "x-forwarded-proto": "https" };
-  assert.equal((await fetch(refresh, { method: "POST" })).status, 401);
-  assert.equal((await fetch(refresh, authed({ method: "POST", headers }))).status, 403);
-  assert.equal((await fetch(refresh, authed({ method: "POST" }))).status, 200);
+  assert.equal((await h.admin("/api/channels/refresh", "POST", headers)).status, 403);
+  const refresh = await h.admin("/api/channels/refresh", "POST");
+  assert.equal(refresh.status, 200);
+  assert.deepEqual(JSON.parse(refresh.body.toString()), { ok: true });
   await sink.waitFor((frame) => frame.type === "channels");
 
   const res = await fetch(`${h.base}/api/connect-info`, authed({ headers }));
   assert.deepEqual(await res.json(), { bases: [serve], relays: [], daemonId: DAEMON_ID });
-  const pair = await fetch(`${h.base}/api/pair-info`);
-  assert.deepEqual(await pair.json(), { bases: [serve], token: TOKEN, daemonId: DAEMON_ID });
-  for (const path of ["/api/pair-info", "/api/pair-qr.svg"]) {
-    assert.equal((await fetch(`${h.base}${path}`, { headers })).status, 403);
-  }
+  const pair = await h.admin("/api/pair-info");
+  assert.deepEqual(JSON.parse(pair.body.toString()), { bases: [serve], token: TOKEN, daemonId: DAEMON_ID });
 });
 
 test("session rename and fork use the official SDK and publish immediately readable summaries", async (t) => {
@@ -1737,7 +1776,7 @@ test("auto downgrade and structured denial recover after snapshot without creati
   assert.equal(idle.frames.some((f) => f.type === "permission-denied" || f.type === "agent-notice"), false);
 });
 
-test("relay 热加载：无 token 401；带 token 200 并广播 channels", async (t) => {
+test("relay 热加载：管理 Socket 返回 200 并广播 channels", async (t) => {
   let calls = 0;
   const statuses: RelayStatus[] = [{ state: "connected", base: "https://relay.example.com/d/abc", since: 1 }];
   const h = await startHarness(async () => false, {}, async () => {
@@ -1746,17 +1785,13 @@ test("relay 热加载：无 token 401；带 token 200 并广播 channels", async
   });
   t.after(() => h.dispose());
 
-  const anon = await fetch(`${h.base}/api/relay/reload`, { method: "POST" });
-  assert.equal(anon.status, 401);
-  assert.deepEqual(await anon.json(), { error: "unauthorized" });
-
   const sink = new FrameSink(h.wsUrl());
   t.after(() => sink.close());
   await sink.open();
 
-  const res = await fetch(`${h.base}/api/relay/reload`, authed({ method: "POST" }));
+  const res = await h.admin("/api/relay/reload", "POST");
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { relays: statuses });
+  assert.deepEqual(JSON.parse(res.body.toString()), { relays: statuses });
   assert.equal(calls, 1);
   await sink.waitFor((frame) => frame.type === "channels");
 });
@@ -1765,13 +1800,13 @@ test("relay 热加载：代理转发的请求 403；未接线时 404", async (t)
   const h = await startHarness();
   t.after(() => h.dispose());
 
-  const proxied = await fetch(`${h.base}/api/relay/reload`, authed({ method: "POST", headers: { "x-forwarded-for": "203.0.113.7" } }));
+  const proxied = await h.admin("/api/relay/reload", "POST", { "x-forwarded-for": "203.0.113.7" });
   assert.equal(proxied.status, 403);
-  assert.deepEqual(await proxied.json(), { error: "loopback_only" });
+  assert.deepEqual(JSON.parse(proxied.body.toString()), { error: "admin_socket_only" });
 
-  const missing = await fetch(`${h.base}/api/relay/reload`, authed({ method: "POST" }));
+  const missing = await h.admin("/api/relay/reload", "POST");
   assert.equal(missing.status, 404);
-  assert.deepEqual(await missing.json(), { error: "not_supported" });
+  assert.deepEqual(JSON.parse(missing.body.toString()), { error: "not_supported" });
 });
 
 test("relay 热加载：配置非法返回 400 并带上原因", async (t) => {
@@ -1780,9 +1815,9 @@ test("relay 热加载：配置非法返回 400 并带上原因", async (t) => {
   });
   t.after(() => h.dispose());
 
-  const res = await fetch(`${h.base}/api/relay/reload`, authed({ method: "POST" }));
+  const res = await h.admin("/api/relay/reload", "POST");
   assert.equal(res.status, 400);
-  assert.deepEqual(await res.json(), { error: "invalid_relay_config", message: "RELAY_SECRET must be at least 32 printable ASCII characters" });
+  assert.deepEqual(JSON.parse(res.body.toString()), { error: "invalid_relay_config", message: "RELAY_SECRET must be at least 32 printable ASCII characters" });
 });
 
 test("task stop HTTP validates identity and WS snapshots recover current and recent tasks", { timeout: 10000 }, async (t) => {

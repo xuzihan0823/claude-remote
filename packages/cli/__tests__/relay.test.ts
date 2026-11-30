@@ -8,7 +8,7 @@ import { loadRelaySettings } from "@claude-remote/daemon/config";
 import { deriveDeviceId } from "@claude-remote/relay/protocol";
 
 import { ApiError, type ConnectInfo, type RelayStatus } from "../src/api.js";
-import { configuredRelayBases, pairInfo } from "../src/daemon-control.js";
+import { configuredRelayBases } from "../src/daemon-control.js";
 import { parseDotenv } from "../src/env.js";
 import { parseRelayUrl, readRelayFile, relayLine, snapshotRelayLine, type RelayDeps, type ReloadResult, type RestartResult, runRelay } from "../src/relay.js";
 
@@ -312,14 +312,12 @@ test("状态逐条显示地址、错误和汇总；旧 daemon 缺 relays 时显�
   assert.match(old.lines.at(-1)!, /配置已写入，daemon 尚未加载/);
 });
 
-test("CLI 离线配对包含所有 relay；尚未重启时摘要提示配置尚未加载", async () => {
+test("CLI 离线诊断包含所有 relay；尚未重启时摘要提示配置尚未加载", async () => {
   const file = envFile();
   for (const url of [URL_, "https://second.example.com"]) await runRelay(["add", url, SECRET], harness(file).deps);
   const config = readRelayFile(file);
   const bases = config.relays.map((entry) => entry.base!);
   assert.deepEqual(configuredRelayBases(file), bases);
-  const info = pairInfo({ env: { token: "t", port: 8787, envFile: file } } as Parameters<typeof pairInfo>[0]);
-  assert.deepEqual(info?.bases.slice(-2), bases);
   const statuses: RelayStatus[] = bases.map((base) => ({ state: "connected", base }));
   assert.match(relayLine(statuses, { ...config, enabled: false }), /尚未加载/);
   assert.match(relayLine(statuses, { ...config, relays: [config.relays[0]!] }), /尚未加载/);

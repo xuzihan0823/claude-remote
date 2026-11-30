@@ -78,8 +78,8 @@ export async function main(argv: string[], binPath: string): Promise<void> {
     return;
   }
 
-  const ctx = makeContext(loadCliEnv());
   try {
+    const ctx = makeContext(loadCliEnv());
     switch (cmd) {
       case undefined:
         if (!process.stdin.isTTY || !process.stdout.isTTY) {

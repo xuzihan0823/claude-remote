@@ -97,7 +97,7 @@ The daemon exposes HTTP APIs, WebSocket, and local pairing endpoints. The root U
 | Session history | The daemon reads JSONL on the host. Claude Code writes session history as part of its normal operation through the Agent SDK. |
 | Approvals | Pending approvals are denied on timeout (300 seconds by default), cancellation, or daemon restart. |
 | Authentication | The app uses a randomly generated bearer token (`BRIDGE_TOKEN`). |
-| Pairing | `/api/pair-info` and `/api/pair-qr.svg` are for loopback access. Relay requests and requests with recognized proxy headers are rejected. |
+| Pairing | `/api/pair-info` and `/api/pair-qr.svg` require the private local admin socket or Windows Named Pipe. TCP returns `404`, and Relay returns `403`. |
 | Self-hosted Relay | TLS terminates on your Relay server, which can see the token and session traffic. Use a server you control. |
 
 ## CLI reference

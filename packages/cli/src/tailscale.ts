@@ -88,7 +88,7 @@ export async function configureTailscaleServe(ctx: Context): Promise<void> {
   const serveBase = base;
   editEnvFile(envFile, (config) => upsertDotenv(removeDotenvKey(config, TAILSCALE_SERVE_URL), TAILSCALE_SERVE_URL, serveBase));
   try {
-    await api.refreshChannels();
+    await ctx.admin.refreshChannels();
   } catch {
     console.log("Serve 地址已保存。若已配对的手机没有显示 Tailscale，请更新并重启 Mac 上的 daemon，再从手机重新连接。");
   }

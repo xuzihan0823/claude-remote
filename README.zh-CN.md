@@ -117,7 +117,7 @@ cr 命令行 (packages/cli)：全屏 TUI 控制台 · 启停 · 配对 · Relay 
 | 终端 / 手机互斥 | 实测 Claude Code 2.1.209：`--resume` 同 `session_id` 同文件追加；`--fork-session` 复制新文件。存活终端占用期间不抢占 |
 | 审批策略 | 默认 300 秒超时拒绝；取消或重启也会拒绝待处理的审批 |
 | 应用层鉴权 | 随机生成的固定 Bearer Token（`BRIDGE_TOKEN`），不自建加密协议 |
-| 配对接口保护 | `/api/pair-info` 与 `/api/pair-qr.svg` 仅允许本机回环访问，经 Relay 或携带代理特征头一律返回 `403` |
+| 配对接口保护 | `/api/pair-info` 与 `/api/pair-qr.svg` 仅通过权限受限的本机管理 Socket 或 Windows Named Pipe 提供，TCP 返回 `404`，Relay 返回 `403` |
 | 公网中转边界 | 无官方托管云端；Relay 仅支持部署在你自己控制的 Linux 服务器上（HTTPS 在你的服务器上解包，请勿接入不可信 Relay） |
 
 ---
