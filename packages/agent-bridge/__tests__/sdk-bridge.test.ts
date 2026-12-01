@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { QueryFactory } from "../src/sdk-bridge.js";
-import { configuredClaudeExecutable, SessionToggleUnsupportedError, startSdkQuery, type EffortLevel, type ExternalPermissionMode } from "../src/sdk-bridge.js";
+import { configuredClaudeExecutable, SessionToggleUnsupportedError, startSdkQuery, type StartQueryOptions } from "../src/sdk-bridge.js";
 
 type QueryParams = Parameters<QueryFactory>[0];
 type SdkQuery = ReturnType<QueryFactory>;
@@ -23,7 +23,7 @@ function fakeQuery(controls: Partial<SdkControls> = {}): { factory: QueryFactory
   return { factory, params: () => captured };
 }
 
-function options(factory: QueryFactory, extra: { resume?: string; sessionId?: string; model?: string; effort?: EffortLevel; permissionMode?: ExternalPermissionMode } = {}) {
+function options(factory: QueryFactory, extra: Partial<StartQueryOptions> = {}) {
   const handle = startSdkQuery({
     cwd: "/tmp/project",
     prompt: "hello",
@@ -62,6 +62,36 @@ test("omitted model remains omitted so SDK follows the Mac default", () => {
   const sdkOptions = fake.params()?.options as Record<string, unknown>;
   assert.equal(Object.hasOwn(sdkOptions, "model"), false);
   handle.close();
+});
+
+test("SDK subagentModel is query-local and side chat inherits the existing environment", (t) => {
+  const key = "CLAUDE_CODE_SUBAGENT_MODEL";
+  const original = process.env[key];
+  t.after(() => {
+    if (original === undefined) delete process.env[key];
+    else process.env[key] = original;
+  });
+  delete process.env[key];
+  const fake = fakeQuery();
+  const resume = "33333333-3333-4333-8333-333333333333";
+  const first = options(fake.factory, { resume, subagentModel: "haiku", model: "opus" });
+  const firstOptions = fake.params()?.options;
+  assert.equal(firstOptions?.env?.[key], "haiku");
+  assert.equal(firstOptions?.env?.CLAUDE_CODE_ENTRYPOINT, "claude-remote");
+  assert.equal(firstOptions?.model, "opus");
+  assert.equal(process.env[key], undefined);
+  first.close();
+
+  process.env[key] = "fable";
+  const explicit = options(fake.factory, { resume, subagentModel: "sonnet" });
+  assert.equal(fake.params()?.options?.env?.[key], "sonnet");
+  assert.equal(process.env[key], "fable");
+  const defaultTurn = options(fake.factory, { resume });
+  assert.equal(fake.params()?.options?.env?.[key], "fable");
+  const sideChat = options(fake.factory, { resume, subagentModel: "haiku", readOnlySideChat: true });
+  assert.equal(fake.params()?.options?.env?.[key], "fable");
+  assert.equal(firstOptions?.env?.[key], "haiku");
+  for (const handle of [explicit, defaultTurn, sideChat]) handle.close();
 });
 
 test("permissionMode override is forwarded as the sdkOptions value", () => {

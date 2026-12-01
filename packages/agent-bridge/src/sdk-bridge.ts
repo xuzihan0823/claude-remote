@@ -27,6 +27,8 @@ export interface StartQueryOptions {
   resume?: string;
   /** Explicit model override for this turn. Omit to use the CLI/settings default. */
   model?: string;
+  /** Override the subprocess default subagent model for this query. */
+  subagentModel?: string;
   effort?: EffortLevel;
   /** Explicit session id for a new session. Mutually exclusive with resume. */
   sessionId?: string;
@@ -119,7 +121,11 @@ export function startSdkQuery(options: StartQueryOptions, queryFactory: QueryFac
     // process.env ourselves. Overriding CLAUDE_CODE_ENTRYPOINT to "claude-remote"
     // keeps the session visible in the Mac terminal's /resume list (CLI hides
     // sessions whose entrypoint ∈ {sdk-cli, sdk-ts, sdk-py}).
-    env: { ...withoutHostAuth(process.env), CLAUDE_CODE_ENTRYPOINT: "claude-remote" } as Record<string, string>,
+    env: {
+      ...withoutHostAuth(process.env),
+      CLAUDE_CODE_ENTRYPOINT: "claude-remote",
+      ...(!options.readOnlySideChat && options.subagentModel ? { CLAUDE_CODE_SUBAGENT_MODEL: options.subagentModel } : {}),
+    },
     // CLAUDE_BIN：GUI 壳 app 的子进程没有 shell PATH，由壳注入显式 claude 路径（docs/mac-app-plan.md §2.2）
     ...(configuredClaudeExecutable() ? { pathToClaudeCodeExecutable: configuredClaudeExecutable()! } : {}),
     ...(options.resume === undefined ? {} : { resume: options.resume }),

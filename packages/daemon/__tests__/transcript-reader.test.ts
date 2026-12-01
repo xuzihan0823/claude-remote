@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFile, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
-import { parseTranscriptLine, readBefore, readTail, readTranscriptCheckpoints, readTranscriptMedia, readTranscriptUsage, stripWrapperTags } from "../src/transcript/reader.js";
+import { parseTranscriptLine, readBefore, readSubagentMessages, readSubagentSummary, readTail, readTranscriptCheckpoints, readTranscriptMedia, readTranscriptUsage, stripWrapperTags } from "../src/transcript/reader.js";
 
 const fixturesDir = fileURLToPath(new URL("./fixtures/projects", import.meta.url));
 const basicFile = join(fixturesDir, "-home-alice-projA", "11111111-aaaa-4aaa-8aaa-111111111111.jsonl");
@@ -80,6 +80,51 @@ test("main chain excludes abandoned fork branch and sidechain lines", async () =
   assert.equal(allText.includes("子代理"), false);
   assert.equal(page.totalLines, 12);
   assert.equal(page.badLines, 1);
+});
+
+test("subagent pages share RenderMessage parsing and preserve disconnected dispatch rows", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cr-subagent-reader-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "agent-fixture.jsonl");
+  const rows = [
+    { type: "user", uuid: "dispatch", parentUuid: "external-parent", message: { content: "Investigate fixture" } },
+    { type: "assistant", uuid: "step", parentUuid: "dispatch", timestamp: "2026-11-01T00:00:01Z",
+      message: { id: "api-step", model: "claude-haiku-fixture", usage: { input_tokens: 12 }, content: [
+        { type: "thinking", thinking: "Check input" },
+        { type: "text", text: "Checking fixture." },
+        { type: "tool_use", id: "read-1", name: "Read", input: { file_path: "fixture.txt" } },
+      ] } },
+    { type: "user", uuid: "result", parentUuid: "step",
+      message: { content: [{ type: "tool_result", tool_use_id: "read-1", content: [{ type: "text", text: "Missing" }], is_error: true }] } },
+    { type: "assistant", uuid: "other-root", parentUuid: null, message: { content: "Finished" } },
+  ];
+  const rowNumbers = [1, 3, 4, 5];
+  const lines = rows.map((row) => JSON.stringify({ ...row, isSidechain: true }));
+  await writeFile(file, [lines[0], "{incomplete", ...lines.slice(1)].join("\r\n"));
+  const expected = rows.flatMap((row, index) => parseTranscriptLine(JSON.stringify(row), rowNumbers[index]!));
+  for (const line of lines) assert.deepEqual(parseTranscriptLine(line, 1), []);
+  assert.deepEqual((await readTail(file, 100)).messages, []);
+
+  const handle = await open(file, "r");
+  try {
+    assert.deepEqual(await readSubagentSummary(handle), {
+      firstPrompt: "Investigate fixture", messageCount: 6, toolUseCount: 1, model: "claude-haiku-fixture",
+    });
+    assert.deepEqual(await readSubagentMessages(handle, undefined, 100), {
+      messages: expected, total: 6, hasMore: false, model: "claude-haiku-fixture",
+    });
+    assert.deepEqual(await readSubagentMessages(handle, undefined, 2), {
+      messages: expected.slice(4), total: 6, hasMore: true, model: "claude-haiku-fixture",
+    });
+    assert.deepEqual(await readSubagentMessages(handle, 4, 2), {
+      messages: expected.slice(0, 4), total: 6, hasMore: false, model: "claude-haiku-fixture",
+    });
+    assert.deepEqual(await readSubagentMessages(handle, 1, 2), {
+      messages: [], total: 6, hasMore: false, model: "claude-haiku-fixture",
+    });
+  } finally {
+    await handle.close();
+  }
 });
 
 test("unknown line type with message structure renders as kind meta with rawType", async () => {

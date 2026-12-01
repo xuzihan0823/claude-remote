@@ -9,10 +9,10 @@
 // JSONL 无官方 schema 承诺：所有未知形态一律容错（跳过或降级为 kind:meta），不抛错。
 
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 
 import { commandOutputParts, localCommandOutput, type CommandOutputPart } from "@claude-remote/agent-bridge";
-import { isUuid } from "../session-files.js";
+import { isUuid, normalizeSubagentId } from "../session-files.js";
 import { inspectMedia } from "./media.js";
 import type { FileCheckpoint, ReadPage, RenderMessage, RenderRole } from "./types.js";
 
@@ -181,14 +181,21 @@ function assistantMessages(base: MessageBase, content: unknown): RenderMessage[]
  * - 未知 type 且含 message 结构 → 单条 kind:meta + rawType
  */
 export function parseTranscriptLine(line: string, seq: number): RenderMessage[] {
-  let o: unknown;
+  const row = parseRecordLine(line);
+  return row ? parseTranscriptRecord(row, seq) : [];
+}
+
+function parseRecordLine(line: string): Record<string, unknown> | undefined {
   try {
-    o = JSON.parse(line);
+    const row: unknown = JSON.parse(line);
+    return isRecord(row) ? row : undefined;
   } catch {
-    return [];
+    return undefined;
   }
-  if (!isRecord(o)) return [];
-  if (o.isSidechain === true || isCustomTitleType(o.type)) return [];
+}
+
+function parseTranscriptRecord(o: Record<string, unknown>, seq: number, allowSidechain = false): RenderMessage[] {
+  if ((!allowSidechain && o.isSidechain === true) || isCustomTitleType(o.type)) return [];
   const type = typeof o.type === "string" ? o.type : "";
   const base = baseOf(o, seq);
   if (base === null) return [];
@@ -325,40 +332,116 @@ async function scanLines(file: string, inspect?: Parameters<typeof indexLine>[4]
 async function visitLines(file: string, visit: (line: string, seq: number, offset: number, length: number) => void): Promise<void> {
   const handle = await open(file, "r");
   try {
-    const chunkSize = 256 * 1024;
-    const chunk = Buffer.alloc(chunkSize);
-    let filePos = 0;
-    let lineStart = 0;
-    let pending: Buffer[] = [];
-    let seq = 0;
-
-    const finishLine = (lineBuffer: Buffer, offset: number): void => {
-      seq += 1;
-      visit(lineBuffer.toString("utf8"), seq, offset, lineBuffer.length);
-    };
-
-    for (;;) {
-      const { bytesRead } = await handle.read(chunk, 0, chunkSize, filePos);
-      if (bytesRead === 0) break;
-      let pieceStart = 0;
-      for (let i = 0; i < bytesRead; i += 1) {
-        if (chunk[i] !== 0x0a) continue;
-        const piece = chunk.subarray(pieceStart, i);
-        const lineBuffer =
-          pending.length > 0 ? Buffer.concat([...pending, piece]) : Buffer.from(piece);
-        pending = [];
-        finishLine(lineBuffer, lineStart);
-        lineStart = filePos + i + 1;
-        pieceStart = i + 1;
-      }
-      // chunk 会被复用，跨块残段必须复制
-      if (pieceStart < bytesRead) pending.push(Buffer.from(chunk.subarray(pieceStart, bytesRead)));
-      filePos += bytesRead;
-    }
-    if (pending.length > 0) finishLine(Buffer.concat(pending), lineStart);
+    await visitOpenLines(handle, visit);
   } finally {
     await handle.close();
   }
+}
+
+async function visitOpenLines(
+  handle: FileHandle, visit: (line: string, seq: number, offset: number, length: number) => void | false,
+): Promise<void> {
+  const chunkSize = 256 * 1024;
+  const chunk = Buffer.alloc(chunkSize);
+  let filePos = 0;
+  let lineStart = 0;
+  let pending: Buffer[] = [];
+  let seq = 0;
+
+  const finishLine = (lineBuffer: Buffer, offset: number): void | false => {
+    seq += 1;
+    return visit(lineBuffer.toString("utf8"), seq, offset, lineBuffer.length);
+  };
+
+  for (;;) {
+    const { bytesRead } = await handle.read(chunk, 0, chunkSize, filePos);
+    if (bytesRead === 0) break;
+    let pieceStart = 0;
+    for (let i = 0; i < bytesRead; i += 1) {
+      if (chunk[i] !== 0x0a) continue;
+      const piece = chunk.subarray(pieceStart, i);
+      const lineBuffer =
+        pending.length > 0 ? Buffer.concat([...pending, piece]) : Buffer.from(piece);
+      pending = [];
+      if (finishLine(lineBuffer, lineStart) === false) return;
+      lineStart = filePos + i + 1;
+      pieceStart = i + 1;
+    }
+    // chunk 会被复用，跨块残段必须复制
+    if (pieceStart < bytesRead) pending.push(Buffer.from(chunk.subarray(pieceStart, bytesRead)));
+    filePos += bytesRead;
+  }
+  if (pending.length > 0) finishLine(Buffer.concat(pending), lineStart);
+}
+
+/** The subagent file is already isolated from the main transcript. Keep its physical order. */
+async function visitSubagentMessages(
+  handle: FileHandle, visit: (messages: RenderMessage[], seq: number) => void,
+): Promise<{ model?: string }> {
+  let model: string | undefined;
+  await visitOpenLines(handle, (line, seq) => {
+    const row = parseRecordLine(line);
+    if (!row) return;
+    const messages = parseTranscriptRecord(row, seq, true);
+    const messageModel = isRecord(row.message) ? row.message.model : undefined;
+    const modelValue = messageModel ?? row.model;
+    if (row.type === "assistant" && row.isMeta !== true && typeof modelValue === "string" && modelValue !== "") {
+      model = modelValue;
+    }
+    if (messages.length > 0) visit(messages, seq);
+  });
+  return model === undefined ? {} : { model };
+}
+
+export async function readSubagentSummary(handle: FileHandle): Promise<{
+  firstPrompt?: string; messageCount: number; toolUseCount: number; model?: string;
+}> {
+  let firstPrompt: string | undefined;
+  let messageCount = 0;
+  let toolUseCount = 0;
+  const metadata = await visitSubagentMessages(handle, (messages) => {
+    messageCount += messages.length;
+    for (const message of messages) {
+      if (message.kind === "tool_use") toolUseCount += 1;
+      if (firstPrompt === undefined && message.role === "user" && message.kind === "text") {
+        firstPrompt = message.text?.slice(0, 240);
+      }
+    }
+  });
+  return { messageCount, toolUseCount, ...(firstPrompt === undefined ? {} : { firstPrompt }), ...metadata };
+}
+
+export async function readSubagentMessages(handle: FileHandle, before: number | undefined, limit: number): Promise<{
+  messages: RenderMessage[]; total: number; hasMore: boolean; model?: string;
+}> {
+  const window: RenderMessage[][] = [];
+  let total = 0;
+  let eligible = 0;
+  const metadata = await visitSubagentMessages(handle, (messages, seq) => {
+    total += messages.length;
+    if (before !== undefined && seq >= before) return;
+    window[eligible % limit] = messages;
+    eligible += 1;
+  });
+  const start = eligible > limit ? eligible % limit : 0;
+  const messages = [...window.slice(start), ...window.slice(0, start)].flat();
+  return { messages, total, hasMore: eligible > limit, ...metadata };
+}
+
+/** Resolve a parent tool result to its child agent without using paths from the JSONL. */
+export async function findSubagentIdByToolUse(handle: FileHandle, toolUseId: string): Promise<string | undefined> {
+  let agentId: string | undefined;
+  await visitOpenLines(handle, (line) => {
+    const row = parseRecordLine(line);
+    if (row?.type !== "user" || row.isSidechain === true || !isRecord(row.toolUseResult) ||
+      typeof row.toolUseResult.agentId !== "string" || !isRecord(row.message) || !Array.isArray(row.message.content)) return;
+    const content: unknown[] = row.message.content;
+    const results = content.filter((part): part is Record<string, unknown> => isRecord(part) && part.type === "tool_result");
+    if (results.length !== 1 || results[0]?.tool_use_id !== toolUseId) return;
+    agentId = normalizeSubagentId(row.toolUseResult.agentId);
+    if (agentId !== undefined) return false;
+  });
+  return agentId;
 }
 
 /**
