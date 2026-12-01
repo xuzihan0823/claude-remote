@@ -329,7 +329,7 @@ test("P1 /btw is isolated, denies tools, validates requests and preserves the tr
   const active = await h.post(route("messages"), { text: "main query" });
   const primary = h.queries[0]!;
   const question = "/clear means what?";
-  const reply = h.post(route("btw"), { question, clientMessageId });
+  const reply = h.post(route("btw"), { question, clientMessageId, subagentRoleModels: { ["a".repeat(32)]: "haiku" } });
   for (let tries = 0; h.queries.length < 2 && tries < 50; tries++) await delay(5);
   const side = h.queries[1]!;
   const params = side.params.options;
@@ -339,6 +339,7 @@ test("P1 /btw is isolated, denies tools, validates requests and preserves the tr
   assert.equal(params?.strictMcpConfig, true);
   assert.deepEqual(params?.tools, []);
   assert.deepEqual(params?.settingSources, []);
+  assert.equal(params?.agents, undefined);
   assert.deepEqual(params?.settings, { disableAllHooks: true });
   assert.deepEqual(await params?.canUseTool?.("Bash", { command: "fixture" }, {
     signal: new AbortController().signal, requestId: "side-tool", toolUseID: "side-use",

@@ -7,7 +7,7 @@ import { configuredClaudeExecutable, SessionToggleUnsupportedError, startSdkQuer
 type QueryParams = Parameters<QueryFactory>[0];
 type SdkQuery = ReturnType<QueryFactory>;
 
-type SdkControls = Pick<SdkQuery, "stopTask" | "rewindFiles" | "reconnectMcpServer" | "reloadPlugins" | "toggleMcpServer">;
+type SdkControls = Pick<SdkQuery, "stopTask" | "rewindFiles" | "reconnectMcpServer" | "reloadPlugins" | "toggleMcpServer" | "supportedAgents">;
 
 function fakeQuery(controls: Partial<SdkControls> = {}): { factory: QueryFactory; params: () => QueryParams | undefined } {
   let captured: QueryParams | undefined;
@@ -33,6 +33,23 @@ function options(factory: QueryFactory, extra: Partial<StartQueryOptions> = {}) 
   }, factory);
   return handle;
 }
+
+test("SDK exposes supportedAgents and sends agent definitions only for ordinary turns", async () => {
+  const agents = { reviewer: { description: "Reviews changes", prompt: "Review the changes.", model: "haiku" } };
+  const supported = [{ name: "reviewer", description: "Reviews changes", model: "haiku" }];
+  const fake = fakeQuery({ supportedAgents: async () => supported });
+  const run = options(fake.factory, { agents });
+  assert.deepEqual(await run.supportedAgents(), supported);
+  assert.equal(fake.params()?.options?.agents, agents);
+  run.close();
+
+  const side = options(fake.factory, { agents, readOnlySideChat: true });
+  assert.equal(fake.params()?.options?.agents, undefined);
+  side.close();
+  const ordinary = options(fake.factory);
+  assert.equal(fake.params()?.options?.agents, undefined);
+  ordinary.close();
+});
 
 test("resume turn passes model override and omits sessionId", () => {
   const fake = fakeQuery();

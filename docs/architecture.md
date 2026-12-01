@@ -97,6 +97,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 - `model` 省略时不向 SDK 注入模型，遵循当前项目配置；不能用空字符串或 null 表示默认。非字符串/空白返回 400 `invalid_model`，不在目录中的具体 ID 返回 400 `unknown_model`。接受目录中的完整 ID 或 alias，以及内置 `fable`、`opus`、`sonnet`、`haiku`；字符串会去除两端空白。
 - `subagentModel` 接受模型目录内的 ID 或别名，以及与 `model` 相同的内置别名。省略或传空字符串沿用环境默认值。非字符串、控制字符、空白、超过 200 字符、无效或未知模型名均返回 400 `invalid_subagent_model`。有效值只注入本轮 SDK 子进程的 `CLAUDE_CODE_SUBAGENT_MODEL`，覆盖继承的同名环境变量。Daemon 的 `process.env`、主模型和磁盘设置均保持原值。续聊每轮可重新选择，只读旁白不注入该选项。
+- `subagentRoleModels` 按角色覆盖本轮模型。键是 `GET /api/subagent-roles` 返回的 `roleId`，值可写成模型字符串或 `{ "model": "haiku", "revision": "<目录返回的 revision>" }`，最多 20 项。省略或传 `{}` 沿用原有行为。模型沿用 `subagentModel` 的 ID 和别名校验。条目对象只接受 `model` 和 `revision`。
 - `permissionMode` 只接受 `default`、`acceptEdits`、`plan`、`auto`、`bypassPermissions`，不开放 `dontAsk`。省略时 SDK 使用 `default`，非法值返回 400 `invalid_permission_mode`。覆盖不写回 Mac 设置，也不修改已经开始的轮次。
 - `effort` 为本轮思考程度覆盖，仅接受 `low`、`medium`、`high`、`xhigh`、`max`；省略时不注入 SDK，跟随本机配置，不回写设置文件。服务端只校验取值，非法值返回 400 `invalid_effort`，不判断模型是否支持。
 
@@ -111,6 +112,18 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 `text` 与原生附件规则同新建，主模型、子代理模型和权限校验也相同。cwd 从该会话 JSONL 读取，无 cwd 时回退 daemon 用户主目录，客户端不能在此覆盖 cwd。成功返回 `202 { "runId": "<uuid>" }`。未知会话返回 404 `session_not_found`，非空闲或已有活跃 run 返回 `409 { "error": "not_idle", "status": "terminal-driving" }` 或 `daemon-driving`。客户端应及时绑定响应 runId，并防止迟到响应覆盖更新的运行终态或新轮次。
 
 子代理的有效模型由运行的 Claude Code 版本决定。当前原生顺序为 Agent 调用指定的模型、子代理定义的 `model`（含 `inherit`）、`CLAUDE_CODE_SUBAGENT_MODEL`、父会话或父代理的模型。Claude Code v2.1.251 之前，环境变量优先于调用参数和子代理定义。Claude Code v2.1.257 起可通过原生 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` 调整优先级，本接口只设置模型变量。[Claude Code 子代理模型规则](https://code.claude.com/docs/en/sub-agents#choose-a-model) · [环境变量与版本说明](https://code.claude.com/docs/en/env-vars)
+
+### 子代理角色目录：`GET /api/subagent-roles`
+
+这是 Bearer 鉴权的业务接口。可用 `?sessionId=<uuid>` 按会话定位 cwd，或用 `?cwd=<path>` 选择已知 cwd。省略两者时使用 daemon 用户主目录。一起提供返回 400 `ambiguous_scope`。无效会话 ID、未知会话、未知 cwd 分别返回 `invalid_session_id`、`session_not_found`、`unknown_cwd`，沿用对应作用域的状态码。作用域读取失败返回 503 `subagent_roles_scope_unavailable`。
+
+成功返回 `{ cwd, cliVersion?, globalModelOverridesRoles, probeStatus, roles }`。每个角色含 `roleId`、`name`、`source`（`built-in | user | project | plugin | unknown`）、`status`（`loaded | disk-only | unverified`）、`toolsSummary`（`inherit | restricted | all`）、`editable`，以及可选的 `description`、`declaredModel`、`readOnlyReason` 和 `revision`。角色 ID 为 32 位十六进制不透明标识，`revision` 为原文件内容的 SHA-256。描述移除控制字符并限制为 256 字符。响应只投影角色元数据，`cwd` 是唯一的作用域路径字段。SDK 或磁盘中的角色正文、文件路径、hooks、MCP 配置和环境变量不随响应返回。
+
+目录按规范化 cwd 在内存缓存 60 秒，同键并发读取合并。`refresh=1` 刷新磁盘目录并尝试读取活跃 Query 的 SDK 快照。`probeStatus` 为 `live`（当前活跃 Query）、`cached`（近期 SDK 快照）或 `static-only`（磁盘目录和已知内置角色）。没有活跃 Query 时直接返回，活跃探测最多等 350 毫秒后降级。SDK 只给出角色名、描述和模型时，目录比较本地声明来合并快照。CLI 版本取自 SDK init、daemon 的显式可执行文件探测或锁定 SDK 的内置 CLI 版本。版本未知时 `globalModelOverridesRoles` 保守返回 `true`。
+
+Daemon 只读扫描 `~/.claude/agents/*.md` 和 `<cwd>/.claude/agents/*.md`。跳过软链、硬链接、目录穿越和超过 128 KiB 的文件。扫描范围无法确认唯一性时，将可见角色标记为只读。对嵌套、上级项目或托管目录等额外来源只检查其存在性。允许覆盖的角色须来自唯一常规文件，正文非空，且只使用 `name`、`description`、`model`、`effort`、`tools`、`disallowedTools`、`skills`、`permissionMode`、`maxTurns`、`background`。重名、已知遮蔽、内置、插件及来源不明的角色均只读。出现 `hooks`、`isolation`、`mcpServers`、`memory`、`omitClaudeMd`、`color` 或其他字段时也只读。[Claude Code 角色来源优先级](https://code.claude.com/docs/en/sub-agents#choose-the-subagent-scope)
+
+新建与续聊在开启 Query 前重新只读扫描和校验。合法角色定义原样重建，只有 `model` 被请求值替换，结果作为本轮 SDK 的 `options.agents`。客户端只提交角色 ID、模型及可选 revision。批次中任一条失败即拒绝整批。无效输入返回 400 `invalid_subagent_role_models`，角色找不到或无法覆盖时返回 400 `subagent_role_not_editable`，revision 与当前内容不匹配时返回 409 `subagent_role_revision_mismatch`。对 2.1.257 之前或版本未知的 CLI，全局模型非空且非 `inherit` 时保守返回 409 `subagent_model_conflict`。支持原生强制覆盖的版本启用 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` 时也返回该错误。冲突检查包括本轮全局参数、进程环境和有效设置。角色覆盖不写入任何定义或设置文件，且只读旁白跳过角色覆盖。
 
 ### 会话改名与分支（V2-06）
 

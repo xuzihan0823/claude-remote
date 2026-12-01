@@ -26,6 +26,7 @@ import type { SessionOperations } from "../src/session-operations.js";
 import { ApprovalBridge, TurnRunner, type ActivityGate, type ApprovalCard, type Notifier } from "../src/run/index.js";
 import { DaemonServer, type RelayStatus } from "../src/server.js";
 import { resolveSessionFile } from "../src/session-files.js";
+import type { SubagentRoleCatalog } from "../src/subagent-roles.js";
 import { ActivityTracker, type ActivityTrackerOptions } from "../src/watch/activity.js";
 import { CliExitReleaser, readLiveCliSessions } from "../src/watch/cli-presence.js";
 import { SessionWatcher } from "../src/watch/watcher.js";
@@ -74,12 +75,13 @@ interface FakeSdk {
   finish: () => void;
   interrupts: number;
   delayAbort: boolean;
-  controls?: Partial<Pick<SdkQuery, "mcpServerStatus" | "reconnectMcpServer" | "reloadPlugins" | "toggleMcpServer">>;
+  controls?: Partial<Pick<SdkQuery, "mcpServerStatus" | "reconnectMcpServer" | "reloadPlugins" | "toggleMcpServer" | "supportedAgents">>;
   systemMessages?: Array<Record<string, unknown>>;
   finalSystemMessages?: Array<Record<string, unknown>>;
   stopTask?: (taskId: string) => Promise<void>;
   rewindFiles?: SdkQuery["rewindFiles"];
   cliVersion?: string;
+  roleSettingsEnv?: Record<string, string>;
 }
 
 function fakeSdk(): FakeSdk {
@@ -192,7 +194,10 @@ async function startHarness(
   let server: DaemonServer;
   const bridge = new ApprovalBridge({ manager, onEvent: (event) => server.handleApprovalEvent(event) });
   const sdk = fakeSdk();
-  const runner = new TurnRunner({ gate, permissions: bridge, elicitation: bridge, queryFactory: sdk.factory });
+  const runner = new TurnRunner({
+    gate, permissions: bridge, elicitation: bridge, queryFactory: sdk.factory,
+    subagentRolesHome: root, subagentSettingsEnv: async () => sdk.roleSettingsEnv,
+  });
   const notifications: Array<{ title: string; body: string }> = [];
   const notifier: Notifier = async (title, body) => {
     notifications.push({ title, body });
@@ -2851,4 +2856,201 @@ test("SDK elicitation cancels with no subscriber, on disconnect and on run abort
   assert.equal(stop.status, 200);
   assert.deepEqual(await interrupted, { action: "cancel" });
   await next.waitFor((frame) => frame.type === "elicitation.resolved" && frame.interactionId === runInteractionId && frame.action === "cancel");
+});
+
+async function installRoleFixture(h: Harness) {
+  const cwd = join(dirname(h.projectsDir), "role-workspace");
+  const agents = join(cwd, ".claude", "agents");
+  await mkdir(agents, { recursive: true });
+  await writeFile(h.sessionFile, userLine("u1", null, "hello daemon", cwd) + assistantLine("a1", "u1", "hi human"));
+  const contents = [
+    "---", "name: reviewer", "description: Reviews changes.", "model: haiku", "effort: high",
+    "tools: Read, Grep", "disallowedTools: [Write]", "skills: [review]", "permissionMode: plan",
+    "maxTurns: 3", "background: true", "---", "A private prompt.", "",
+  ].join("\n");
+  const file = join(agents, "review-role.md");
+  await writeFile(file, contents);
+  const directory = (params: string) => fetch(`${h.base}/api/subagent-roles${params}`, authed());
+  const sessionQuery = `?sessionId=${SESSION_ID}`;
+  const cwdQuery = `?cwd=${encodeURIComponent(cwd)}`;
+  const send = (path: string, extra: Record<string, unknown>) => fetch(h.base + path, authed({
+    method: "POST", body: JSON.stringify({ cwd, text: "use the reviewer", ...extra }),
+  }));
+  return { file, contents, directory, sessionQuery, cwdQuery, send };
+}
+
+test("subagent roles require Bearer and reuse cwd and session validation", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  h.sdk.cliVersion = "2.1.212 (Claude Code)";
+  const { directory, sessionQuery, cwdQuery } = await installRoleFixture(h);
+  assert.equal((await fetch(h.base + "/api/subagent-roles")).status, 401);
+  for (const [suffix, status, error] of [
+    ["?sessionId=bad-id", 400, "invalid_session_id"],
+    ["?sessionId=11111111-1222-3333-4444-555555555555", 404, "session_not_found"],
+    ["?cwd=%2Fprivate%2Fmissing", 400, "unknown_cwd"],
+    [sessionQuery + "&cwd=%2Fprivate%2Fmissing", 400, "ambiguous_scope"],
+  ] as const) {
+    const response = await directory(suffix);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error });
+  }
+  const byCwd = await directory(cwdQuery);
+  const bySession = await directory(sessionQuery);
+  assert.equal(byCwd.status, 200);
+  assert.equal(byCwd.headers.get("cache-control"), "no-store");
+  const catalog = await byCwd.json() as SubagentRoleCatalog;
+  assert.deepEqual(await bySession.json(), catalog);
+  assert.equal(catalog.probeStatus, "static-only");
+  assert.equal(catalog.cliVersion, "2.1.212");
+  assert.equal(catalog.globalModelOverridesRoles, true);
+  assert.ok(catalog.roles.some(({ name, editable }) => name === "reviewer" && editable));
+  assert.doesNotMatch(JSON.stringify(catalog), /A private prompt|review-role\.md/);
+  assert.equal(h.sdk.calls ?? 0, 0);
+});
+
+test("subagent catalog merges concurrent active lookups, caches results by cwd, and refreshes disk", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const { file, contents, directory, sessionQuery, cwdQuery, send } = await installRoleFixture(h);
+  let calls = 0;
+  h.sdk.systemMessages = [{ subtype: "init", claude_code_version: "2.1.257", slash_commands: [] }];
+  h.sdk.controls = {
+    supportedAgents: async () => {
+      calls++;
+      await delay(40);
+      return [{ name: "reviewer", description: "Reviews changes.", model: "haiku" },
+        { name: "plugin:check", description: "Plugin role" }, { name: "Explore", description: "Built-in role" }];
+    },
+  };
+  const resumed = `/api/sessions/${SESSION_ID}/messages`;
+  assert.equal((await send(resumed, {})).status, 202);
+  const responses = await Promise.all([directory(sessionQuery + "&refresh=1"), directory(cwdQuery + "&refresh=1")]);
+  const catalogs = await Promise.all(responses.map((response) => response.json() as Promise<SubagentRoleCatalog>));
+  assert.equal(calls, 1);
+  for (const catalog of catalogs) {
+    assert.equal(catalog.cliVersion, "2.1.257");
+    assert.equal(catalog.globalModelOverridesRoles, false);
+    assert.equal(catalog.probeStatus, "live");
+    assert.equal(catalog.roles.find(({ name }) => name === "reviewer")?.status, "loaded");
+    assert.equal(catalog.roles.find(({ name }) => name === "plugin:check")?.source, "plugin");
+  }
+  const original = catalogs[0]?.roles.find(({ name }) => name === "reviewer")?.revision;
+  assert.ok(original);
+  await writeFile(file, contents.replace("A private prompt.", "Changed instructions."));
+  assert.equal(((await (await directory(cwdQuery)).json()) as SubagentRoleCatalog)
+    .roles.find(({ name }) => name === "reviewer")?.revision, original);
+
+  h.sdk.finish();
+  for (let attempt = 0; attempt < 50 && h.tracker.getStatus(SESSION_ID) !== "idle"; attempt++) await delay(10);
+  assert.equal(h.tracker.getStatus(SESSION_ID), "idle");
+  const refreshed = await (await directory(cwdQuery + "&refresh=1")).json() as SubagentRoleCatalog;
+  assert.equal(refreshed.probeStatus, "cached");
+  assert.equal(refreshed.cliVersion, "2.1.257");
+  const changedRevision = refreshed.roles.find(({ name }) => name === "reviewer")?.revision;
+  assert.notEqual(changedRevision, original);
+  assert.equal(h.sdk.calls, 1);
+
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 60_001);
+  await writeFile(file, contents);
+  const expired = await (await directory(cwdQuery)).json() as SubagentRoleCatalog;
+  assert.equal(expired.probeStatus, "static-only");
+  assert.equal(expired.roles.find(({ name }) => name === "reviewer")?.revision, original);
+});
+
+test("subagent catalog falls back to static data when the active SDK lookup stalls", { timeout: 3000 }, async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const { send, directory, sessionQuery } = await installRoleFixture(h);
+  h.sdk.controls = { supportedAgents: () => new Promise(() => {}) };
+  assert.equal((await send(`/api/sessions/${SESSION_ID}/messages`, {})).status, 202);
+  const response = await directory(sessionQuery);
+  assert.equal(response.status, 200);
+  const catalog = await response.json() as SubagentRoleCatalog;
+  assert.equal(catalog.probeStatus, "static-only");
+  assert.ok(catalog.roles.some(({ name, editable }) => name === "reviewer" && editable));
+  assert.equal(h.sdk.calls, 1);
+  h.sdk.finish();
+});
+
+test("both turn routes reject unsafe or stale role overrides before starting SDK and pass through only a fresh definition", async (t) => {
+  const model = "CLAUDE_CODE_SUBAGENT_MODEL";
+  const force = "CLAUDE_CODE_SUBAGENT_MODEL_FORCE";
+  const originalEnv = { [model]: process.env[model], [force]: process.env[force] };
+  t.after(() => {
+    for (const [key, value] of Object.entries(originalEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  delete process.env[model];
+  delete process.env[force];
+  for (const path of ["/api/sessions", `/api/sessions/${SESSION_ID}/messages`]) {
+    const h = await startHarness();
+    try {
+      h.sdk.cliVersion = "2.1.212";
+      const { file, contents, directory, sessionQuery, send } = await installRoleFixture(h);
+      const catalog = await (await directory(sessionQuery)).json() as SubagentRoleCatalog;
+      const reviewer = catalog.roles.find(({ name }) => name === "reviewer");
+      const builtin = catalog.roles.find(({ name }) => name === "Explore");
+      assert.ok(reviewer?.revision && builtin);
+      const { roleId, revision } = reviewer;
+      const enabled = { [roleId]: "provider-24/shared-model" };
+      const assertError = async (subagentRoleModels: unknown, status: number, error: string, other = {}) => {
+        const response = await send(path, { subagentRoleModels, ...other });
+        assert.equal(response.status, status);
+        assert.equal((await response.json() as { error: string }).error, error);
+        assert.equal(h.sdk.calls ?? 0, 0);
+      };
+      for (const extraField of ["prompt", "tools", "disallowedTools", "permissionMode", "path"]) {
+        await assertError({ [roleId]: { model: "sonnet", [extraField]: "client-provided" } }, 400, "invalid_subagent_role_models");
+      }
+      await assertError({ [roleId]: "unknown-model" }, 400, "invalid_subagent_role_models");
+      await assertError({ [builtin.roleId]: "sonnet" }, 400, "subagent_role_not_editable");
+      await assertError({ ...enabled, ["a".repeat(32)]: "opus" }, 400, "subagent_role_not_editable");
+      await assertError(enabled, 409, "subagent_model_conflict", { subagentModel: "sonnet" });
+      process.env[model] = "opus";
+      await assertError(enabled, 409, "subagent_model_conflict");
+      delete process.env[model];
+      h.sdk.roleSettingsEnv = { [model]: "opus" };
+      await assertError(enabled, 409, "subagent_model_conflict");
+      h.sdk.cliVersion = "2.1.257";
+      h.sdk.roleSettingsEnv = { [force]: "1" };
+      await assertError(enabled, 409, "subagent_model_conflict");
+      h.sdk.roleSettingsEnv = {};
+      const changed = contents.replace("A private prompt.", "Fresh private instructions.");
+      await writeFile(file, changed);
+      await assertError({ [roleId]: { model: "sonnet", revision } }, 409, "subagent_role_revision_mismatch");
+      await writeFile(file, changed.replace("background: true", "background: true\nmemory: project"));
+      await assertError(enabled, 400, "subagent_role_not_editable");
+      await writeFile(file, changed);
+
+      const response = await send(path, { subagentRoleModels: enabled, subagentModel: "sonnet" });
+      assert.equal(response.status, 202);
+      assert.deepEqual(h.sdk.params?.options?.agents, {
+        reviewer: {
+          description: "Reviews changes.", prompt: "Fresh private instructions.", model: "provider-24/shared-model",
+          tools: ["Read", "Grep"], disallowedTools: ["Write"], skills: ["review"], effort: "high",
+          permissionMode: "plan", maxTurns: 3, background: true,
+        },
+      });
+      assert.equal(h.sdk.params?.options?.env?.[model], "sonnet");
+      assert.equal(await readFile(file, "utf8"), changed);
+      h.sdk.finish();
+    } finally { await h.dispose(); }
+  }
+});
+
+test("empty role overrides preserve the original turn behavior", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const { send } = await installRoleFixture(h);
+  h.sdk.cliVersion = "2.1.212";
+  h.sdk.roleSettingsEnv = { CLAUDE_CODE_SUBAGENT_MODEL: "opus" };
+  const response = await send("/api/sessions", { subagentRoleModels: {}, subagentModel: "sonnet" });
+  assert.equal(response.status, 202);
+  assert.equal(h.sdk.params?.options?.agents, undefined);
+  assert.equal(h.sdk.params?.options?.env?.CLAUDE_CODE_SUBAGENT_MODEL, "sonnet");
+  h.sdk.finish();
 });

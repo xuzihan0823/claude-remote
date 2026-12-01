@@ -1,8 +1,12 @@
-import { query, type CanUseTool, type OnElicitation, type PermissionMode, type Query, type RewindFilesResult, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { query, type AgentDefinition, type CanUseTool, type OnElicitation, type PermissionMode, type Query, type RewindFilesResult, type SDKMessage, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 
 import type { ContextUsage, NativeMediaInput } from "./types.js";
 
 export type QueryFactory = typeof query;
+export type { AgentDefinition, AgentInfo } from "@anthropic-ai/claude-agent-sdk";
+
+// CLI shipped by the pinned Agent SDK (0.3.212). CLAUDE_BIN can override it.
+export const BUNDLED_CLAUDE_VERSION = "2.1.212";
 
 export class SessionToggleUnsupportedError extends Error {}
 
@@ -29,6 +33,7 @@ export interface StartQueryOptions {
   model?: string;
   /** Override the subprocess default subagent model for this query. */
   subagentModel?: string;
+  agents?: Record<string, AgentDefinition>;
   effort?: EffortLevel;
   /** Explicit session id for a new session. Mutually exclusive with resume. */
   sessionId?: string;
@@ -75,6 +80,7 @@ export interface SdkQueryHandle {
   readonly messages: AsyncIterable<SDKMessage>;
   steer(prompt: string, clientMessageId?: string): Promise<void>;
   supportedCommands(): ReturnType<Query["supportedCommands"]>;
+  supportedAgents(): ReturnType<Query["supportedAgents"]>;
   reloadSkills(): ReturnType<Query["reloadSkills"]>;
   getContextUsage(): Promise<ContextUsage>;
   mcpServerStatus(): ReturnType<Query["mcpServerStatus"]>;
@@ -131,6 +137,7 @@ export function startSdkQuery(options: StartQueryOptions, queryFactory: QueryFac
     ...(options.resume === undefined ? {} : { resume: options.resume }),
     ...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
     ...(options.model === undefined ? {} : { model: options.model }),
+    ...(!restricted && options.agents !== undefined ? { agents: options.agents } : {}),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
   };
   const sdkQuery: Query = queryFactory({ prompt: input, options: sdkOptions });
@@ -154,6 +161,7 @@ export function startSdkQuery(options: StartQueryOptions, queryFactory: QueryFac
       input.push(userMessage(prompt, clientMessageId));
     },
     supportedCommands: () => sdkQuery.supportedCommands(),
+    supportedAgents: () => sdkQuery.supportedAgents(),
     reloadSkills: () => sdkQuery.reloadSkills(),
     async getContextUsage(): Promise<ContextUsage> {
       const { gridRows: _gridRows, ...usage } = await sdkQuery.getContextUsage();

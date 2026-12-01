@@ -8,6 +8,8 @@
 // 因此即使调用方不 await completion 也不会产生 unhandledRejection。
 
 import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { safePlugins, safeServers, type ExtensionAction, type ExtensionResult, type Plugin } from "./extensions.js";
 
@@ -15,6 +17,9 @@ import {
   adaptSdkMessage,
   createElicitationAdapter,
   createPermissionAdapter,
+  BUNDLED_CLAUDE_VERSION,
+  configuredClaudeExecutable,
+  resolveSettings,
   startSdkQuery,
   SdkTaskStopError,
   SessionToggleUnsupportedError,
@@ -29,7 +34,14 @@ import {
   type WorkerEvent,
   type CommandDescriptor,
   type StartQueryOptions,
+  type AgentDefinition,
 } from "@claude-remote/agent-bridge";
+import { isKnownModel, type ModelCatalog } from "../model-config.js";
+import {
+  assertNoGlobalRoleConflict, canonicalRoleCwd, globalModelOverridesRoles, observeRoles, parseCliVersion,
+  parseRoleOverrides, projectRoles, rebuildRoleModels, scanSubagentRoles, SubagentRoleError,
+  type ObservedRole, type RoleScan, type SubagentRoleCatalog,
+} from "../subagent-roles.js";
 import {
   commandCatalog, contextReport, NO_COMPACTION_NEEDED, usageScope,
   type CommandCatalog, type CompactReceipt, type ContextReport, type McpOverview, type Quota, type SideChatReply, type SteerReceipt, type TurnUsage,
@@ -83,6 +95,7 @@ export interface StartTurnOptions {
   /** Per-turn override. Omit to follow the Mac-side CLI/settings default. */
   model?: string;
   subagentModel?: string;
+  agents?: Record<string, AgentDefinition>;
   effort?: EffortLevel;
   /** Start a new persisted SDK session with sessionId instead of resuming it. */
   newSession?: boolean;
@@ -128,6 +141,8 @@ export interface TurnRunnerOptions {
   permissionTimeoutMs?: number;
   /** 测试注入 fake；缺省用真实 Agent SDK。 */
   queryFactory?: QueryFactory;
+  subagentRolesHome?: string;
+  subagentSettingsEnv?: (cwd: string) => Promise<unknown>;
 }
 
 /** 缓冲式异步事件队列：push 先于消费不丢事件；close 后迭代自然结束。 */
@@ -172,6 +187,8 @@ interface RunQuery {
   sdk: SdkQueryHandle;
   approvals: AbortController;
   interruptBoundary: AbortController;
+  roleSnapshot?: RecentReceipt<ObservedRole[]>;
+  roleLookup?: Promise<ObservedRole[] | undefined>;
 }
 
 interface ActiveRun {
@@ -218,10 +235,24 @@ const MAX_PENDING = 16;
 const MAX_PROBES = 4;
 const CONTROL_TIMEOUT_MS = 5_000;
 const REWIND_TIMEOUT_MS = 30_000;
+const ROLE_CACHE_TTL_MS = 60_000;
+const MAX_ROLE_CACHE_CWDS = 64;
+const LIVE_ROLE_TIMEOUT_MS = 350;
 
 interface RecentReceipt<T> {
   receipt: T;
   expiresAt: number;
+}
+
+interface RoleCache {
+  scan?: RecentReceipt<RoleScan>;
+  scanning?: Promise<RoleScan>;
+  observed?: RecentReceipt<ObservedRole[]>;
+  cliVersion?: RecentReceipt<string>;
+}
+
+function fresh<T>(entry: RecentReceipt<T> | undefined): T | undefined {
+  return entry && entry.expiresAt > Date.now() ? entry.receipt : undefined;
 }
 
 function control<T>(operation: (() => Promise<T>) | Promise<T>, signal: AbortSignal, timeoutMs = CONTROL_TIMEOUT_MS): Promise<T> {
@@ -251,6 +282,9 @@ export class TurnRunner {
   readonly #permissionTimeoutMs: number | undefined;
   readonly #abortGraceMs: number;
   readonly #queryFactory: QueryFactory | undefined;
+  readonly #subagentRolesHome: string;
+  readonly #subagentSettingsEnv: (cwd: string) => Promise<unknown>;
+  readonly #roleCache = new Map<string, RoleCache>();
   readonly #runs = new Map<string, ActiveRun>();
   readonly #sessionRuns = new Map<string, string>();
   readonly #steers = new Map<string, RecentReceipt<SteerReceipt>>();
@@ -271,6 +305,8 @@ export class TurnRunner {
     this.#permissionTimeoutMs = options.permissionTimeoutMs;
     this.#abortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
     this.#queryFactory = options.queryFactory;
+    this.#subagentRolesHome = options.subagentRolesHome ?? homedir();
+    this.#subagentSettingsEnv = options.subagentSettingsEnv ?? (async (cwd) => (await resolveSettings({ cwd })).effective.env);
   }
 
   startTurn(options: StartTurnOptions): TurnHandle {
@@ -331,7 +367,7 @@ export class TurnRunner {
   #openRunQuery(
     options: StartTurnOptions, runId: string, signal: AbortSignal, prompt: string | undefined, clientMessageId: string | undefined, newSession = false,
   ): RunQuery {
-    const { sessionId, cwd, model, subagentModel, effort, permissionMode, attachments } = options;
+    const { sessionId, cwd, model, subagentModel, agents, effort, permissionMode, attachments } = options;
     const approvals = new AbortController();
     const context = { sessionKey: sessionId, runId, userId: this.#userId };
     const adapterOptions = {
@@ -348,6 +384,7 @@ export class TurnRunner {
       ...(newSession ? { sessionId } : { resume: sessionId }),
       ...(model === undefined ? {} : { model }),
       ...(subagentModel === undefined ? {} : { subagentModel }),
+      ...(agents === undefined ? {} : { agents }),
       ...(effort === undefined ? {} : { effort }),
       ...(permissionMode === undefined ? {} : { permissionMode }),
     };
@@ -565,6 +602,113 @@ export class TurnRunner {
 
   activeCwd(sessionId: string): string | undefined {
     return this.#findRun(sessionId)?.cwd;
+  }
+
+  async subagentRoles(cwd: string, sessionId: string | undefined, refresh: boolean, configuredVersion: string): Promise<SubagentRoleCatalog> {
+    const canonical = await canonicalRoleCwd(cwd);
+    const cache = this.#rolesForCwd(canonical);
+    const active = sessionId === undefined ? await this.#roleRun(cwd, canonical) : this.#findRun(sessionId);
+    const [scan, live] = await Promise.all([
+      this.#scanRoleCatalog(canonical ?? cwd, cache, refresh),
+      this.#liveRoles(active, cache, refresh),
+    ]);
+    const cached = fresh(cache.observed);
+    const cliVersion = this.#subagentCliVersion(configuredVersion, active, cache);
+    return {
+      cwd,
+      ...(cliVersion === undefined ? {} : { cliVersion }),
+      globalModelOverridesRoles: globalModelOverridesRoles(cliVersion),
+      probeStatus: live ? "live" : cached ? "cached" : "static-only",
+      roles: projectRoles(scan, live ?? cached, this.#hasAlternateClaudeConfig()),
+    };
+  }
+
+  async prepareSubagentRoleModels(
+    cwd: string, value: unknown, modelCatalog: () => Promise<ModelCatalog>, globalModel: string | undefined, configuredVersion: () => string,
+  ): Promise<Record<string, AgentDefinition> | undefined> {
+    const requested = parseRoleOverrides(value);
+    if (requested.length === 0) return undefined;
+    const models = await modelCatalog();
+    if (requested.some(({ model }) => !isKnownModel(models, model))) {
+      throw new SubagentRoleError("invalid_subagent_role_models", 400);
+    }
+    const canonical = await canonicalRoleCwd(cwd);
+    if (canonical === undefined) throw new SubagentRoleError("subagent_role_not_editable", 400);
+    const active = await this.#roleRun(cwd, canonical);
+    const cache = this.#rolesForCwd(canonical);
+    const settings = await this.#subagentSettingsEnv(cwd).catch(() => {
+      throw new SubagentRoleError("subagent_model_conflict", 409, "Could not verify the Claude Code global subagent model configuration.");
+    });
+    const live = await this.#liveRoles(active, cache, false);
+    const scan = await scanSubagentRoles(canonical, this.#subagentRolesHome, new Set(requested.map(({ roleId }) => roleId)));
+    if (await canonicalRoleCwd(cwd) !== canonical) throw new SubagentRoleError("subagent_role_not_editable", 400);
+    const agents = rebuildRoleModels(requested, scan, live ?? fresh(cache.observed), this.#hasAlternateClaudeConfig());
+    assertNoGlobalRoleConflict(this.#subagentCliVersion(configuredVersion(), active, cache), globalModel, settings);
+    return agents;
+  }
+
+  #subagentCliVersion(configuredVersion: string, active: ActiveRun | undefined, cache: RoleCache): string | undefined {
+    return parseCliVersion(active?.commandInit?.cliVersion) ?? parseCliVersion(configuredVersion) ??
+      fresh(cache.cliVersion) ??
+      (configuredClaudeExecutable() === undefined ? BUNDLED_CLAUDE_VERSION : undefined);
+  }
+
+  #hasAlternateClaudeConfig(): boolean {
+    const configured = process.env.CLAUDE_CONFIG_DIR?.trim();
+    return configured !== undefined && configured !== "" && resolve(configured) !== join(this.#subagentRolesHome, ".claude");
+  }
+
+  #rolesForCwd(canonical: string | undefined): RoleCache {
+    if (canonical === undefined || this.#metadataClosing) return {};
+    const cache = this.#roleCache.get(canonical) ?? {};
+    this.#roleCache.delete(canonical);
+    if (this.#roleCache.size >= MAX_ROLE_CACHE_CWDS) {
+      const oldest = [...this.#roleCache].find(([, entry]) => entry.scanning === undefined)?.[0];
+      if (oldest === undefined) return cache;
+      this.#roleCache.delete(oldest);
+    }
+    this.#roleCache.set(canonical, cache);
+    return cache;
+  }
+
+  #scanRoleCatalog(cwd: string, cache: RoleCache, refresh: boolean): Promise<RoleScan> {
+    if (cache.scanning !== undefined) return cache.scanning;
+    const cached = refresh ? undefined : fresh(cache.scan);
+    if (cached) return Promise.resolve(cached);
+    cache.scanning = scanSubagentRoles(cwd, this.#subagentRolesHome).then((scan) => {
+      cache.scan = { receipt: scan, expiresAt: Date.now() + ROLE_CACHE_TTL_MS };
+      return scan;
+    }).finally(() => { delete cache.scanning; });
+    return cache.scanning;
+  }
+
+  async #roleRun(cwd: string, canonical: string | undefined): Promise<ActiveRun | undefined> {
+    if (canonical === undefined) return undefined;
+    for (const run of this.#runs.values()) {
+      if (run.cwd === cwd || await canonicalRoleCwd(run.cwd) === canonical) {
+        if (this.#runs.get(run.runId) === run && !run.aborted && !run.interrupting) return run;
+      }
+    }
+  }
+
+  async #liveRoles(run: ActiveRun | undefined, cache: RoleCache, refresh: boolean): Promise<ObservedRole[] | undefined> {
+    if (!run || run.aborted || run.interrupting || this.#metadataClosing || this.#runs.get(run.runId) !== run) return undefined;
+    const query = run.query;
+    const current = refresh ? undefined : fresh(query.roleSnapshot);
+    if (current) return current;
+    query.roleLookup ??= control(() => query.sdk.supportedAgents(), run.controller.signal, LIVE_ROLE_TIMEOUT_MS).then((agents) => {
+      if (this.#metadataClosing || this.#runs.get(run.runId) !== run || run.query !== query || run.aborted || run.interrupting) return undefined;
+      const observed = observeRoles(agents, run.options.agents);
+      if (observed !== undefined) {
+        const expiresAt = Date.now() + ROLE_CACHE_TTL_MS;
+        query.roleSnapshot = { receipt: observed, expiresAt };
+        cache.observed = query.roleSnapshot;
+        const cliVersion = parseCliVersion(run.commandInit?.cliVersion);
+        if (cliVersion !== undefined) cache.cliVersion = { receipt: cliVersion, expiresAt };
+      }
+      return observed;
+    }).catch(() => undefined).finally(() => { delete query.roleLookup; });
+    return query.roleLookup;
   }
 
   async commands(cwd: string, sessionId?: string): Promise<CommandCatalog | undefined> {
@@ -794,6 +938,7 @@ export class TurnRunner {
 
   closeMetadata(): void {
     this.#metadataClosing = true;
+    this.#roleCache.clear();
     for (const controller of [...this.#probes.values(), ...this.#sideChats.values(), ...this.#rewinds.values()]) controller.abort();
   }
 

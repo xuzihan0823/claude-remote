@@ -37,6 +37,7 @@ import {
   openTranscriptFile, readSessionCwd, resolveSessionFile, resolveSubagentDirectory,
 } from "./session-files.js";
 import { readStaticExtensions, type StaticExtensionPaths } from "./static-extensions.js";
+import { SubagentRoleError } from "./subagent-roles.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
 import { approvalLink, NotIdleError, sessionLink, RunRequestError, type ApprovalBridge, type ApprovalEvent, type Notifier, type TurnHandle, type TurnRunner } from "./run/index.js";
@@ -443,6 +444,10 @@ export class DaemonServer {
       await this.#handleCommands(res, url);
       return;
     }
+    if (method === "GET" && path === "/api/subagent-roles") {
+      await this.#handleSubagentRoles(res, url);
+      return;
+    }
 
     if (method === "GET" && (path === "/api/workspace" || path === "/api/files/list")) {
       const cwd = url.searchParams.get("cwd")?.trim();
@@ -806,6 +811,21 @@ export class DaemonServer {
     return value;
   }
 
+  async #prepareSubagentRoleModels(res: ServerResponse, cwd: string, value: unknown, globalModel: string | undefined) {
+    try {
+      return await this.#options.runner.prepareSubagentRoleModels(
+        cwd, value, () => this.#readModelCatalog(), globalModel, () => this.#options.claudeCliVersion(),
+      );
+    } catch (error) {
+      if (!(error instanceof SubagentRoleError)) throw error;
+      this.#json(res, error.status, {
+        error: error.code,
+        ...(error.code === "subagent_model_conflict" ? { message: error.message } : {}),
+      });
+      return false;
+    }
+  }
+
   /** 校验 permissionMode 白名单；省略 -> undefined，非法 -> 400 false。 */
   #validatePermissionMode(res: ServerResponse, value: unknown): PermissionMode | undefined | false {
     if (value === undefined) return undefined;
@@ -848,6 +868,28 @@ export class DaemonServer {
     if (active !== undefined) return active;
     const file = await this.#p1SessionFile(res, sessionId);
     if (file !== undefined) return (await readSessionCwd(file)) || fallback;
+  }
+
+  async #handleSubagentRoles(res: ServerResponse, url: URL): Promise<void> {
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    const cwdParam = url.searchParams.get("cwd");
+    if (sessionId !== undefined && cwdParam !== null) { this.#json(res, 400, { error: "ambiguous_scope" }); return; }
+    try {
+      let cwd: string | undefined;
+      if (sessionId === undefined) {
+        cwd = cwdParam?.trim() || homedir();
+        if (!await this.#validateKnownCwd(res, cwd)) return;
+      } else {
+        if (!isUuid(sessionId)) { this.#json(res, 400, { error: "invalid_session_id" }); return; }
+        cwd = await this.#sessionCwd(res, sessionId);
+        if (cwd === undefined) return;
+      }
+      const catalog = await this.#options.runner.subagentRoles(cwd, sessionId, url.searchParams.get("refresh") === "1",
+        this.#options.claudeCliVersion());
+      this.#json(res, 200, catalog);
+    } catch {
+      this.#json(res, 503, { error: "subagent_roles_scope_unavailable" });
+    }
   }
 
   async #handleCommands(res: ServerResponse, url: URL): Promise<void> {
@@ -1315,6 +1357,8 @@ export class DaemonServer {
     if (effort === false) return;
     const attachments = await this.#messageAttachments(res, draft.paths, "new", clientMessageId);
     if (attachments === false) return;
+    const agents = await this.#prepareSubagentRoleModels(res, cwd, (body as Record<string, unknown>).subagentRoleModels, subagentModel);
+    if (agents === false) return;
     if (this.#rejectClosing(res) || this.#repeatMessage(res, "new", clientMessageId)) return;
 
     const sessionId = randomUUID();
@@ -1329,6 +1373,7 @@ export class DaemonServer {
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
         ...(model === undefined ? {} : { model }),
         ...(subagentModel === undefined ? {} : { subagentModel }),
+        ...(agents === undefined ? {} : { agents }),
         ...(effort === undefined ? {} : { effort }),
         ...(permissionMode === undefined ? {} : { permissionMode }),
       });
@@ -1591,6 +1636,8 @@ export class DaemonServer {
     if (effort === false) return;
     const attachments = await this.#messageAttachments(res, draft.paths, sessionId, clientMessageId);
     if (attachments === false) return;
+    const agents = await this.#prepareSubagentRoleModels(res, cwd, (body as Record<string, unknown>).subagentRoleModels, subagentModel);
+    if (agents === false) return;
     const cliAlive = await this.#options.isCliAlive(sessionId);
     if (this.#rejectClosing(res) || this.#repeatMessage(res, sessionId, clientMessageId) ||
       this.#rejectSessionWrite(res, sessionId, cliAlive)) return;
@@ -1609,6 +1656,7 @@ export class DaemonServer {
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
         ...(model === undefined ? {} : { model }),
         ...(subagentModel === undefined ? {} : { subagentModel }),
+        ...(agents === undefined ? {} : { agents }),
         ...(effort === undefined ? {} : { effort }),
         ...(permissionMode === undefined ? {} : { permissionMode }),
       });
