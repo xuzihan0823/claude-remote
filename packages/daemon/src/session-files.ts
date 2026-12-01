@@ -1,8 +1,8 @@
 // sessionId → JSONL 文件定位与 cwd 提取（HTTP 层胶水）。
 //
-import { createReadStream } from "node:fs";
-import { lstat, readdir, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { constants, createReadStream, type Stats } from "node:fs";
+import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
 export function isSafeSessionId(value: string): boolean {
@@ -24,12 +24,95 @@ export async function resolveSessionFile(projectsDir: string, sessionId: string)
       try {
         if ((await lstat(candidate)).isFile() && await realpath(candidate) === candidate) return candidate;
       } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP") throw error;
+        if (!missingPath(error)) throw error;
       }
     }
   }
   throw Object.assign(new Error("session file not found"), { code: "ENOENT" });
+}
+
+function missingPath(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
+}
+
+const AGENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
+
+export function normalizeSubagentId(value: string): string | undefined {
+  const agentId = value.replace(/^agent-/, "");
+  return AGENT_ID_PATTERN.test(agentId) ? agentId : undefined;
+}
+
+async function canonicalEntry(path: string, kind: "directory" | "file"): Promise<Stats | undefined> {
+  try {
+    const stats = await lstat(path);
+    const regular = kind === "directory" ? stats.isDirectory() : stats.isFile();
+    if (regular && await realpath(path) === path) return stats;
+  } catch (error) {
+    if (!missingPath(error)) throw error;
+  }
+  return undefined;
+}
+
+/** sessionFile must be the canonical path returned by resolveSessionFile. */
+export async function resolveSubagentDirectory(sessionFile: string): Promise<string | undefined> {
+  const sessionDir = join(dirname(sessionFile), basename(sessionFile, ".jsonl"));
+  if (!await canonicalEntry(sessionDir, "directory")) return undefined;
+  const directory = join(sessionDir, "subagents");
+  return await canonicalEntry(directory, "directory") ? directory : undefined;
+}
+
+interface SubagentFile {
+  agentId: string;
+  updatedAt: number;
+}
+
+export async function listSubagentFiles(directory: string): Promise<SubagentFile[]> {
+  const files: SubagentFile[] = [];
+  let entries: string[];
+  try {
+    entries = await readdir(directory);
+  } catch (error) {
+    if (missingPath(error)) return files;
+    throw error;
+  }
+  for (const name of entries) {
+    if (!name.startsWith("agent-") || !name.endsWith(".jsonl")) continue;
+    const agentId = name.slice(6, -6);
+    if (!AGENT_ID_PATTERN.test(agentId)) continue;
+    const stats = await canonicalEntry(join(directory, name), "file");
+    if (stats) files.push({ agentId, updatedAt: stats.mtimeMs });
+  }
+  return files.sort((a, b) => b.updatedAt - a.updatedAt || a.agentId.localeCompare(b.agentId));
+}
+
+export function openSubagentFile(directory: string, agentId: string): Promise<FileHandle | undefined> {
+  if (!AGENT_ID_PATTERN.test(agentId)) return Promise.resolve(undefined);
+  return openTranscriptFile(join(directory, `agent-${agentId}.jsonl`));
+}
+
+/** Keep the checked descriptor for the entire scan, including under path replacement. */
+export async function openTranscriptFile(path: string): Promise<FileHandle | undefined> {
+  const expected = await canonicalEntry(path, "file");
+  if (!expected) return undefined;
+  let handle: FileHandle;
+  try {
+    handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (error) {
+    if (missingPath(error)) return undefined;
+    throw error;
+  }
+  let accepted = false;
+  try {
+    const actual = await handle.stat();
+    const current = await canonicalEntry(path, "file");
+    accepted = actual.isFile() && current !== undefined &&
+      actual.dev === expected.dev && actual.ino === expected.ino &&
+      actual.dev === current.dev && actual.ino === current.ino;
+    return accepted ? handle : undefined;
+  } finally {
+    if (!accepted) await handle.close();
+  }
 }
 
 const CWD_SCAN_MAX_LINES = 200;

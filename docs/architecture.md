@@ -93,9 +93,10 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 `cwd` 必填且去除两端空白后必须精确命中已有会话中非空的原始 cwd 或 daemon 用户主目录。项目分组 ID 不能代替 cwd。没有原生附件时，`text` 必须是非空白字符串。错误分别为 400 `invalid_cwd`、`unknown_cwd`、`invalid_text`。原生附件参数见下文。
 
-`model` 和 `permissionMode` 为本轮可选覆盖，新建与续聊使用相同校验：
+新建与续聊支持以下本轮覆盖，使用相同校验。
 
 - `model` 省略时不向 SDK 注入模型，遵循当前项目配置；不能用空字符串或 null 表示默认。非字符串/空白返回 400 `invalid_model`，不在目录中的具体 ID 返回 400 `unknown_model`。接受目录中的完整 ID 或 alias，以及内置 `fable`、`opus`、`sonnet`、`haiku`；字符串会去除两端空白。
+- `subagentModel` 接受模型目录内的 ID 或别名，以及与 `model` 相同的内置别名。省略或传空字符串沿用环境默认值。非字符串、控制字符、空白、超过 200 字符、无效或未知模型名均返回 400 `invalid_subagent_model`。有效值只注入本轮 SDK 子进程的 `CLAUDE_CODE_SUBAGENT_MODEL`，覆盖继承的同名环境变量。Daemon 的 `process.env`、主模型和磁盘设置均保持原值。续聊每轮可重新选择，只读旁白不注入该选项。
 - `permissionMode` 只接受 `default`、`acceptEdits`、`plan`、`auto`、`bypassPermissions`，不开放 `dontAsk`。省略时 SDK 使用 `default`，非法值返回 400 `invalid_permission_mode`。覆盖不写回 Mac 设置，也不修改已经开始的轮次。
 - `effort` 为本轮思考程度覆盖，仅接受 `low`、`medium`、`high`、`xhigh`、`max`；省略时不注入 SDK，跟随本机配置，不回写设置文件。服务端只校验取值，非法值返回 400 `invalid_effort`，不判断模型是否支持。
 
@@ -104,10 +105,12 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 ### 续聊：`POST /api/sessions/:id/messages`
 
 ```json
-{ "text": "继续检查", "model": "sonnet", "permissionMode": "acceptEdits" }
+{ "text": "继续检查", "model": "sonnet", "subagentModel": "haiku", "permissionMode": "acceptEdits" }
 ```
 
-`text` 与原生附件规则同新建，模型、权限校验也相同。cwd 从该会话 JSONL 读取，无 cwd 时回退 daemon 用户主目录，客户端不能在此覆盖 cwd。成功返回 `202 { "runId": "<uuid>" }`。未知会话返回 404 `session_not_found`，非空闲或已有活跃 run 返回 `409 { "error": "not_idle", "status": "terminal-driving" }` 或 `daemon-driving`。客户端应及时绑定响应 runId，并防止迟到响应覆盖更新的运行终态或新轮次。
+`text` 与原生附件规则同新建，主模型、子代理模型和权限校验也相同。cwd 从该会话 JSONL 读取，无 cwd 时回退 daemon 用户主目录，客户端不能在此覆盖 cwd。成功返回 `202 { "runId": "<uuid>" }`。未知会话返回 404 `session_not_found`，非空闲或已有活跃 run 返回 `409 { "error": "not_idle", "status": "terminal-driving" }` 或 `daemon-driving`。客户端应及时绑定响应 runId，并防止迟到响应覆盖更新的运行终态或新轮次。
+
+子代理的有效模型由运行的 Claude Code 版本决定。当前原生顺序为 Agent 调用指定的模型、子代理定义的 `model`（含 `inherit`）、`CLAUDE_CODE_SUBAGENT_MODEL`、父会话或父代理的模型。Claude Code v2.1.251 之前，环境变量优先于调用参数和子代理定义。Claude Code v2.1.257 起可通过原生 `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` 调整优先级，本接口只设置模型变量。[Claude Code 子代理模型规则](https://code.claude.com/docs/en/sub-agents#choose-a-model) · [环境变量与版本说明](https://code.claude.com/docs/en/env-vars)
 
 ### 会话改名与分支（V2-06）
 
@@ -504,6 +507,21 @@ POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非�
 | 503 | `task_stop_unavailable` 表示 SDK 控制不可用、失败或超时 |
 
 跨 run 的常驻后台工作、循环任务、daemon 重启恢复以及外部终端任务的控制属于 V2-11 或之后的会话宿主工作。V2-05 的控制限于 daemon 已持有的 Query，推断终态无法确认已脱离该进程的工作是否结束。
+
+#### 读取子代理转录
+
+| Bearer 鉴权请求 | 成功响应 |
+| --- | --- |
+| `GET /api/sessions/:id/subagents` | `200 { sessionId, subagents }`。每项含 `agentId`、`firstPrompt?`、`messageCount`、`toolUseCount`、`updatedAt`、`model?`。按文件修改时间（epoch 毫秒）倒序取最多 100 条。尚无转录时返回空数组 |
+| `GET /api/sessions/:id/subagents/:agentId/messages?toolUseId=<id>&limit=<n>&before=<seq>` | `200 { sessionId, agentId, model?, messages, total, hasMore }`。三个查询参数均可省略 |
+
+详情沿用主会话的 `RenderMessage`，保留派发 prompt、思考、文本、工具调用及结果、时间戳和用量。在子代理文件内允许 `isSidechain: true`，按 JSONL 物理行号 `seq` 和块下标 `blockIndex` 返回。主会话继续过滤 sidechain。摘要的 `firstPrompt` 取首段可渲染用户文本的前 240 个 UTF-16 码元。摘要的 `messageCount` 和详情的 `total` 均为整份转录的渲染块数，`toolUseCount` 仅计工具调用块，`model` 取转录中最后记录的 assistant 模型。
+
+`limit` 默认 100，范围 1–500，按有可渲染消息的 JSONL 行计。向前翻页时把当前首条消息的 `seq` 作为下一页的 `before`，不含该行，前面仍有可读行时返回 `hasMore: true`。直接找不到指定转录时，可用 `toolUseId` 从主会话的对应工具结果回查一次 `toolUseResult.agentId`。
+
+文件定位先校验主会话，再从同一项目目录的 `<sessionId>/subagents/agent-<agentId>.jsonl` 读取普通文件。目录和文件检查均拒绝符号链接及目录穿越。agent ID 允许可选的 `agent-` 前缀，去掉前缀后限 1–128 个 ASCII 字母、数字、下划线或连字符。两个接口均只读 JSONL。
+
+错误响应包含 `error`。鉴权失败返回 401 `unauthorized`。格式错误返回 400 `invalid_session_id`、`invalid_agent_id` 或 `invalid_before_seq`。未知或不安全的主会话文件返回 404 `session_not_found`。详情找不到可安全读取的子代理文件时返回 404 `subagent_not_found`。
 
 #### 状态快照与错误
 

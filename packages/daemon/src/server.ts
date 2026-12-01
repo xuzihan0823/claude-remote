@@ -29,10 +29,13 @@ import { readGitWorkspace } from "./git-workspace.js";
 import type { DaemonConfig } from "./config.js";
 import { loadNativeAttachments } from "./native-media.js";
 import { isLoopbackAddress, looksProxied, pairBases, pairPayload, type PairInfo } from "./pair.js";
-import { isKnownModel, readModelCatalog, type ModelCatalog } from "./model-config.js";
+import { isKnownModel, isModelId, readModelCatalog, type ModelCatalog } from "./model-config.js";
 import { FileAccessError, IMAGE_FILE_LIMIT_BYTES, SESSION_FILE_LIMIT_BYTES, fileMeta, fileTypeOf, listWorkspaceFiles, openRequestedFile, parseRange, type SessionFile } from "./session-file-access.js";
 import { sdkSessionOperations, type SessionOperations } from "./session-operations.js";
-import { isSafeSessionId, isUuid, readSessionCwd, resolveSessionFile } from "./session-files.js";
+import {
+  isSafeSessionId, isUuid, listSubagentFiles, normalizeSubagentId, openSubagentFile,
+  openTranscriptFile, readSessionCwd, resolveSessionFile, resolveSubagentDirectory,
+} from "./session-files.js";
 import { readStaticExtensions, type StaticExtensionPaths } from "./static-extensions.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
@@ -40,7 +43,10 @@ import { approvalLink, NotIdleError, sessionLink, RunRequestError, type Approval
 import { parseDeviceRegistration, type PushDevices } from "./run/push-devices.js";
 import { listSessions, readSessionSummary } from "./transcript/indexer.js";
 import { buildProjectIndex } from "./transcript/projects.js";
-import { readBefore, readTail, readTranscriptCheckpoints, readTranscriptMedia, readTranscriptUsage } from "./transcript/reader.js";
+import {
+  findSubagentIdByToolUse, readBefore, readSubagentMessages, readSubagentSummary, readTail,
+  readTranscriptCheckpoints, readTranscriptMedia, readTranscriptUsage,
+} from "./transcript/reader.js";
 import { searchSessions } from "./transcript/search.js";
 import type { ActivityTracker } from "./watch/activity.js";
 import type { SessionWatcher } from "./watch/watcher.js";
@@ -59,6 +65,7 @@ const IMAGE_TYPES: Record<string, string> = {
 const LEGACY_IMAGE_TYPES = { ...IMAGE_TYPES, bmp: "image/bmp", avif: "image/avif" };
 const MESSAGES_LIMIT_DEFAULT = 100;
 const MESSAGES_LIMIT_MAX = 500;
+const SUBAGENTS_LIMIT = 100;
 const WS_HEARTBEAT_MS = 30_000;
 const MAX_SIDE_QUESTION_BYTES = 32 * 1024;
 const MAX_COMPACT_INSTRUCTIONS_BYTES = 8 * 1024;
@@ -448,6 +455,15 @@ export class DaemonServer {
 
     // Match the raw path so URL dot-segment normalization cannot hide an unsafe ID.
     const rawPath = req.url?.split("?", 1)[0] ?? "";
+    const subagents = /^\/api\/sessions\/([^/]*)\/subagents(?:\/([^/]*)\/messages)?$/.exec(rawPath);
+    if (method === "GET" && subagents) {
+      const sessionId = decodePathSegment(subagents[1]);
+      if (!isSafeSessionId(sessionId)) { this.#json(res, 400, { error: "invalid_session_id" }); return; }
+      if (subagents[2] === undefined) await this.#handleSubagentList(res, sessionId);
+      else await this.#handleSubagentMessages(res, url, sessionId, decodePathSegment(subagents[2]));
+      return;
+    }
+
     const fileList = /^\/api\/sessions\/([^/]+)\/files\/list$/.exec(rawPath);
     if (method === "GET" && fileList) {
       const sessionId = decodePathSegment(fileList[1]).toLowerCase();
@@ -779,6 +795,15 @@ export class DaemonServer {
       return false;
     }
     return model;
+  }
+
+  async #validateSubagentModel(res: ServerResponse, value: unknown): Promise<string | undefined | false> {
+    if (value === undefined || value === "") return undefined;
+    if (!isModelId(value) || !isKnownModel(await this.#readModelCatalog(), value)) {
+      this.#json(res, 400, { error: "invalid_subagent_model" });
+      return false;
+    }
+    return value;
   }
 
   /** 校验 permissionMode 白名单；省略 -> undefined，非法 -> 400 false。 */
@@ -1281,6 +1306,8 @@ export class DaemonServer {
     if (!await this.#validateKnownCwd(res, cwd)) return;
     const model = await this.#validateModel(res, modelValue);
     if (model === false) return;
+    const subagentModel = await this.#validateSubagentModel(res, (body as Record<string, unknown>).subagentModel);
+    if (subagentModel === false) return;
     const permissionMode = this.#validatePermissionMode(res, permModeValue);
     if (permissionMode === false) return;
 
@@ -1301,6 +1328,7 @@ export class DaemonServer {
         newSession: true,
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
         ...(model === undefined ? {} : { model }),
+        ...(subagentModel === undefined ? {} : { subagentModel }),
         ...(effort === undefined ? {} : { effort }),
         ...(permissionMode === undefined ? {} : { permissionMode }),
       });
@@ -1439,6 +1467,64 @@ export class DaemonServer {
     }
   }
 
+  async #handleSubagentList(res: ServerResponse, sessionId: string): Promise<void> {
+    const sessionFile = await this.#p1SessionFile(res, sessionId);
+    if (sessionFile === undefined) return;
+    const directory = await resolveSubagentDirectory(sessionFile);
+    const subagents = [];
+    if (directory !== undefined) {
+      for (const entry of await listSubagentFiles(directory)) {
+        const handle = await openSubagentFile(directory, entry.agentId);
+        if (!handle) continue;
+        try {
+          subagents.push({ ...entry, ...await readSubagentSummary(handle) });
+        } finally {
+          await handle.close();
+        }
+        if (subagents.length === SUBAGENTS_LIMIT) break;
+      }
+    }
+    this.#json(res, 200, { sessionId, subagents });
+  }
+
+  async #handleSubagentMessages(res: ServerResponse, url: URL, sessionId: string, rawAgentId: string): Promise<void> {
+    let agentId = normalizeSubagentId(rawAgentId);
+    if (agentId === undefined) { this.#json(res, 400, { error: "invalid_agent_id" }); return; }
+    const beforeRaw = url.searchParams.get("before");
+    const before = beforeRaw === null || beforeRaw === "" ? undefined : Number(beforeRaw);
+    if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) {
+      this.#json(res, 400, { error: "invalid_before_seq" });
+      return;
+    }
+    const sessionFile = await this.#p1SessionFile(res, sessionId);
+    if (sessionFile === undefined) return;
+    const directory = await resolveSubagentDirectory(sessionFile);
+    let handle = directory === undefined ? undefined : await openSubagentFile(directory, agentId);
+    const toolUseId = url.searchParams.get("toolUseId");
+    if (directory !== undefined && handle === undefined && toolUseId) {
+      const parent = await openTranscriptFile(sessionFile);
+      if (parent) {
+        let resolvedId: string | undefined;
+        try {
+          resolvedId = await findSubagentIdByToolUse(parent, toolUseId);
+        } finally {
+          await parent.close();
+        }
+        if (resolvedId !== undefined && resolvedId !== agentId) {
+          agentId = resolvedId;
+          handle = await openSubagentFile(directory, agentId);
+        }
+      }
+    }
+    if (!handle) { this.#json(res, 404, { error: "subagent_not_found" }); return; }
+    const limit = clampInt(url.searchParams.get("limit"), MESSAGES_LIMIT_DEFAULT, 1, MESSAGES_LIMIT_MAX);
+    try {
+      this.#json(res, 200, { sessionId, agentId, ...await readSubagentMessages(handle, before, limit) });
+    } finally {
+      await handle.close();
+    }
+  }
+
   async #handleGetMessageMedia(res: ServerResponse, url: URL, match: RegExpExecArray): Promise<void> {
     const sessionId = decodePathSegment(match[1]);
     if (!isSafeSessionId(sessionId)) { this.#json(res, 400, { error: "invalid_session_id" }); return; }
@@ -1486,6 +1572,8 @@ export class DaemonServer {
     const { text } = draft;
     const model = await this.#validateModel(res, (body as { model?: unknown }).model);
     if (model === false) return;
+    const subagentModel = await this.#validateSubagentModel(res, (body as Record<string, unknown>).subagentModel);
+    if (subagentModel === false) return;
     const permissionMode = this.#validatePermissionMode(res, (body as { permissionMode?: unknown }).permissionMode);
     if (permissionMode === false) return;
     let file: string;
@@ -1520,6 +1608,7 @@ export class DaemonServer {
         ...(attachments.length === 0 ? {} : { attachments }),
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
         ...(model === undefined ? {} : { model }),
+        ...(subagentModel === undefined ? {} : { subagentModel }),
         ...(effort === undefined ? {} : { effort }),
         ...(permissionMode === undefined ? {} : { permissionMode }),
       });

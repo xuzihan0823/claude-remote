@@ -1216,6 +1216,155 @@ test("GET messages：升序主链；未知会话 404", async () => {
   assert.deepEqual(await missing.json(), { error: "session_not_found" });
 });
 
+test("subagent list and messages return persisted transcript blocks and resolve a parent tool use", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const base = `${h.base}/api/sessions/${SESSION_ID}`;
+  const list = `${base}/subagents`;
+  const get = (path: string) => fetch(path, authed());
+  assert.equal((await fetch(list)).status, 401);
+  assert.equal((await fetch(`${list}/a1/messages`)).status, 401);
+  assert.deepEqual(await (await get(list)).json(), { sessionId: SESSION_ID, subagents: [] });
+
+  const subagents = join(dirname(h.sessionFile), SESSION_ID, "subagents");
+  await mkdir(subagents, { recursive: true });
+  const child = join(subagents, "agent-a1.jsonl");
+  const timestamp = "2026-11-01T00:00:00Z";
+  const usage = { input_tokens: 42, output_tokens: 3 };
+  const model = "claude-haiku-fixture";
+  const entry = (row: Record<string, unknown>) => jsonlLine({ isSidechain: true, timestamp, ...row });
+  const prompt = entry({ uuid: "dispatch", type: "user", message: { content: "Read the fixture" } });
+  const transcript = prompt
+    + entry({ uuid: "step", parentUuid: "dispatch", type: "assistant", message: { id: "msg_child", model, usage, content: [
+      { type: "thinking", thinking: "Check the fixture" }, { type: "text", text: "Looking now" },
+      { type: "tool_use", id: "read-1", name: "Read", input: { file_path: "fixture.txt" } },
+    ] } })
+    + entry({ uuid: "result", parentUuid: "step", type: "user", message: { content: [
+      { type: "tool_result", tool_use_id: "read-1", content: "Missing fixture", is_error: true },
+    ] } });
+  await writeFile(child, transcript);
+  const other = join(subagents, "agent-a2.jsonl");
+  await writeFile(other, prompt);
+  await utimes(other, 100, 100);
+  await writeFile(join(subagents, "agent-a1.meta.json"), "{}");
+
+  const resolution = (uuid: string, toolUseId: string, agentId: string, isSidechain = false) => jsonlLine({
+    uuid, parentUuid: "a1", type: "user", isSidechain,
+    toolUseResult: { agentId },
+    message: { content: [{ type: "tool_result", tool_use_id: toolUseId, content: "Agent completed" }] },
+  });
+  const main = await readFile(h.sessionFile, "utf8")
+    + resolution("unrelated-result", "unrelated", "a2")
+    + resolution("unsafe-result", "unsafe-result", "../a2")
+    + resolution("side-result", "parent-tool", "a2", true)
+    + resolution("parent-result", "parent-tool", "agent-a1")
+    + entry({ uuid: "side", parentUuid: "parent-result", type: "assistant", message: { content: "Child-only output" } });
+  await writeFile(h.sessionFile, main);
+
+  const summary = await get(list);
+  assert.equal(summary.status, 200);
+  assert.deepEqual(await summary.json(), { sessionId: SESSION_ID, subagents: [
+    { agentId: "a1", updatedAt: (await stat(child)).mtimeMs, firstPrompt: "Read the fixture", messageCount: 5, toolUseCount: 1, model },
+    { agentId: "a2", updatedAt: 100_000, firstPrompt: "Read the fixture", messageCount: 1, toolUseCount: 0 },
+  ] });
+
+  const full = await get(`${list}/agent-a1/messages?toolUseId=unrelated`);
+  assert.equal(full.status, 200);
+  const body = await full.json() as { sessionId: string; agentId: string; model: string; messages: RenderMessage[]; total: number; hasMore: boolean };
+  const { messages, ...metadata } = body;
+  assert.deepEqual(metadata, { sessionId: SESSION_ID, agentId: "a1", model, total: 5, hasMore: false });
+  assert.deepEqual(messages.map(({ seq, blockIndex, kind, text }) => [seq, blockIndex, kind, text]), [
+    [1, 0, "text", "Read the fixture"], [2, 0, "thinking", "Check the fixture"], [2, 1, "text", "Looking now"],
+    [2, 2, "tool_use", undefined], [3, 0, "tool_result", "Missing fixture"],
+  ]);
+  assert.deepEqual(messages[1]?.usage, usage);
+  assert.equal(messages[1]?.timestamp, timestamp);
+  assert.deepEqual(
+    [messages[3]?.toolName, messages[3]?.toolUseId, messages[3]?.toolInput, messages[4]?.toolUseId, messages[4]?.isError],
+    ["Read", "read-1", { file_path: "fixture.txt" }, "read-1", true],
+  );
+
+  const fallback = await get(`${list}/stale-id/messages?toolUseId=parent-tool&limit=1`);
+  assert.equal(fallback.status, 200);
+  assert.deepEqual(await fallback.json(), { ...metadata, messages: messages.slice(-1), hasMore: true });
+  const previous = await get(`${list}/a1/messages?before=3&limit=2`);
+  assert.equal(previous.status, 200);
+  assert.deepEqual(await previous.json(), { ...metadata, messages: messages.slice(0, -1) });
+  for (const [path, status, error] of [
+    [`${list}/stale-id/messages?toolUseId=missing`, 404, "subagent_not_found"],
+    [`${list}/stale-id/messages?toolUseId=unsafe-result`, 404, "subagent_not_found"],
+    [`${list}/a1/messages?before=-1`, 400, "invalid_before_seq"],
+    [`${h.base}/api/sessions/unknown/subagents`, 404, "session_not_found"],
+    [`${h.base}/api/sessions/unknown/subagents/a1/messages`, 404, "session_not_found"],
+  ] as const) {
+    const response = await get(path);
+    assert.equal(response.status, status);
+    assert.deepEqual(await response.json(), { error });
+  }
+  const mainPage = await (await get(`${base}/messages`)).json() as { messages: RenderMessage[] };
+  assert.deepEqual(mainPage.messages.map(({ uuid }) => uuid), ["u1", "a1", "parent-result"]);
+  assert.equal(await readFile(h.sessionFile, "utf8"), main);
+  assert.equal(await readFile(child, "utf8"), transcript);
+});
+
+test("subagent requests reject unsafe IDs and symlinks at each transcript path level", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const project = dirname(h.sessionFile);
+  const outside = join(dirname(h.projectsDir), "outside");
+  const realSessionDir = join(project, SESSION_ID);
+  const subagents = join(realSessionDir, "subagents");
+  await mkdir(join(subagents, "agent-directory.jsonl"), { recursive: true });
+  await mkdir(join(outside, "subagents"), { recursive: true });
+  await writeFile(join(outside, "subagents", "agent-hidden.jsonl"), userLine("u", null, "private fixture"));
+  await symlink(join(outside, "subagents", "agent-hidden.jsonl"), join(subagents, "agent-file-link.jsonl"));
+  await symlink(outside, join(project, "session-dir-link"), "dir");
+  await mkdir(join(project, "subagents-dir-link"));
+  await symlink(join(outside, "subagents"), join(project, "subagents-dir-link", "subagents"), "dir");
+  await writeFile(join(project, "session-dir-link.jsonl"), "");
+  await writeFile(join(project, "subagents-dir-link.jsonl"), "");
+  await symlink(h.sessionFile, join(project, "session-file-link.jsonl"));
+
+  const get = (session: string, suffix = "") => fetch(`${h.base}/api/sessions/${session}/subagents${suffix}`, authed());
+  for (const session of [SESSION_ID, "session-dir-link", "subagents-dir-link"]) {
+    const response = await get(session);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { sessionId: session, subagents: [] });
+  }
+  for (const [session, agent] of [[SESSION_ID, "file-link"], [SESSION_ID, "directory"], ["session-dir-link", "hidden"], ["subagents-dir-link", "hidden"]] as const) {
+    const response = await get(session, `/${agent}/messages`);
+    assert.equal(response.status, 404);
+    assert.deepEqual(await response.json(), { error: "subagent_not_found" });
+  }
+  assert.deepEqual(await (await get("session-file-link")).json(), { error: "session_not_found" });
+  for (const session of ["%2e%2e%2foutside", "session%5cname", "%00", "%FF"]) {
+    const response = await get(session);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_session_id" });
+  }
+  for (const agent of ["%2e%2e%2fhidden", "%2fother", "a%5cb", "a%0A", "agent-", "a".repeat(129)]) {
+    const response = await get(SESSION_ID, `/${agent}/messages?toolUseId=parent-tool`);
+    assert.equal(response.status, 400);
+    assert.deepEqual(await response.json(), { error: "invalid_agent_id" });
+  }
+});
+
+test("subagent listing returns only the 100 most recently modified transcripts", async (t) => {
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  const subagents = join(dirname(h.sessionFile), SESSION_ID, "subagents");
+  await mkdir(subagents, { recursive: true });
+  await Promise.all(Array.from({ length: 103 }, async (_, index) => {
+    const file = join(subagents, `agent-a${index}.jsonl`);
+    await writeFile(file, "");
+    await utimes(file, index, index);
+  }));
+  const response = await fetch(`${h.base}/api/sessions/${SESSION_ID}/subagents`, authed());
+  assert.equal(response.status, 200);
+  const { subagents: entries } = await response.json() as { subagents: Array<{ agentId: string }> };
+  assert.deepEqual(entries.map(({ agentId }) => agentId), Array.from({ length: 100 }, (_, index) => `a${102 - index}`));
+});
+
 test("WS：错 token 拒绝；订阅后收到增量 message 与 status 帧；* 订阅收 status", async (t) => {
   await assert.rejects(async () => {
     const bad = new FrameSink(harness.wsUrl("wrong"));
@@ -1805,6 +1954,59 @@ test("new and resumed turns validate effort and forward the selected value to SD
       assert.equal((h.sdk.params as QueryParams | undefined)?.options?.effort, "max");
       h.sdk.finish();
     } finally { await h.dispose(); }
+  }
+});
+
+test("new and resumed turns validate subagentModel and pass it to the SDK environment", async (t) => {
+  const inherited = process.env.CLAUDE_CODE_SUBAGENT_MODEL;
+  const clientMessageId = "abcdefab-1234-4567-8abc-123456789012";
+  for (const [path, selected] of [
+    ["/api/sessions", "haiku"],
+    [`/api/sessions/${SESSION_ID}/messages`, "provider-24/shared-model"],
+  ] as const) {
+    const h = await startHarness();
+    t.after(() => h.dispose());
+    const send = (subagentModel: unknown) => fetch(`${h.base}${path}`, authed({
+      method: "POST", body: JSON.stringify({
+        cwd: SESSION_CWD, text: "model override test", subagentModel, model: "sonnet",
+        permissionMode: "acceptEdits", effort: "high", clientMessageId,
+      }),
+    }));
+    for (const bad of [null, 1, {}, ["haiku"], " ", " haiku", "haiku\n", "hai ku", "haiku\u0000", "haiku\u007f", "a".repeat(201), "unknown-model"]) {
+      const response = await send(bad);
+      assert.equal(response.status, 400);
+      assert.deepEqual(await response.json(), { error: "invalid_subagent_model" });
+    }
+    assert.equal(h.sdk.calls ?? 0, 0);
+    const accepted = await send(selected);
+    assert.equal(accepted.status, 202);
+    const { runId } = await accepted.json() as { runId: string };
+    assert.equal(h.sdk.params?.options?.env?.CLAUDE_CODE_SUBAGENT_MODEL, selected);
+    assert.equal(h.sdk.params?.options?.model, "sonnet");
+    assert.equal(h.sdk.params?.options?.permissionMode, "acceptEdits");
+    assert.equal(h.sdk.params?.options?.effort, "high");
+    assert.equal(process.env.CLAUDE_CODE_SUBAGENT_MODEL, inherited);
+
+    const retry = await send("opus");
+    assert.equal(retry.status, 202);
+    assert.equal((await retry.json() as { runId: string }).runId, runId);
+    assert.equal(h.sdk.calls, 1);
+    assert.equal(h.sdk.params?.options?.env?.CLAUDE_CODE_SUBAGENT_MODEL, selected);
+    h.sdk.finish();
+  }
+});
+
+test("an empty subagentModel follows the inherited SDK environment on both message routes", async (t) => {
+  const inherited = process.env.CLAUDE_CODE_SUBAGENT_MODEL;
+  const h = await startHarness();
+  t.after(() => h.dispose());
+  for (const path of ["/api/sessions", `/api/sessions/${SESSION_ID}/messages`]) {
+    const response = await fetch(`${h.base}${path}`, authed({
+      method: "POST", body: JSON.stringify({ cwd: SESSION_CWD, text: "default subagent model", subagentModel: "" }),
+    }));
+    assert.equal(response.status, 202);
+    assert.equal(h.sdk.params?.options?.env?.CLAUDE_CODE_SUBAGENT_MODEL, inherited);
+    h.sdk.finish();
   }
 });
 

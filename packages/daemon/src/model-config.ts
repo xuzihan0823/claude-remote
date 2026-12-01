@@ -30,10 +30,14 @@ function record(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+export function isModelId(value: unknown): value is string {
+  return typeof value === "string" && MODEL_ID_PATTERN.test(value);
+}
+
 function modelId(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const normalized = value.trim();
-  return MODEL_ID_PATTERN.test(normalized) ? normalized : undefined;
+  return isModelId(normalized) ? normalized : undefined;
 }
 
 function displayNameForModel(id: string): string {

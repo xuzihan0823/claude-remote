@@ -82,6 +82,7 @@ export interface StartTurnOptions {
   clientMessageId?: string;
   /** Per-turn override. Omit to follow the Mac-side CLI/settings default. */
   model?: string;
+  subagentModel?: string;
   effort?: EffortLevel;
   /** Start a new persisted SDK session with sessionId instead of resuming it. */
   newSession?: boolean;
@@ -330,7 +331,7 @@ export class TurnRunner {
   #openRunQuery(
     options: StartTurnOptions, runId: string, signal: AbortSignal, prompt: string | undefined, clientMessageId: string | undefined, newSession = false,
   ): RunQuery {
-    const { sessionId, cwd, model, effort, permissionMode, attachments } = options;
+    const { sessionId, cwd, model, subagentModel, effort, permissionMode, attachments } = options;
     const approvals = new AbortController();
     const context = { sessionKey: sessionId, runId, userId: this.#userId };
     const adapterOptions = {
@@ -346,6 +347,7 @@ export class TurnRunner {
       ...(clientMessageId === undefined ? {} : { clientMessageId }),
       ...(newSession ? { sessionId } : { resume: sessionId }),
       ...(model === undefined ? {} : { model }),
+      ...(subagentModel === undefined ? {} : { subagentModel }),
       ...(effort === undefined ? {} : { effort }),
       ...(permissionMode === undefined ? {} : { permissionMode }),
     };
