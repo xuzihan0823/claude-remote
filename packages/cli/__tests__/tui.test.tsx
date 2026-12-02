@@ -43,6 +43,17 @@ async function key(screen: Screen, input: string): Promise<void> {
   await settle();
 }
 
+async function selectSetting(ui: Screen, label: string): Promise<void> {
+  let previous: string | undefined;
+  for (;;) {
+    const selected = ui.lastFrame()?.split("\n").find((line) => line.includes("❯ "));
+    assert.ok(selected && selected !== previous, `找不到配置项 ${label}`);
+    if (selected.includes(`❯ ${label}`)) return;
+    previous = selected;
+    await key(ui, "\x1b[B");
+  }
+}
+
 const now = Date.now();
 const sessions: SessionSummary[] = [
   { sessionId: "a1b2c3d4-0000-4000-8000-000000000001", cwd: "/projects/claude-remote", projectDirName: "x",
@@ -312,6 +323,34 @@ test("配对内接入 Tailscale：可取消等候授权，离开后忽略迟到�
   assert.doesNotMatch(ui.lastFrame() ?? "", /已接入|迟到/);
 });
 
+test("配置页：方向键和回车接入 Tailscale，失败可回车重试，配对页读取新地址", async () => {
+  const base = "https://mac.example.ts.net";
+  let attempts = 0;
+  const { deps, calls } = fakeDeps({
+    configureTailscale: async () => {
+      if (++attempts === 1) throw new Error("请先连接 Tailscale");
+      return { base, refreshed: true };
+    },
+    pair: async () => ({ qr: "[QR]", bases: attempts === 2 ? [base] : [], token: "fixture-pair-token" }),
+  });
+  const ui = render(<App deps={deps} onExit={() => assert.fail("意外退出")} />, 42, 16);
+  await settle();
+  await key(ui, "\x1b[B");
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale[\s\S]*添加 Relay 节点/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /cr relay add/);
+  assert.equal(attempts, 0);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /请先连接 Tailscale[\s\S]*Enter 重试/);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale[\s\S]*已接入 Tailscale/);
+  assert.equal(attempts, 2);
+  assert.equal(calls.restarts, 0);
+  await key(ui, "\t");
+  assert.match(ui.lastFrame() ?? "", /fixture-pair-token/);
+  assert.ok(ui.lastFrame()?.includes(base));
+});
+
 test("Logo：宽屏同排、中屏堆叠、窄屏徽章单行", async () => {
   const ui = render(<PixelLogo columns={88} />, 88);
   await settle();
@@ -452,10 +491,7 @@ test("设置：c 进入，改审批超时（秒→毫秒写 .env）并重启 dae
   let frame = ui.lastFrame() ?? "";
   assert.match(frame, /监听地址\s+127\.0\.0\.1\s+默认/);
   assert.match(frame, /重置 token/);
-  for (let i = 0; i < 4; i += 1) {
-    ui.stdin.write("j");
-    await settle(30);
-  }
+  await selectSetting(ui, "审批超时");
   assert.match(ui.lastFrame() ?? "", /超时自动拒绝/); // 选中项的说明
   ui.stdin.write("\r");
   await settle();
@@ -481,8 +517,7 @@ test("设置：非法端口提示错误不写入；合法端口重启后重载 T
   let exited: TuiExit | undefined;
   const ui = render(<App deps={deps} onExit={(r) => (exited = r)} initialView="settings" />);
   await settle(300);
-  ui.stdin.write("j");
-  await settle(30);
+  await selectSetting(ui, "端口");
   ui.stdin.write("\r");
   await settle();
   ui.stdin.write("99999");
@@ -512,10 +547,7 @@ test("设置：开机自启 Enter 直接切换，退出 TUI 让 main 切换托�
   let exited: TuiExit | undefined;
   const ui = render(<App deps={deps} onExit={(r) => (exited = r)} initialView="settings" />);
   await settle(300);
-  for (let i = 0; i < CONFIG_FIELDS.findIndex((f) => f.key === "AUTOSTART"); i += 1) {
-    ui.stdin.write("j");
-    await settle(20);
-  }
+  await selectSetting(ui, "开机自启");
   ui.stdin.write("\r");
   await settle(200);
   assert.match(readFileSync(envFile, "utf8"), /AUTOSTART=on/);
@@ -529,10 +561,7 @@ test("设置：重置 token 需 y 确认，之后重载并打开配对", async (
   let exited: TuiExit | undefined;
   const ui = render(<App deps={deps} onExit={(r) => (exited = r)} initialView="settings" />);
   await settle(300);
-  for (let i = 0; i < CONFIG_FIELDS.length; i += 1) {
-    ui.stdin.write("j");
-    await settle(20);
-  }
+  await selectSetting(ui, "重置 token");
   ui.stdin.write("\r");
   await settle();
   assert.match(ui.lastFrame() ?? "", /按 y 确认/);
@@ -644,7 +673,7 @@ test("命令面板：筛选、方向键执行与 Esc 恢复搜索", async (t) =>
   assert.match(ui.lastFrame() ?? "", /\[QR\]/);
 });
 
-test("斜杠命令：添加 Relay、用新地址扫码、在控制台查看日志和设置", async (t) => {
+test("配置页：表单添加 Relay 并热加载，用新地址扫码，兼容原斜杠入口", async (t) => {
   const { deps, envFile } = fakeDeps();
   const url = "https://relay.example.com";
   const secret = "x".repeat(40);
@@ -676,7 +705,15 @@ test("斜杠命令：添加 Relay、用新地址扫码、在控制台查看日�
   await settle();
   assert.equal(readRelayFile(envFile).configured, false);
 
-  await slashCommand(ui, "relay add");
+  await key(ui, "\x1b");
+  await key(ui, "2");
+  await selectSetting(ui, "添加 Relay 节点");
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /添加 Relay 节点[\s\S]*地址 ❯/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /\/relay add/);
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /❯ 添加 Relay 节点/);
+  await key(ui, "\r");
   ui.stdin.write(`${url}/`);
   await settle();
   ui.stdin.write("\r");
@@ -704,7 +741,9 @@ test("斜杠命令：添加 Relay、用新地址扫码、在控制台查看日�
   assert.equal(readRelayFile(envFile).relays[0]?.url, url);
   assert.equal(reloads, 1);
 
-  await slashCommand(ui, "pair");
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 添加 Relay 节点/);
+  await key(ui, "\t");
   assert.match(ui.lastFrame() ?? "", /\[QR\]/);
   assert.match(ui.lastFrame() ?? "", /https:\/\/relay\.example\.com\/d\//);
   await slashCommand(ui, "pair");
@@ -715,6 +754,38 @@ test("斜杠命令：添加 Relay、用新地址扫码、在控制台查看日�
   await slashCommand(ui, "config");
   assert.match(ui.lastFrame() ?? "", /重置 token/);
   assert.ok(ui.frames.every((frame) => !frame.includes(secret)));
+});
+
+test("配置页：Relay 检查失败可回车重新填写，Esc 取消进行中的请求并回到原菜单项", async () => {
+  let attempts = 0;
+  let pending: AbortSignal | undefined;
+  const { deps } = fakeDeps({
+    relay: async (args, out, signal) => {
+      assert.equal(args[0], "add");
+      if (++attempts === 1) { out("检查失败"); return 1; }
+      pending = signal;
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      out("过期结果");
+      return 0;
+    },
+  });
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => {}} />);
+  await settle();
+  await key(ui, "\x1b[B");
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await key(ui, "\r");
+    await key(ui, "https://relay.example.com");
+    await key(ui, "\r");
+    await key(ui, "x".repeat(40));
+    await key(ui, "\r");
+    assert.equal(attempts, attempt);
+    if (attempt === 1) assert.match(ui.lastFrame() ?? "", /检查失败[\s\S]*Enter 重试/);
+  }
+  assert.match(ui.lastFrame() ?? "", /处理中/);
+  await key(ui, "\x1b");
+  assert.equal(pending?.aborted, true);
+  assert.match(ui.lastFrame() ?? "", /❯ 添加 Relay 节点/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /过期结果/);
 });
 
 test("Relay 检查失败时显示错误，可在控制台重试，离开后中止检查", async (t) => {

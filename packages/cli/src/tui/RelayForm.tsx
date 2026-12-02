@@ -37,7 +37,7 @@ export function RelayForm({ width, save, active = true }: { width: number; activ
 
   return (
     <Box flexDirection="column" paddingX={1}>
-      <Text bold>/relay add</Text>
+      <Text bold>添加 Relay 节点</Text>
       {address === undefined ? (
         <Text color={theme.muted}>请输入你信任的 Relay 地址。已有同一地址时会更新密钥。</Text>
       ) : (

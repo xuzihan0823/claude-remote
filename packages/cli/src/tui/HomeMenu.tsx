@@ -10,8 +10,8 @@ import { theme } from "./theme.js";
 
 const menu = [
   { id: "chat", key: "1", title: "进入聊天接管", description: "向任意会话发消息，实时查看回复与工具调用", short: "实时聊天、工具调用与审批" },
-  { id: "settings", key: "2", title: "配置设置", description: "管理 daemon 和 Relay 节点" },
-  { id: "pair", key: "p", title: "手机配对", description: "查看二维码、地址和令牌，或接入 Tailscale" },
+  { id: "settings", key: "2", title: "配置设置", description: "配置 Tailscale、Relay 节点和 daemon" },
+  { id: "pair", key: "p", title: "手机配对", description: "查看二维码、地址和令牌" },
   { id: "doctor", key: "3", title: "检测", description: "检查本机连接、Claude CLI 与 Relay" },
   { id: "restart", key: "4", title: "重启", description: "原地重启本机 daemon" },
   { id: "quit", key: "5", title: "退出", description: "关闭控制台" },

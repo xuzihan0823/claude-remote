@@ -60,12 +60,20 @@ export function SettingsView({ tab, relayAction, selectTab, finish, refresh, ...
   );
 }
 
-function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab, flash, finish, refresh, popover }: SettingsControls & {
+const connectionActions = [
+  { action: "tailscale", label: "一键配置 Tailscale", hint: "为本机创建或复用 Tailscale 私有 HTTPS 地址" },
+  { action: "relay", label: "添加 Relay 节点", hint: "输入 Relay 地址和密钥，检查连接并保存" },
+] as const;
+const resetToken = { action: "token", label: "重置 token", hint: "生成新的访问凭据" } as const;
+
+function ConfigTab(props: SettingsControls & {
   finish: (exit: TuiExit) => void;
   refresh: () => void;
 }): React.JSX.Element {
+  const { deps, snap, width, rows, active, close, commands, switchTab, flash, finish, refresh, popover } = props;
   const [values, setValues] = useState(deps.config.read);
   const [index, setIndex] = useState(0);
+  const [connection, setConnection] = useState<(typeof connectionActions)[number]["action"]>();
   const [editing, setEditing] = useState<string>();
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -76,7 +84,15 @@ function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab
     return () => { mounted.current = false; applying.current?.abort(); };
   }, []);
   const time = useClock(busy, 80);
-  const entry = values[index];
+  const items = [...connectionActions, ...values, resetToken];
+  const selected = items[index]!;
+  const entry = "field" in selected ? selected : undefined;
+  const back = (): void => setConnection(undefined);
+  const tailscaleReady = useCallback(() => {
+    setConnection(undefined);
+    refresh();
+    flash("已接入 Tailscale · Tab 查看手机配对");
+  }, [flash, refresh]);
 
   const apply = async (message: string, reloadTo?: SettingsTab): Promise<void> => {
     setValues(deps.config.read());
@@ -137,24 +153,29 @@ function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab
     else if (key.tab || key.rightArrow) switchTab(1);
     else if (key.leftArrow) switchTab(-1);
     else if (key.upArrow || input === "k") setIndex((i) => Math.max(0, i - 1));
-    else if (key.downArrow || input === "j") setIndex((i) => Math.min(values.length, i + 1));
-    else if (key.return) {
-      if (!entry) setConfirm(true);
-      else if (entry.field.hosting) save(entry, (entry.value ?? entry.field.fallback) === "on" ? "off" : "on");
-      else setEditing(entry.value ?? "");
+    else if (key.downArrow || input === "j") setIndex((i) => Math.min(items.length - 1, i + 1));
+    else if (key.return && !key.ctrl && !key.meta && key.eventType !== "repeat") {
+      if ("action" in selected) {
+        if (selected.action === "token") setConfirm(true);
+        else setConnection(selected.action);
+      } else if (selected.field.hosting) save(selected, (selected.value ?? selected.field.fallback) === "on" ? "off" : "on");
+      else setEditing(selected.value ?? "");
     } else if (input === "d" && entry?.value !== undefined) save(entry, "");
-  }, { isActive: active });
+  }, { isActive: active && connection === undefined });
+  if (connection === "tailscale") return <TailscaleSetup {...props} close={back} complete={tailscaleReady} />;
+  if (connection === "relay") return <RelayTab {...props} close={back} initialAction="add" addOnly />;
   const maxRows = Math.max(1, rows - (popover ? 14 : 7));
   const start = Math.max(0, index - maxRows + 1);
   const labelWidth = Math.min(22, Math.floor(width * 0.45));
   return (
     <Box flexDirection="column">
-      {[...values, undefined].slice(start, start + maxRows).map((item, i) => {
+      {items.slice(start, start + maxRows).map((row, i) => {
         const current = i + start === index;
+        const item = "field" in row ? row : undefined;
         return (
-          <Selection key={item?.field.key ?? "token"} active={current}>
+          <Selection key={"action" in row ? row.action : row.field.key} active={current}>
             <Box>
-              <Text color={current ? theme.highlight : theme.text}>{fit(item?.field.label ?? "重置 token", labelWidth)}</Text>
+              <Text color={current ? theme.highlight : theme.text} wrap="truncate-end">{"action" in row ? row.label : fit(row.field.label, labelWidth)}</Text>
               {item && (current && editing !== undefined
                 ? <Box height={1} overflow="hidden" minWidth={0}>
                     <TextInput value={editing} focus={active} onChange={setEditing}
@@ -170,10 +191,11 @@ function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab
       <Hint>relay  {snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
       <Text color={confirm ? theme.warning : theme.muted} wrap="truncate-end">
         {confirm ? "旧 token 会失效，手机需重新扫码。按 y 确认，其他键取消"
-          : noticeLine(entry?.field.hint ?? "生成新的访问凭据", width)}
+          : noticeLine("action" in selected ? selected.hint : selected.field.hint, width)}
       </Text>
       {busy ? <Text color={theme.accent}>{spinnerAt(time)} 重启中…</Text>
-        : <Hint>{editing === undefined ? "↑↓ 选择 · Enter 修改 · d 恢复默认 · Tab 切换 · Esc 返回" : "Enter 保存 · Esc 取消"}</Hint>}
+        : <Hint>{editing !== undefined ? "Enter 保存 · Esc 取消"
+          : entry ? "↑↓ 选择 · Enter 修改 · d 恢复默认 · Tab 切换 · Esc 返回" : "↑↓ 选择 · Enter 打开 · Tab 切换 · Esc 返回"}</Hint>}
     </Box>
   );
 }
@@ -233,13 +255,13 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, switchTab,
     else if (key.leftArrow) switchTab(-1);
     else if (key.pageUp) setOffset(Math.max(0, start - height));
     else if (key.pageDown) setOffset(Math.min(maxStart, start + height));
-    else if (input === "t" && error && !key.ctrl && !key.meta && key.eventType !== "repeat") setAttempt((value) => value + 1);
+    else if ((key.return || input === "t") && error && !key.ctrl && !key.meta && key.eventType !== "repeat") setAttempt((value) => value + 1);
   }, { isActive: active });
   return (
     <Box flexDirection="column">
       <Text color={error ? theme.warning : theme.accent}>{error ? "接入 Tailscale" : "正在接入 Tailscale…"}</Text>
       <Text>{lines.slice(start, start + height).join("\n")}</Text>
-      <Hint>{error ? "t 重试 · Esc 返回配对" : "Esc 取消"}{maxStart > 0 && " · PgUp/PgDn 翻页"}</Hint>
+      <Hint>{error ? "Enter 重试 · Esc 返回" : "Esc 取消"}{maxStart > 0 && " · PgUp/PgDn 翻页"}</Hint>
     </Box>
   );
 }
@@ -309,9 +331,10 @@ function PairInfoView({ deps, width, rows, active, close, commands, switchTab, p
   );
 }
 
-function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab, refresh, popover, initialAction }: SettingsControls & {
+function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab, refresh, popover, initialAction, addOnly = false }: SettingsControls & {
   initialAction: RelayAction | undefined;
   refresh: () => void;
+  addOnly?: boolean;
 }): React.JSX.Element {
   const [form, setForm] = useState(initialAction === "add");
   const [confirm, setConfirm] = useState<string>();
@@ -320,7 +343,7 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
   const [offset, setOffset] = useState<number | undefined>();
   const request = useRef<AbortController | undefined>(undefined);
   const time = useClock(output?.code === undefined && output !== undefined, 80);
-  const entries = snap?.relayFile?.relays ?? [];
+  const entries = addOnly ? [] : snap?.relayFile?.relays ?? [];
   const selected = Math.min(index, Math.max(0, entries.length - 1));
   const run = (action: RelayAction, ...args: string[]): void => {
     if (request.current !== undefined) return;
@@ -361,7 +384,7 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
       return;
     }
     if (key.escape) {
-      if (form) setForm(false);
+      if (form && !addOnly) setForm(false);
       else close();
       return;
     }
@@ -370,10 +393,15 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
     else if (key.tab || key.rightArrow) switchTab(1);
     else if (key.leftArrow) switchTab(-1);
     else if (input === "q") close();
-    else if (key.upArrow || input === "k") setIndex(Math.max(0, selected - 1));
-    else if (key.downArrow || input === "j") setIndex(Math.min(entries.length - 1, selected + 1));
     else if (key.pageUp) setOffset(Math.max(0, start - height));
     else if (key.pageDown) setOffset(start + height >= end ? undefined : start + height);
+    else if (addOnly) {
+      if (key.return && key.eventType !== "repeat" && request.current === undefined && output?.code !== undefined) {
+        if (output.code === 0) close();
+        else setForm(true);
+      }
+    } else if (key.upArrow || input === "k") setIndex(Math.max(0, selected - 1));
+    else if (key.downArrow || input === "j") setIndex(Math.min(entries.length - 1, selected + 1));
     else if (request.current === undefined) {
       if (input === "a") setForm(true);
       else if (input === "g" || key.return) run("status");
@@ -384,6 +412,7 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
   if (form) return <RelayForm width={width} active={active} save={(url, secret) => run("add", url, secret)} />;
   return (
     <Box flexDirection="column">
+      {addOnly && <Text bold>添加 Relay 节点</Text>}
       {entries.slice(first, first + capacity).map((entry, i) => {
         const state = snap?.connect?.relays.find((relay) => relay.base === entry.base && entry.base !== undefined)?.state;
         return (
@@ -400,7 +429,8 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
         ))}
         {output.code === undefined && <Text color={theme.accent}>{spinnerAt(time)} 处理中…</Text>}
       </>}
-      {confirm !== undefined ? <Text color={theme.warning} wrap="truncate-end">移除 {plainText(confirm)}？按 y 确认</Text>
+      {addOnly ? <Hint>{output?.code === undefined ? "Esc 返回配置" : output.code === 0 ? "Enter 返回配置" : "Enter 重试 · Esc 返回配置"}</Hint>
+        : confirm !== undefined ? <Text color={theme.warning} wrap="truncate-end">移除 {plainText(confirm)}？按 y 确认</Text>
         : <Hint>a 添加 · e 启用/停用 · d 移除 · g 诊断 · Tab 切换 · Esc 返回</Hint>}
     </Box>
   );

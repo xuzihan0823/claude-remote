@@ -56,7 +56,7 @@ export const HELP = `cr — Claude Remote 控制台
   cr open <id>          在当前终端 claude --resume 接着聊
   cr uninstall          移除 launchd 服务（不删数据）
 
-进入控制台后按 /，可使用 /relay add、/pair、/logs、/config 等命令。
+在控制台首页选择「配置设置」可接入 Tailscale 或添加 Relay 节点。按 / 打开命令菜单。
 `;
 
 function touch(file: string): void {

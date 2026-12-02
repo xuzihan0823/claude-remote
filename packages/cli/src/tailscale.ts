@@ -107,7 +107,7 @@ export async function configureTailscaleServe(ctx: Context, onLine?: (line: stri
     if (!(await api.health(signal)).ok) throw new Error("unexpected health response");
   } catch {
     signal?.throwIfAborted();
-    throw new Error("Serve 连不到本机 daemon。请保持 cr 运行。如果此前绑定了 Tailscale IP，请用 cr config set host 127.0.0.1，生效后再试。");
+    throw new Error("Serve 连不到本机 daemon。请保持 cr 运行。如果此前绑定了 Tailscale IP，请在「配置设置」将监听地址改为 127.0.0.1，生效后重试。");
   }
 
   const env = { ...process.env, TAILSCALE_BE_CLI: "1" };

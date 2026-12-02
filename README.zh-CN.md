@@ -143,7 +143,7 @@ cr 命令行 (packages/cli)：全屏 TUI 控制台 · 启停 · 配对 · Relay 
 
 **打通网络**
 
-Mac 和 iPhone 连上同一个 Tailscale 网络后，在 `cr` 首页按 `p`，再按 `t` 接入 Tailscale。部署了自建 Relay 时，可用 `/relay add` 添加地址和密钥。
+在 `cr` 首页打开「配置设置」。Mac 和 iPhone 连上同一个 Tailscale 网络后，选择「一键配置 Tailscale」。已有自建 Relay 时，选择「添加 Relay 节点」，按提示输入地址和密钥。
 
 </td>
 
@@ -201,9 +201,9 @@ cr --version
    - 若目标主机为 macOS，询问我是否希望开机自启并在后台常驻；如果我同意，执行 `cr config set autostart on`（否则保持默认随 `cr` 启停）。若目标主机为 Linux（无 `launchd`），提醒我在 `tmux`/`screen` 中保持 `cr` 运行，或使用 `cr up` 前台托管 daemon。
 
 4. 询问我选择哪种手机连接方式，然后按对应分支配置（不要替我默认选择）：
-   - 选项 A（Tailscale Serve，无需额外服务器）：先检查目标主机 `tailscale status`，并让我把目标主机和 iPhone 连上同一个 Tailscale 网络。保持 daemon 运行，在 `cr` 首页按 `p`、再按 `t` 接入。通过脚本或 SSH 操作时也可运行 `cr pair --tailscale`。若提示需要浏览器授权开启 HTTPS Serve，停下来让我点链接授权后再继续。
+   - 选项 A（Tailscale Serve，无需额外服务器）：让我把目标主机和 iPhone 连上同一个 Tailscale 网络，在 `cr` 首页选择「配置设置 → 一键配置 Tailscale」。若需要浏览器授权，显示链接，等我授权后继续。
    - 选项 B（仅同一 Wi-Fi 局域网直连，主要适用于本机）：执行 `cr config set host 0.0.0.0`，按提示重启或重开 daemon 后运行 `cr pair`。
-   - 选项 C（自建公网 Relay）：指导我（或经我授权后通过 SSH）在公网 Linux 服务器运行 `curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash`（并放行安全组 443/80 端口），取得输出的那条 `cr relay add <地址> <密钥>` 在目标主机上执行，再运行 `cr pair`。
+   - 选项 C（自建公网 Relay）：指导我（或经我授权后通过 SSH）在公网 Linux 服务器运行 `curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash`（并放行安全组 443/80 端口）。在目标主机的「配置设置 → 添加 Relay 节点」分别输入部署得到的地址和密钥，再从首页「手机配对」扫码。
 ```
 
 <div align="center">
@@ -218,7 +218,7 @@ cr --version
 
 ## `cr` 控制台与常用命令
 
-运行 `cr` 进入全屏控制台。按 `/` 打开命令菜单，输入命令名后按 Enter。按 `?` 可查看快捷键。
+运行 `cr` 进入全屏控制台。首页选择「配置设置」，即可用方向键和回车接入 Tailscale 或添加 Relay 节点。按 `/` 可打开命令菜单，按 `?` 可查看快捷键。
 
 | 控制台命令 | 用途 |
 |---|---|
