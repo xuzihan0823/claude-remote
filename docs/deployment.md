@@ -74,7 +74,7 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 
 ## 第四步：扫码配对
 
-如果第二步已扫码，可以直接开始使用。需要再次配对时，在 `cr` 首页按 `p` 打开配对页，也可以在主机终端运行下面的命令。
+如果第二步已扫码，可以直接开始使用。需要再次配对时，在 `cr` 首页选中「3 手机配对」并按回车，也可以在主机终端运行下面的命令。
 
 ```sh
 cr pair

@@ -42,7 +42,7 @@ The host needs macOS or Linux, **Node.js 22.13.0 or later**, and an installed an
    - **Same Wi-Fi:** Select **监听地址** (listen address), enter `0.0.0.0`, and save.
    - **Self-hosted Relay:** Select **添加 Relay 节点** (Add Relay). Enter the URL and secret supplied by your Relay server. The console masks the secret and shows the connection result. [Deploy a Relay](deploy/relay/README.md)
 3. Download the [latest iPhone `.ipa`](https://github.com/xuzihan0823/claude-remote/releases/latest). Sign it with your own signing setup before sideloading it.
-4. Press Tab from Settings, or `p` from the home screen, to open phone pairing. Scan the QR code with your iPhone, or enter one of the displayed addresses and the token in the app.
+4. Select **3 手机配对** (Phone pairing) on the home screen and press Enter. You can also open pairing with Tab from Settings. Scan the QR code with your iPhone, or enter one of the displayed addresses and the token in the app.
 
 ### Update an npm installation
 
@@ -102,14 +102,14 @@ The daemon exposes HTTP APIs, WebSocket, and local pairing endpoints. The root U
 
 ## CLI reference
 
-Run `cr` for the full-screen console. Open Settings from the home screen to configure Tailscale or add a Relay. Press `/` to open the command menu or `?` for keyboard shortcuts.
+Run `cr` for the full-screen console. Use the arrows or a number to highlight a home menu item, then press Enter. Open **2 配置设置** to configure Tailscale or add a Relay. **7 更多操作** opens the menu for approvals, daemon controls and help.
 
 | Console command | What it does |
 | --- | --- |
 | `/relay add` | Add a self-hosted Relay or update its secret. The console reports the connection result. |
 | `/relay status` | Show Relay connections and phone addresses. |
 | `/relay on` / `/relay off` | Enable or disable Relay while keeping its settings. |
-| `/pair` | View the QR code, addresses, and token. Press `t` to add Tailscale Serve. |
+| `/pair` | View the QR code, addresses, and token. Select **接入 Tailscale** to configure Tailscale Serve. |
 | `/logs` | Follow recent daemon logs. The view refreshes every second. |
 | `/config` | View or change daemon settings. |
 | `/search` | Search sessions. Press Tab to switch between title and path search and full-text search. |

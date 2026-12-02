@@ -244,7 +244,7 @@ export async function restartForRelay(ctx: Context, signal?: AbortSignal): Promi
     return (await waitHealthy(ctx, undefined, signal)) ? { kind: "restarted" } : { kind: "unhealthy" };
   }
   if (!(await probeHealth(ctx.env.baseUrl, signal))) return { kind: "skipped", note: "已保存。daemon 没在运行：下次启动（打开 cr）时生效" };
-  return { kind: "skipped", note: "已保存。daemon 不归 launchd 托管（随 cr 运行或手动启动）：在 cr 里按 r 重启，或重启 daemon 后生效" };
+  return { kind: "skipped", note: "已保存，重启 daemon 后生效。若 daemon 随 cr 运行，请在该控制台首页选择「5 重启」并按回车。" };
 }
 
 export function runContextRelay(

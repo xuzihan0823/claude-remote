@@ -227,7 +227,7 @@ export function App({ deps, onExit, initialView = "home" }: {
     setBusy(`${label}中`);
     try {
       const ready = await deps.control[operation](controller.signal);
-      if (!controller.signal.aborted) flash(ready === false ? `${label}后未检测到 daemon · /logs 查看日志` : `daemon 已${label}`);
+      if (!controller.signal.aborted) flash(ready === false ? `${label}后未检测到 daemon · 检测 → 查看日志` : `daemon 已${label}`);
     } catch (error) {
       if (!controller.signal.aborted) flash(`${label}失败：${errorText(error)}`);
     } finally {
@@ -245,25 +245,27 @@ export function App({ deps, onExit, initialView = "home" }: {
   const openRelay = (extra?: RelayAction): void => go({ view: "relay",
     ...(extra === undefined ? {} : { extra }), revision: (route.revision ?? 0) + 1 });
   const commands: SlashCommand[] = [
+    { name: "approvals", label: `查看待审批${pending.length ? `（${pending.length}）` : ""}`, run: openApprovals },
+    { name: "help", label: "使用帮助", run: () => goFromHere({ view: "help" }) },
+    { name: "up", label: "启动 daemon", run: () => { go(home); void control("up"); } },
+    { name: "down", label: "停止 daemon", run: () => { go(home); void control("down"); } },
+    { name: "refresh", label: "刷新状态", run: refresh },
     { name: "home", label: "返回首页", run: () => { returnTo.current = home; go(home); } },
     { name: "chat", label: "进入聊天接管", run: () => { if (route.view !== "chat") go({ view: "chat" }); } },
-    { name: "settings", label: "Daemon 配置", run: () => go({ view: "settings" }) },
+    { name: "settings", aliases: ["config"], label: "Daemon 配置", run: () => go({ view: "settings" }) },
     { name: "pair", label: "手机配对", run: () => go({ view: "pair", revision: (route.revision ?? 0) + 1 }) },
     { name: "relay", label: "管理 Relay 节点", run: () => openRelay() },
     { name: "check", label: "检测本机与 Relay", run: () => goFromHere({ view: "doctor", revision: (route.revision ?? 0) + 1 }) },
     { name: "logs", label: "查看 daemon 日志", run: () => goFromHere({ view: "logs" }) },
-    { name: "approvals", label: "查看待审批", run: openApprovals },
     { name: "restart", label: "重启 daemon", run: restart },
     { name: "abort", label: "中止当前轮次", run: () => { if (chat.current) chat.current.abort(); else flash("请先打开会话"); } },
     { name: "resume", label: "在本地终端接管", run: () => { if (chat.current) chat.current.resume(); else flash("请先打开会话"); } },
-    { name: "help", label: "查看快捷键", run: () => goFromHere({ view: "help" }) },
     { name: "quit", label: "退出控制台", run: () => finish({ kind: "quit" }) },
     { name: "search", label: "筛选会话", run: () => { if (chat.current) chat.current.search(); else go({ view: "chat", extra: "search" }); } },
     { name: "relay status", label: "诊断 Relay 节点", run: () => openRelay("status") },
     { name: "relay add", label: "添加 Relay 节点", run: () => openRelay("add") },
     { name: "relay on", label: "启用 Relay", run: () => openRelay("on") },
     { name: "relay off", label: "停用 Relay", run: () => openRelay("off") },
-    { name: "config", label: "Daemon 配置", run: () => go({ view: "settings" }) },
   ];
   const register = useCallback((actions: ChatActions) => {
     chat.current = actions;
@@ -280,21 +282,11 @@ export function App({ deps, onExit, initialView = "home" }: {
   const homeAction = (choice: HomeAction): void => {
     if (choice === "quit") finish({ kind: "quit" });
     else if (choice === "restart") restart();
+    else if (choice === "actions") openPalette();
     else { returnTo.current = home; go({ view: choice }); }
   };
-  const homeShortcuts = (input: string): void => {
-    if (input === "/" || input === ":") openPalette();
-    else if (input === "a") openApprovals();
-    else if (input === "?") goFromHere({ view: "help" });
-    else if (input === "q") finish({ kind: "quit" });
-    else if (input === "r") restart();
-    else if (input === "s") void control(snap?.reachable ? "down" : "up");
-    else if (input === "c") go({ view: "settings" });
-    else if (input === "l") goFromHere({ view: "logs" });
-    else if (input === "g") refresh();
-  };
   const homeLogoRows = columns >= 88 ? 3 : columns >= 52 ? 7 : 1;
-  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 13 : 15)));
+  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 8 : 15)));
   const popover = paletteOpen ? <SlashPopover commands={commands} maxItems={maxItems}
     width={route.view === "chat" && columns >= CHAT_SPLIT_AT && snap?.sessions.length ? width - CHAT_SIDEBAR - 3 : width}
     close={() => setPaletteOpen(false)} /> : undefined;
@@ -310,7 +302,7 @@ export function App({ deps, onExit, initialView = "home" }: {
     <Box flexDirection="column" width={columns}>
       {route.view === "home" ?
         <HomeMenu snap={snap} connected={connected} pending={pending.length} columns={columns} rows={screenRows} busy={busy}
-          active={active} popover={popover} act={homeAction} shortcuts={homeShortcuts} />
+          active={active} popover={popover} act={homeAction} />
         : <Box flexDirection="column" paddingX={2} width={columns}>
             {route.view === "chat" && <ChatView {...viewProps} deps={deps} snap={snap} columns={columns} statuses={statuses} pending={pending}
               {...(route.extra === "search" || route.extra === "compose" ? { initialFocus: route.extra } : {})}

@@ -6,6 +6,7 @@ import wrapAnsi from "wrap-ansi";
 import { displayWidth, fit } from "../format.js";
 import { snapshotRelayLine } from "../relay.js";
 import type { TuiExit } from "./App.js";
+import { ActionBar, type MenuAction } from "./ActionBar.js";
 import type { ConfigValue, DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
 import { RelayForm } from "./RelayForm.js";
 import { theme } from "./theme.js";
@@ -84,8 +85,12 @@ function ConfigTab(props: SettingsControls & {
     return () => { mounted.current = false; applying.current?.abort(); };
   }, []);
   const time = useClock(busy, 80);
-  const items = [...connectionActions, ...values, resetToken];
-  const selected = items[index]!;
+  const fields = values.flatMap((value) => [value, ...(value.value === undefined ? [] : [
+    { action: "default" as const, label: `恢复${value.field.label}默认值`, hint: `默认值为 ${value.field.fallback}`, value },
+  ])]);
+  const items = [...connectionActions, ...fields, resetToken, { action: "back" as const, label: "返回首页", hint: "返回控制台首页" }];
+  const selectedIndex = Math.min(index, items.length - 1);
+  const selected = items[selectedIndex]!;
   const entry = "field" in selected ? selected : undefined;
   const back = (): void => setConnection(undefined);
   const tailscaleReady = useCallback(() => {
@@ -109,7 +114,7 @@ function ConfigTab(props: SettingsControls & {
       const ready = await restart(controller.signal);
       if (controller.signal.aborted) return;
       if (reloadTo) finish({ kind: "reload", then: reloadTo });
-      else flash(ready ? `${message}，daemon 已重启` : `${message}，重启后未检测到 daemon · /logs 查看日志`);
+      else flash(ready ? `${message}，daemon 已重启` : `${message}，重启后未检测到 daemon · 检测 → 查看日志`);
     } catch (error) {
       if (!controller.signal.aborted) flash(`${message}，重启失败：${errorText(error)}`);
     } finally {
@@ -135,45 +140,55 @@ function ConfigTab(props: SettingsControls & {
 
   useInput((input, key) => {
     if (applying.current) return;
-    if (confirm) {
-      setConfirm(false);
-      if (input !== "y" || key.ctrl || key.meta || key.eventType === "repeat") { flash("已取消"); return; }
-      try {
-        deps.config.rotateToken();
-        void apply("已生成新 token", "pair");
-      } catch (error) { flash(errorText(error)); }
-      return;
-    }
+    if (confirm) { if (key.escape) setConfirm(false); return; }
     if (editing !== undefined) {
       if (key.escape) setEditing(undefined);
       return;
     }
-    if (key.escape || input === "q") close();
-    else if (input === "/" || (key.shift && key.tab)) commands();
-    else if (key.tab || key.rightArrow) switchTab(1);
+    if (key.escape) close();
+    else if (input === "/") commands();
+    else if (key.tab) switchTab(key.shift ? -1 : 1);
+    else if (key.rightArrow) switchTab(1);
     else if (key.leftArrow) switchTab(-1);
-    else if (key.upArrow || input === "k") setIndex((i) => Math.max(0, i - 1));
-    else if (key.downArrow || input === "j") setIndex((i) => Math.min(items.length - 1, i + 1));
+    else if (key.upArrow) setIndex(Math.max(0, selectedIndex - 1));
+    else if (key.downArrow) setIndex(Math.min(items.length - 1, selectedIndex + 1));
     else if (key.return && !key.ctrl && !key.meta && key.eventType !== "repeat") {
       if ("action" in selected) {
         if (selected.action === "token") setConfirm(true);
+        else if (selected.action === "back") close();
+        else if (selected.action === "default") { setIndex(selectedIndex - 1); save(selected.value, ""); }
         else setConnection(selected.action);
       } else if (selected.field.hosting) save(selected, (selected.value ?? selected.field.fallback) === "on" ? "off" : "on");
       else setEditing(selected.value ?? "");
-    } else if (input === "d" && entry?.value !== undefined) save(entry, "");
+    }
   }, { isActive: active && connection === undefined });
   if (connection === "tailscale") return <TailscaleSetup {...props} close={back} complete={tailscaleReady} />;
   if (connection === "relay") return <RelayTab {...props} close={back} initialAction="add" addOnly />;
+  if (confirm) return (
+    <Box flexDirection="column">
+      <Text bold color={theme.warning}>重置 token</Text>
+      <Text>旧令牌会失效，已配对的手机需要重新扫码。</Text>
+      <ActionBar width={width} active={active} actions={[
+        { label: "取消", run: () => setConfirm(false) },
+        { label: "确认重置", run: () => {
+          setConfirm(false);
+          try { deps.config.rotateToken(); void apply("已生成新 token", "pair"); }
+          catch (error) { flash(errorText(error)); }
+        } },
+      ]} />
+      <Hint>方向键选择 · Enter 确认</Hint>
+    </Box>
+  );
   const maxRows = Math.max(1, rows - (popover ? 14 : 7));
-  const start = Math.max(0, index - maxRows + 1);
+  const start = Math.max(0, selectedIndex - maxRows + 1);
   const labelWidth = Math.min(22, Math.floor(width * 0.45));
   return (
     <Box flexDirection="column">
       {items.slice(start, start + maxRows).map((row, i) => {
-        const current = i + start === index;
+        const current = i + start === selectedIndex;
         const item = "field" in row ? row : undefined;
         return (
-          <Selection key={"action" in row ? row.action : row.field.key} active={current}>
+          <Selection key={"action" in row ? row.label : row.field.key} active={current}>
             <Box>
               <Text color={current ? theme.highlight : theme.text} wrap="truncate-end">{"action" in row ? row.label : fit(row.field.label, labelWidth)}</Text>
               {item && (current && editing !== undefined
@@ -189,13 +204,12 @@ function ConfigTab(props: SettingsControls & {
         );
       })}
       <Hint>relay  {snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
-      <Text color={confirm ? theme.warning : theme.muted} wrap="truncate-end">
-        {confirm ? "旧 token 会失效，手机需重新扫码。按 y 确认，其他键取消"
-          : noticeLine("action" in selected ? selected.hint : selected.field.hint, width)}
+      <Text color={theme.muted} wrap="truncate-end">
+        {noticeLine("action" in selected ? selected.hint : selected.field.hint, width)}
       </Text>
       {busy ? <Text color={theme.accent}>{spinnerAt(time)} 重启中…</Text>
         : <Hint>{editing !== undefined ? "Enter 保存 · Esc 取消"
-          : entry ? "↑↓ 选择 · Enter 修改 · d 恢复默认 · Tab 切换 · Esc 返回" : "↑↓ 选择 · Enter 打开 · Tab 切换 · Esc 返回"}</Hint>}
+          : entry ? "↑↓ 选择 · Enter 修改 · Tab 切换 · Esc 返回" : "↑↓ 选择 · Enter 打开 · Tab 切换 · Esc 返回"}</Hint>}
     </Box>
   );
 }
@@ -243,25 +257,29 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, switchTab,
     return () => controller.abort();
   }, [attempt, deps, complete]);
 
-  const height = Math.max(1, rows - (popover ? 14 : 4));
+  const height = Math.max(1, rows - (popover ? 15 : 5));
   const body = [error, ...output].filter(Boolean).join("\n") || "首次启用时，请在浏览器打开 Tailscale 提供的授权链接。";
   const lines = wrapAnsi(body, width, { hard: true, trim: false }).split("\n");
   const maxStart = Math.max(0, lines.length - height);
   const start = Math.min(offset, maxStart);
   useInput((input, key) => {
-    if (key.escape || input === "q") close();
-    else if (input === "/" || (key.shift && key.tab)) commands();
-    else if (key.tab || key.rightArrow) switchTab(1);
-    else if (key.leftArrow) switchTab(-1);
+    if (key.escape) close();
+    else if (input === "/") commands();
+    else if (key.tab) switchTab(key.shift ? -1 : 1);
     else if (key.pageUp) setOffset(Math.max(0, start - height));
     else if (key.pageDown) setOffset(Math.min(maxStart, start + height));
-    else if ((key.return || input === "t") && error && !key.ctrl && !key.meta && key.eventType !== "repeat") setAttempt((value) => value + 1);
   }, { isActive: active });
   return (
     <Box flexDirection="column">
       <Text color={error ? theme.warning : theme.accent}>{error ? "接入 Tailscale" : "正在接入 Tailscale…"}</Text>
       <Text>{lines.slice(start, start + height).join("\n")}</Text>
-      <Hint>{error ? "Enter 重试 · Esc 返回" : "Esc 取消"}{maxStart > 0 && " · PgUp/PgDn 翻页"}</Hint>
+      <ActionBar key={error ? "retry" : "waiting"} active={active} width={width} actions={[
+        ...(error ? [{ label: "重试", run: () => setAttempt((value) => value + 1) }] : []),
+        { label: error ? "返回" : "取消接入", run: close },
+        ...(maxStart ? [{ label: "上一页", run: () => setOffset(Math.max(0, start - height)) },
+          { label: "下一页", run: () => setOffset(Math.min(maxStart, start + height)) }] : []),
+      ]} />
+      <Hint>←→ 选择 · Enter 确认 · Tab 切换</Hint>
     </Box>
   );
 }
@@ -287,7 +305,7 @@ function PairInfoView({ deps, width, rows, active, close, commands, switchTab, p
   const details = state?.details;
   const qr = details?.qr?.trimEnd();
   const qrLines = qr?.split("\n") ?? [];
-  const height = Math.max(1, rows - (popover ? 14 : 4));
+  const height = Math.max(1, rows - (popover ? 15 : 5));
   const manual = details ? ["令牌（Token）", plainText(details.token), "地址", ...details.bases.map(plainText)].join("\n") : "";
   const lines = wrapAnsi(manual, width, { hard: true, trim: false }).split("\n");
   const qrFits = qrLines.length > 0 && qrLines.length <= height && qrLines.every((line) => displayWidth(plainText(line)) <= width);
@@ -302,13 +320,9 @@ function PairInfoView({ deps, width, rows, active, close, commands, switchTab, p
   else if (!qr) pairingHint = "二维码生成失败，可用地址和令牌配对";
   else if (!qrFits) pairingHint = "可手动配对，放大终端可扫码";
   useInput((input, key) => {
-    if (key.escape || input === "q") close();
-    else if (input === "/" || (key.shift && key.tab)) commands();
-    else if (key.tab || key.rightArrow) switchTab(1);
-    else if (key.leftArrow) switchTab(-1);
-    else if (input === "t" && !key.ctrl && !key.meta && key.eventType !== "repeat") configure();
-    else if (input === "r") setCycle((value) => value + 1);
-    else if (input === "m" && canToggle) setQrOnly((value) => !value);
+    if (key.escape) close();
+    else if (input === "/") commands();
+    else if (key.tab) switchTab(key.shift ? -1 : 1);
     else if (key.pageUp) setOffset(Math.max(0, start - height));
     else if (key.pageDown) setOffset(Math.min(maxStart, start + height));
   }, { isActive: active });
@@ -321,12 +335,15 @@ function PairInfoView({ deps, width, rows, active, close, commands, switchTab, p
               {!showQrOnly && <Text>{lines.slice(start, start + height).join("\n")}</Text>}
               <Hint>{pairingHint}</Hint>
             </>}
-      <Hint>
-        {"t 接入 Tailscale · "}
-        {canToggle && (showQrOnly ? "m 地址和令牌 · " : "m 二维码 · ")}
-        {maxStart > 0 && !showQrOnly && "PgUp/PgDn 翻页 · "}
-        r 刷新 · Tab 切换 · / 命令 · Esc 返回
-      </Hint>
+      <ActionBar width={width} active={active} actions={[
+        { label: "刷新", run: () => setCycle((value) => value + 1) },
+        ...(canToggle ? [{ id: "display", label: showQrOnly ? "查看地址和令牌" : "查看二维码", run: () => setQrOnly((value) => !value) }] : []),
+        { label: "接入 Tailscale", run: configure },
+        { label: "返回", run: close },
+        ...(maxStart && !showQrOnly ? [{ label: "上一页", run: () => setOffset(Math.max(0, start - height)) },
+          { label: "下一页", run: () => setOffset(Math.min(maxStart, start + height)) }] : []),
+      ]} />
+      <Hint>←→ 选择 · Enter 确认 · Tab 切换</Hint>
     </Box>
   );
 }
@@ -344,7 +361,6 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
   const request = useRef<AbortController | undefined>(undefined);
   const time = useClock(output?.code === undefined && output !== undefined, 80);
   const entries = addOnly ? [] : snap?.relayFile?.relays ?? [];
-  const selected = Math.min(index, Math.max(0, entries.length - 1));
   const run = (action: RelayAction, ...args: string[]): void => {
     if (request.current !== undefined) return;
     const controller = new AbortController();
@@ -372,66 +388,79 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, switchTab,
     return () => { request.current?.abort(); request.current = undefined; };
   }, [deps, initialAction]);
 
-  const capacity = Math.max(1, Math.min(entries.length, Math.floor((rows - 9) / 2)));
+  const actions: MenuAction[] = [
+    { label: "添加 Relay 节点", run: () => setForm(true) },
+    { label: "诊断节点", run: () => run("status") },
+    { label: snap?.relayFile?.enabled ? "停用 Relay" : "启用 Relay", run: () => run(snap?.relayFile?.enabled ? "off" : "on") },
+    ...entries.map((entry) => {
+      const state = snap?.connect?.relays.find((relay) => entry.base !== undefined && relay.base === entry.base)?.state;
+      const status = state === "connected" ? "已连接" : state === "connecting" ? "连接中" : state === "error" ? "连接异常" : "";
+      return { id: entry.url, label: `移除节点  ${plainText(entry.url)}${status ? ` · ${status}` : ""}`, run: () => setConfirm(entry.url) };
+    }),
+    { label: "返回", run: close },
+  ];
+  const selected = Math.min(index, actions.length - 1);
+  const capacity = addOnly ? 0 : Math.max(1, Math.min(actions.length, Math.floor((rows - 5) / 2)));
   const first = Math.max(0, selected - capacity + 1);
-  const height = Math.max(1, rows - Math.min(entries.length, capacity) - (popover ? 15 : 8));
+  const height = Math.max(1, rows - capacity - (popover ? 16 : 8));
   const end = Math.max(0, (output?.lines.length ?? 0) - height);
   const start = Math.min(offset ?? end, end);
   useInput((input, key) => {
-    if (confirm !== undefined) {
-      setConfirm(undefined);
-      if (input === "y" && !key.ctrl && !key.meta && key.eventType !== "repeat") run("remove", confirm);
-      return;
-    }
+    if (confirm !== undefined) { if (key.escape) setConfirm(undefined); return; }
     if (key.escape) {
       if (form && !addOnly) setForm(false);
       else close();
       return;
     }
     if (form) return;
-    if (input === "/" || (key.shift && key.tab)) commands();
-    else if (key.tab || key.rightArrow) switchTab(1);
-    else if (key.leftArrow) switchTab(-1);
-    else if (input === "q") close();
+    if (input === "/") commands();
+    else if (key.tab) switchTab(key.shift ? -1 : 1);
+    else if (!addOnly && key.rightArrow) switchTab(1);
+    else if (!addOnly && key.leftArrow) switchTab(-1);
     else if (key.pageUp) setOffset(Math.max(0, start - height));
     else if (key.pageDown) setOffset(start + height >= end ? undefined : start + height);
-    else if (addOnly) {
-      if (key.return && key.eventType !== "repeat" && request.current === undefined && output?.code !== undefined) {
-        if (output.code === 0) close();
-        else setForm(true);
-      }
-    } else if (key.upArrow || input === "k") setIndex(Math.max(0, selected - 1));
-    else if (key.downArrow || input === "j") setIndex(Math.min(entries.length - 1, selected + 1));
-    else if (request.current === undefined) {
-      if (input === "a") setForm(true);
-      else if (input === "g" || key.return) run("status");
-      else if (input === "e") run(snap?.relayFile?.enabled ? "off" : "on");
-      else if (input === "d") setConfirm(entries[selected]?.url);
+    else if (!addOnly && !request.current) {
+      if (key.upArrow) setIndex((selected + actions.length - 1) % actions.length);
+      else if (key.downArrow) setIndex((selected + 1) % actions.length);
+      else if (key.return && !key.ctrl && !key.meta && key.eventType !== "repeat") actions[selected]?.run();
     }
   }, { isActive: active });
   if (form) return <RelayForm width={width} active={active} save={(url, secret) => run("add", url, secret)} />;
+  if (confirm !== undefined) return (
+    <Box flexDirection="column">
+      <Text bold color={theme.warning}>移除 Relay 节点</Text>
+      <Text>{plainText(confirm)}</Text>
+      <ActionBar width={width} active={active} actions={[
+        { label: "取消", run: () => setConfirm(undefined) },
+        { label: "确认移除", run: () => {
+          setConfirm(undefined);
+          if (entries.some((entry) => entry.url === confirm)) run("remove", confirm);
+        } },
+      ]} />
+      <Hint>方向键选择 · Enter 确认</Hint>
+    </Box>
+  );
   return (
     <Box flexDirection="column">
-      {addOnly && <Text bold>添加 Relay 节点</Text>}
-      {entries.slice(first, first + capacity).map((entry, i) => {
-        const state = snap?.connect?.relays.find((relay) => relay.base === entry.base && entry.base !== undefined)?.state;
-        return (
-          <Selection key={entry.url} active={i + first === selected}>
-            <Text wrap="truncate-end"><Text color={state === "connected" ? theme.online : state === "error" ? theme.error : theme.muted}>
-              {state === "connected" ? "●" : state === "connecting" ? "◐" : "○"}</Text> {plainText(entry.url)}</Text>
+      {addOnly ? <Text bold>添加 Relay 节点</Text> : <>
+        <Hint>Relay {snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
+        {actions.slice(first, first + capacity).map((action, i) => (
+          <Selection key={action.id ?? action.label} active={active && !request.current && selected === first + i}>
+            <Text wrap="truncate-end">{action.label}</Text>
           </Selection>
-        );
-      })}
-      <Hint>Relay {snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
+        ))}
+      </>}
       {output && <>
         {output.lines.slice(start, start + height).map((line, i) => (
           <Text key={i} color={line.startsWith("✗") ? theme.error : theme.text} wrap="truncate-end">{noticeLine(line, width)}</Text>
         ))}
         {output.code === undefined && <Text color={theme.accent}>{spinnerAt(time)} 处理中…</Text>}
       </>}
-      {addOnly ? <Hint>{output?.code === undefined ? "Esc 返回配置" : output.code === 0 ? "Enter 返回配置" : "Enter 重试 · Esc 返回配置"}</Hint>
-        : confirm !== undefined ? <Text color={theme.warning} wrap="truncate-end">移除 {plainText(confirm)}？按 y 确认</Text>
-        : <Hint>a 添加 · e 启用/停用 · d 移除 · g 诊断 · Tab 切换 · Esc 返回</Hint>}
+      {addOnly && <ActionBar width={width} active={active} actions={[
+        ...(output?.code !== undefined && output.code !== 0 ? [{ label: "重试", run: () => setForm(true) }] : []),
+        { label: output?.code === undefined ? "取消" : "返回配置", run: close },
+      ]} />}
+      <Hint>↑↓ 选择 · Enter 确认 · Tab 切换{end > 0 ? " · PgUp/PgDn 翻页" : ""}</Hint>
     </Box>
   );
 }
