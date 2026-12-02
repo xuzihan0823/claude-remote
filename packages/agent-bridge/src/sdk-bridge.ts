@@ -24,6 +24,7 @@ export interface StartQueryOptions {
   /** Metadata probes keep stdin open and send no user message. */
   persistSession?: boolean;
   readOnlySideChat?: boolean;
+  sideChatEnv?: Readonly<Record<string, string>>;
   rewindControl?: boolean;
   clientMessageId?: string;
   canUseTool: CanUseTool;
@@ -108,6 +109,14 @@ export function startSdkQuery(options: StartQueryOptions, queryFactory: QueryFac
   }
   const restricted = options.readOnlySideChat || options.rewindControl;
   const persistSession = restricted ? false : options.persistSession ?? true;
+  const inheritedEnv = withoutHostAuth(process.env);
+  const sideChatEnv = options.readOnlySideChat === true && options.sideChatEnv ? withoutHostAuth(options.sideChatEnv) : undefined;
+  if (sideChatEnv) {
+    // A blank process value must not erase one half of a selected endpoint/auth pair.
+    for (const key of Object.keys(sideChatEnv)) {
+      if (!inheritedEnv[key]?.trim()) delete inheritedEnv[key];
+    }
+  }
   const sdkOptions = {
     cwd: options.cwd,
     canUseTool: options.canUseTool,
@@ -128,7 +137,8 @@ export function startSdkQuery(options: StartQueryOptions, queryFactory: QueryFac
     // keeps the session visible in the Mac terminal's /resume list (CLI hides
     // sessions whose entrypoint ∈ {sdk-cli, sdk-ts, sdk-py}).
     env: {
-      ...withoutHostAuth(process.env),
+      ...sideChatEnv,
+      ...inheritedEnv,
       CLAUDE_CODE_ENTRYPOINT: "claude-remote",
       ...(!options.readOnlySideChat && options.subagentModel ? { CLAUDE_CODE_SUBAGENT_MODEL: options.subagentModel } : {}),
     },

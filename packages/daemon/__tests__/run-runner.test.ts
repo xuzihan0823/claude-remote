@@ -1,11 +1,14 @@
 // TurnRunner：事件流、互斥、abort、completion 不逃逸。全部走 fake QueryFactory，不碰真 SDK。
 
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import process from "node:process";
 
 import { adaptSdkMessage, type PermissionBroker, type QueryFactory } from "@claude-remote/agent-bridge";
-import { NotIdleError, TurnRunner, type ActivityGate, type RunEvent } from "../src/run/runner.js";
+import { NotIdleError, selectSideChatUserEnv, TurnRunner, type ActivityGate, type RunEvent } from "../src/run/runner.js";
 
 type QueryParams = Parameters<QueryFactory>[0];
 type SdkQuery = ReturnType<QueryFactory>;
@@ -81,6 +84,125 @@ async function collect(events: AsyncIterable<RunEvent>): Promise<RunEvent[]> {
   for await (const event of events) all.push(event);
   return all;
 }
+
+test("side chat passes only user provider and model settings to an isolated SDK query", async (t) => {
+  const original = process.env;
+  process.env = { PATH: "process-path", ANTHROPIC_BASE_URL: " " };
+  t.after(() => { process.env = original; });
+  const env = {
+    ANTHROPIC_BASE_URL: "https://example.com", ANTHROPIC_AUTH_TOKEN: "fixture-token", ANTHROPIC_MODEL: "env-model",
+    PATH: "settings-path", NODE_OPTIONS: "ignored", UNKNOWN_KEY: "ignored",
+  };
+  const { factory, state } = fakeFactory(async function* () { yield resultMessage("answer", "r1", "session"); });
+  const runner = new TurnRunner({ gate: stubGate().gate, permissions: denyAll, queryFactory: factory,
+    sideChatUserSettings: async () => ({ env, model: " settings-model " }),
+  });
+  const ask = () => runner.sideChat("/tmp", "session", "question", undefined, new AbortController().signal);
+  assert.deepEqual(await ask(), { answer: "answer" });
+  const launch = state.params?.options;
+  assert.equal(launch?.env?.ANTHROPIC_BASE_URL, env.ANTHROPIC_BASE_URL);
+  assert.equal(launch?.env?.ANTHROPIC_AUTH_TOKEN, env.ANTHROPIC_AUTH_TOKEN);
+  assert.equal(launch?.env?.ANTHROPIC_MODEL, env.ANTHROPIC_MODEL);
+  assert.equal(launch?.env?.PATH, "process-path");
+  assert.equal(launch?.env?.NODE_OPTIONS, undefined);
+  assert.equal(launch?.env?.UNKNOWN_KEY, undefined);
+  assert.equal(launch?.model, undefined);
+  assert.deepEqual(launch?.settingSources, []);
+  assert.deepEqual(launch?.tools, []);
+  assert.equal(launch?.persistSession, false);
+
+  env.ANTHROPIC_MODEL = "";
+  await ask();
+  assert.equal(state.params?.options?.model, "settings-model");
+  process.env.ANTHROPIC_MODEL = "process-model";
+  await ask();
+  assert.equal(state.params?.options?.model, undefined);
+  assert.equal(state.params?.options?.env?.ANTHROPIC_MODEL, "process-model");
+});
+
+test("default side chat lookup excludes project and local provider settings", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cr-btw-"));
+  const userDir = join(root, "user"), projectDir = join(root, "project"), projectSettings = join(projectDir, ".claude");
+  const originalEnv = process.env, originalCwd = process.cwd();
+  t.after(async () => {
+    process.chdir(originalCwd);
+    process.env = originalEnv;
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(userDir);
+  await mkdir(projectSettings, { recursive: true });
+  const userEnv = { ANTHROPIC_AUTH_TOKEN: "fixture-token" };
+  await writeFile(join(userDir, "settings.json"), JSON.stringify({ env: userEnv }));
+  for (const filename of ["settings.json", "settings.local.json"]) {
+    await writeFile(join(projectSettings, filename), JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://example.com" } }));
+  }
+  process.env = { HOME: root, CLAUDE_CONFIG_DIR: userDir };
+  process.chdir(projectDir);
+  const { factory, state } = fakeFactory(async function* () { yield resultMessage("answer", "r1", "session"); });
+  const runner = new TurnRunner({ gate: stubGate().gate, permissions: denyAll, queryFactory: factory });
+  assert.deepEqual(await runner.sideChat(projectDir, "session", "question", undefined, new AbortController().signal), { answer: "answer" });
+  assert.equal(state.params?.options?.env?.ANTHROPIC_AUTH_TOKEN, userEnv.ANTHROPIC_AUTH_TOKEN);
+  assert.equal(state.params?.options?.env?.ANTHROPIC_BASE_URL, undefined);
+});
+
+test("side chat selects provider credentials and endpoint from a single source", () => {
+  const provider = {
+    ANTHROPIC_BASE_URL: "https://example.com", ANTHROPIC_API_KEY: "fixture-key", ANTHROPIC_AUTH_TOKEN: "fixture-token",
+    ANTHROPIC_CUSTOM_HEADERS: "X-Test: fixture", CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth",
+  };
+  const env = { ...provider, ANTHROPIC_MODEL: "fixture-model", AWS_REGION: "fixture-region",
+    CLAUDE_CODE_USE_VERTEX: 1, CLAUDE_CODE_USE_BEDROCK: " ", DYLD_LIBRARY_PATH: "ignored",
+    CLAUDE_CODE_HOST_AUTH_ENV_VAR: "ignored" };
+  for (const key of Object.keys(provider)) {
+    assert.deepEqual(selectSideChatUserEnv(env, { [key]: "process-value", AWS_REGION: "process-region" }),
+      { ANTHROPIC_MODEL: "fixture-model" });
+  }
+  assert.deepEqual(selectSideChatUserEnv(env, { ANTHROPIC_API_KEY: "  " }),
+    { ...provider, ANTHROPIC_MODEL: "fixture-model", AWS_REGION: "fixture-region" });
+  for (const invalid of [null, undefined, [], 1, "invalid"]) assert.deepEqual(selectSideChatUserEnv(invalid, {}), {});
+});
+
+test("missing or unreadable side chat settings allow retries after a sanitized SDK failure", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  for (const settings of [async () => undefined, async () => { throw new Error("private settings error"); }]) {
+    let attempt = 0;
+    const { factory } = fakeFactory(async function* () {
+      switch (++attempt) {
+        case 1: yield sdkMessage({ type: "result", is_error: true, result: "private provider error" }); return;
+        case 2: yield resultMessage(" ", "r1", "session"); return;
+        case 3: return;
+        case 4: throw new Error("private SDK error");
+        default: yield resultMessage("answer", "r1", "session");
+      }
+    });
+    const runner = new TurnRunner({ gate: stubGate().gate, permissions: denyAll, queryFactory: factory, sideChatUserSettings: settings });
+    const ask = () => runner.sideChat("/tmp", "session", "private question", undefined, new AbortController().signal);
+    for (const category of ["sdk_result_error", "empty_answer", "stream_ended", "exception"]) {
+      warn.mock.resetCalls();
+      assert.equal(await ask(), undefined);
+      assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [[category]]);
+    }
+    assert.deepEqual(await ask(), { answer: "answer" });
+  }
+});
+
+test("aborting during settings lookup releases the side chat without starting the SDK", async (t) => {
+  const warn = t.mock.method(console, "warn", () => {});
+  const entered = deferred(), release = deferred();
+  const { factory, state } = fakeFactory(async function* () { yield resultMessage("answer", "r1", "session"); });
+  const runner = new TurnRunner({ gate: stubGate().gate, permissions: denyAll, queryFactory: factory,
+    sideChatUserSettings: async () => { entered.resolve(); await release.promise; return undefined; },
+  });
+  const stop = new AbortController();
+  const pending = runner.sideChat("/tmp", "session", "question", undefined, stop.signal);
+  await entered.promise;
+  stop.abort();
+  assert.equal(await pending, undefined);
+  release.resolve();
+  assert.equal(state.params, undefined);
+  assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [["aborted"]]);
+  assert.deepEqual(await runner.sideChat("/tmp", "session", "retry", undefined, new AbortController().signal), { answer: "answer" });
+});
 
 test("normal turn: started → worker events → done，completion settle，gate/close 收尾", async () => {
   const { factory, state } = fakeFactory(async function* () {

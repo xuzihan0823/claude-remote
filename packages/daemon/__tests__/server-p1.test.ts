@@ -51,6 +51,7 @@ async function harness(t: TestContext, options: Pick<DaemonServerOptions, "effor
   const approvals = new ApprovalBridge({ manager, onEvent: () => {} });
   const sdk = fakeP1Sdk();
   const runner = new TurnRunner({ queryFactory: sdk.factory, permissions: approvals, abortGraceMs: 10,
+    sideChatUserSettings: async () => undefined,
     gate: { isIdle: (id) => tracker.getStatus(id) === "idle", beginRun: (id) => tracker.beginRun(id), endRun: (id) => tracker.endRun(id) },
   });
   const wire = memoryHttp(t);

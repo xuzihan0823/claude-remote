@@ -14,6 +14,7 @@ function harness() {
   const sdk = fakeP1Sdk();
   const terminal = new Set<string>();
   const runner = new TurnRunner({ queryFactory: sdk.factory, abortGraceMs: 10,
+    sideChatUserSettings: async () => undefined,
     gate: { isIdle: (id) => !terminal.has(id), beginRun: () => {}, endRun: () => {} },
     permissions: { request: async () => ({ type: "deny" }) },
   });
@@ -295,6 +296,7 @@ test("P1 cancelling a side chat closes its SDK and frees the per-session slot", 
   const { runner, queries } = harness();
   const controller = new AbortController();
   const pending = runner.sideChat(cwd, sessionId, "temporary", undefined, controller.signal);
+  await setImmediate();
   const query = queries[0]!;
   await query.input();
   assert.equal(await runner.sideChat(cwd, sessionId, "overflow", undefined, new AbortController().signal), undefined);
@@ -303,6 +305,7 @@ test("P1 cancelling a side chat closes its SDK and frees the per-session slot", 
   assert.equal(query.closed, true);
   assert.equal(runner.activeRunId(sessionId), undefined);
   const next = runner.sideChat(cwd, sessionId, "second", undefined, new AbortController().signal);
+  await setImmediate();
   const restarted = queries[1]!;
   restarted.result(randomUUID(), { result: "answer" });
   assert.equal((await next)?.answer, "answer");
@@ -330,6 +333,7 @@ test("stuck /btw cleanup has its own deadline and frees the slot even after a cl
   const { runner, queries } = harness();
   const stop = new AbortController();
   const reply = runner.sideChat(cwd, sessionId, "temporary", undefined, stop.signal);
+  await setImmediate();
   const query = queries[0]!;
   await query.input();
   let enterCleanup!: () => void;
@@ -343,6 +347,7 @@ test("stuck /btw cleanup has its own deadline and frees the slot even after a cl
   t.mock.timers.tick(5000);
   assert.equal(await reply, undefined);
   const next = runner.sideChat(cwd, sessionId, "next", undefined, new AbortController().signal);
+  await setImmediate();
   queries[1]!.result(randomUUID(), { result: "answer" });
   assert.equal((await next)?.answer, "answer");
 });

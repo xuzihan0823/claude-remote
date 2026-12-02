@@ -141,6 +141,7 @@ export interface TurnRunnerOptions {
   permissionTimeoutMs?: number;
   /** 测试注入 fake；缺省用真实 Agent SDK。 */
   queryFactory?: QueryFactory;
+  sideChatUserSettings?: () => Promise<{ env?: unknown; model?: unknown } | undefined>;
   subagentRolesHome?: string;
   subagentSettingsEnv?: (cwd: string) => Promise<unknown>;
 }
@@ -239,6 +240,35 @@ const ROLE_CACHE_TTL_MS = 60_000;
 const MAX_ROLE_CACHE_CWDS = 64;
 const LIVE_ROLE_TIMEOUT_MS = 350;
 
+const SIDE_CHAT_PROVIDER_KEYS = [
+  "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN",
+];
+const SIDE_CHAT_MODEL_KEYS = [
+  "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+  "CLAUDE_CODE_USE_FOUNDRY", "CLOUD_ML_REGION", "ANTHROPIC_VERTEX_PROJECT_ID", "AWS_REGION", "AWS_PROFILE",
+  "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+];
+
+export function selectSideChatUserEnv(userEnv: unknown, baseEnv: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const selected: Record<string, string> = {};
+  if (!userEnv || typeof userEnv !== "object" || Array.isArray(userEnv)) return selected;
+  // Never combine an endpoint from one source with credentials from another.
+  const keys = SIDE_CHAT_PROVIDER_KEYS.some((key) => baseEnv[key]?.trim())
+    ? SIDE_CHAT_MODEL_KEYS : [...SIDE_CHAT_PROVIDER_KEYS, ...SIDE_CHAT_MODEL_KEYS];
+  for (const key of keys) {
+    if (baseEnv[key]?.trim() || !Object.hasOwn(userEnv, key)) continue;
+    const value = (userEnv as Record<string, unknown>)[key];
+    if (typeof value === "string" && value.trim()) selected[key] = value;
+  }
+  return selected;
+}
+
+function sideChatFailure(category: "sdk_result_error" | "empty_answer" | "stream_ended" | "aborted" | "exception"): undefined {
+  console.warn(category);
+  return undefined;
+}
+
 interface RecentReceipt<T> {
   receipt: T;
   expiresAt: number;
@@ -282,6 +312,7 @@ export class TurnRunner {
   readonly #permissionTimeoutMs: number | undefined;
   readonly #abortGraceMs: number;
   readonly #queryFactory: QueryFactory | undefined;
+  readonly #sideChatUserSettings: NonNullable<TurnRunnerOptions["sideChatUserSettings"]>;
   readonly #subagentRolesHome: string;
   readonly #subagentSettingsEnv: (cwd: string) => Promise<unknown>;
   readonly #roleCache = new Map<string, RoleCache>();
@@ -305,6 +336,9 @@ export class TurnRunner {
     this.#permissionTimeoutMs = options.permissionTimeoutMs;
     this.#abortGraceMs = options.abortGraceMs ?? DEFAULT_ABORT_GRACE_MS;
     this.#queryFactory = options.queryFactory;
+    // Project/local settings must never supply the endpoint for a user's credentials.
+    this.#sideChatUserSettings = options.sideChatUserSettings ?? (() =>
+      resolveSettings({ settingSources: ["user"] }).then((settings) => settings.effective).catch(() => undefined));
     this.#subagentRolesHome = options.subagentRolesHome ?? homedir();
     this.#subagentSettingsEnv = options.subagentSettingsEnv ?? (async (cwd) => (await resolveSettings({ cwd })).effective.env);
   }
@@ -844,20 +878,27 @@ export class TurnRunner {
   }
 
   async sideChat(cwd: string, sessionId: string, question: string, clientMessageId: string | undefined, clientSignal: AbortSignal): Promise<SideChatReply | undefined> {
-    if (this.#metadataClosing || clientSignal.aborted || this.#sideChats.size >= MAX_SIDE_CHATS || this.#sideChats.has(sessionId)) return undefined;
+    if (clientSignal.aborted) return sideChatFailure("aborted");
+    if (this.#metadataClosing || this.#sideChats.size >= MAX_SIDE_CHATS || this.#sideChats.has(sessionId)) return undefined;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, clientSignal]);
     this.#sideChats.set(sessionId, controller);
     let sdk: SdkQueryHandle | undefined;
     try {
+      const userSettings = await control(() => this.#sideChatUserSettings().catch(() => undefined), signal);
+      signal.throwIfAborted();
+      const sideChatEnv = selectSideChatUserEnv(userSettings?.env);
+      const fallbackModel = typeof userSettings?.model === "string" ? userSettings.model.trim() : undefined;
       const side = startSdkQuery({
+        ...(Object.keys(sideChatEnv).length ? { sideChatEnv } : {}),
+        ...(fallbackModel && !process.env.ANTHROPIC_MODEL?.trim() && !sideChatEnv.ANTHROPIC_MODEL ? { model: fallbackModel } : {}),
         cwd, resume: sessionId, persistSession: false, signal, readOnlySideChat: true,
         prompt: `Answer this side question using the resumed conversation. Do not use tools.\n\n${question}`,
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
         canUseTool: async () => ({ behavior: "deny", message: "Read-only /btw side chat" }),
       }, this.#queryFactory);
       sdk = side;
-      return await control(async () => {
+      const reply = await control(async () => {
         let model: string | undefined;
         let answer: string | undefined;
         for await (const message of side.messages) {
@@ -869,15 +910,16 @@ export class TurnRunner {
             if (assistant?.type === "assistant") answer = assistant.text;
           }
           if (message.type !== "result") continue;
-          if (message.is_error || message.subtype !== "success") return undefined;
+          if (message.is_error || message.subtype !== "success") return "sdk_result_error" as const;
           answer = (typeof message.result === "string" && message.result.trim() ? message.result : answer);
-          if (!answer?.trim()) return undefined;
+          if (!answer?.trim()) return "empty_answer" as const;
           return { answer, ...(model === undefined ? {} : { model }), ...(message.usage === undefined ? {} : { usage: message.usage }) };
         }
-        return undefined;
+        return "stream_ended" as const;
       }, signal, SIDE_CHAT_TIMEOUT_MS);
+      return typeof reply === "string" ? sideChatFailure(reply) : reply;
     } catch {
-      return undefined;
+      return sideChatFailure(signal.aborted ? "aborted" : "exception");
     } finally {
       if (sdk) {
         const side = sdk;

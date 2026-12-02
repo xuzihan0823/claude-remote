@@ -111,6 +111,22 @@ test("SDK subagentModel is query-local and side chat inherits the existing envir
   for (const handle of [explicit, defaultTurn, sideChat]) handle.close();
 });
 
+test("only read-only side chats accept provider defaults and they cannot set host auth markers", (t) => {
+  const original = process.env;
+  process.env = { ANTHROPIC_MODEL: "process-model" };
+  t.after(() => { process.env = original; });
+  const sideChatEnv = { ANTHROPIC_MODEL: "settings-model", ANTHROPIC_API_KEY: "fixture-key", CLAUDE_CODE_HOST_AUTH_ENV_VAR: "ignored" };
+  for (const readOnlySideChat of [false, true]) {
+    const fake = fakeQuery();
+    const handle = options(fake.factory, { readOnlySideChat, sideChatEnv });
+    const env = fake.params()?.options?.env;
+    assert.equal(env?.ANTHROPIC_MODEL, "process-model");
+    assert.equal(env?.ANTHROPIC_API_KEY, readOnlySideChat ? "fixture-key" : undefined);
+    assert.equal(env?.CLAUDE_CODE_HOST_AUTH_ENV_VAR, undefined);
+    handle.close();
+  }
+});
+
 test("permissionMode override is forwarded as the sdkOptions value", () => {
   const fake = fakeQuery();
   const handle = options(fake.factory, { resume: "77777777-7777-4777-8777-777777777777", permissionMode: "acceptEdits" });
