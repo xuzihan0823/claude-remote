@@ -6,7 +6,6 @@
 //   TurnRunner --permissions--> ApprovalBridge --onEvent--> WS approval 帧 + 通知
 //   DaemonServer 分别监听业务 TCP（HTTP + WS）和本机管理 Socket
 
-import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -14,10 +13,10 @@ import { dirname, join } from "node:path";
 import process from "node:process";
 import { parseEnv } from "node:util";
 
-import { configuredClaudeExecutable } from "@claude-remote/agent-bridge";
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
 import QRCode from "qrcode";
 
+import { probeClaudeCliVersion } from "./cli-version.js";
 import { ConfigError, loadConfig, loadRelaySettings, relayBase, type RelaySettings } from "./config.js";
 import { pairPayload, readTailscaleServeUrl } from "./pair.js";
 import { RelayManager } from "./relay/manager.js";
@@ -31,17 +30,6 @@ import { SessionWatcher } from "./watch/watcher.js";
 
 const require = createRequire(import.meta.url);
 const pkg = require("../package.json") as { name: string; version: string };
-
-/** 启动时异步探测 claude CLI 版本；失败保持 "unknown"（health 端点用）。 */
-function probeClaudeCliVersion(onResult: (version: string) => void): void {
-  const executable = configuredClaudeExecutable();
-  if (executable === undefined) return;
-  execFile(executable, ["--version"], { timeout: 10_000 }, (error, stdout) => {
-    if (error !== null) return;
-    const version = stdout.trim();
-    if (version !== "") onResult(version);
-  });
-}
 
 /**
  * 热加载用：重读启动时的配置文件里的 RELAY_*。文件存在时以文件为准（cr 是唯一写入方），
