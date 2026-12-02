@@ -767,3 +767,114 @@ test("relay connector rejects reload before forwarding to the daemon", async (t)
   const result = await wire.fetchJson(`/d/${deviceId}/api/relay/reload?fixture=1`, { token: TOKEN, post: {} });
   assert.deepEqual(result, { status: 403, json: { error: "loopback_only" } });
 });
+
+test("context endpoint falls back to latest transcript usage in idle and terminal-driving sessions and clears across compact boundaries", { timeout: 5000 }, async (t) => {
+  const h = await harness(t);
+  assert.equal((await h.get(route("context"))).json.reason, "no_active_sdk");
+
+  // Idle session: deduplicates streaming chunks for the same message.id and detects [1m] window via cost-state.
+  await appendFile(h.sessionFile, jsonl(
+    {
+      type: "cost-state",
+      sessionId: ID,
+      totalCostUSD: 0.12,
+      modelUsage: { "claude-sonnet-test[1m]": { inputTokens: 1000, outputTokens: 50 } },
+    },
+    {
+      type: "assistant",
+      uuid: "a1-chunk1",
+      parentUuid: "u1",
+      sessionId: ID,
+      message: {
+        id: "msg-1",
+        model: "claude-sonnet-test",
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 2000, cache_read_input_tokens: 47000, output_tokens: 10 },
+      },
+    },
+    {
+      type: "assistant",
+      uuid: "a1-chunk2",
+      parentUuid: "u1",
+      sessionId: ID,
+      message: {
+        id: "msg-1",
+        model: "claude-sonnet-test",
+        usage: { input_tokens: 1000, cache_creation_input_tokens: 2000, cache_read_input_tokens: 47000, output_tokens: 500 },
+      },
+    },
+  ));
+
+  const idleCtx = await h.get(route("context"));
+  assert.equal(idleCtx.status, 200);
+  assert.deepEqual(idleCtx.json, {
+    status: "available",
+    source: "transcript",
+    context: {
+      totalTokens: 50500,
+      maxTokens: 1_000_000,
+      rawMaxTokens: 1_000_000,
+      percentage: 5.1,
+      model: "claude-sonnet-test",
+      categories: [],
+      memoryFiles: [],
+      mcpTools: [],
+      breakdown: {
+        inputTokens: 1000,
+        cacheCreationTokens: 2000,
+        cacheReadTokens: 47000,
+        outputTokens: 500,
+      },
+    },
+  });
+
+  // Terminal-driving session also uses transcript usage when available, while empty terminal-driving still returns terminal_driving.
+  h.tracker.noteCliAlive(ID);
+  h.tracker.noteCliAlive(OTHER);
+  const terminalCtx = await h.get(route("context", ID));
+  assert.equal(terminalCtx.json.status, "available");
+  assert.equal(terminalCtx.json.source, "transcript");
+  assert.equal((terminalCtx.json.context as { totalTokens: number }).totalTokens, 50500);
+  assert.equal((await h.get(route("context", OTHER))).json.reason, "terminal_driving");
+  assert.equal(h.tracker.release(ID), true);
+  assert.equal(h.tracker.release(OTHER), true);
+
+  // Compaction boundary clears stale pre-compact usage until a newer assistant turn arrives.
+  await appendFile(h.sessionFile, jsonl({
+    type: "system",
+    subtype: "compact_boundary",
+    uuid: "cb1",
+    parentUuid: "a1-chunk2",
+    sessionId: ID,
+  }));
+  assert.deepEqual((await h.get(route("context"))).json, { status: "unavailable", reason: "no_active_sdk" });
+
+  await appendFile(h.sessionFile, jsonl({
+    type: "assistant",
+    uuid: "a2",
+    parentUuid: "cb1",
+    sessionId: ID,
+    message: {
+      id: "msg-2",
+      model: "claude-compact-next",
+      usage: { input_tokens: 2000, cache_creation_input_tokens: 0, cache_read_input_tokens: 8000, output_tokens: 100 },
+    },
+  }));
+  const postCompact = await h.get(route("context"));
+  assert.equal(postCompact.json.status, "available");
+  assert.deepEqual(postCompact.json.context, {
+    totalTokens: 10100,
+    maxTokens: 200_000,
+    rawMaxTokens: 200_000,
+    percentage: 5.1,
+    model: "claude-compact-next",
+    categories: [],
+    memoryFiles: [],
+    mcpTools: [],
+    breakdown: {
+      inputTokens: 2000,
+      cacheCreationTokens: 0,
+      cacheReadTokens: 8000,
+      outputTokens: 100,
+    },
+  });
+});

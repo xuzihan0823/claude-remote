@@ -640,6 +640,136 @@ export async function readTranscriptUsage(file: string, sessionId: string): Prom
   };
 }
 
+export interface TranscriptContextUsage {
+  totalTokens: number;
+  maxTokens: number;
+  rawMaxTokens: number;
+  percentage: number;
+  model: string;
+  categories: [];
+  memoryFiles: [];
+  mcpTools: [];
+  breakdown: {
+    inputTokens: number;
+    cacheCreationTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+  };
+}
+
+function collectModelWindows(
+  modelUsage: Record<string, unknown>,
+  windows: Map<string, number>,
+  keys: Set<string>,
+): void {
+  for (const [key, val] of Object.entries(modelUsage)) {
+    keys.add(key);
+    if (isRecord(val) && typeof val.contextWindow === "number" && Number.isFinite(val.contextWindow) && val.contextWindow > 0) {
+      windows.set(key, val.contextWindow);
+    }
+  }
+}
+
+function resolveContextWindow(model: string, windows: Map<string, number>, keys: Set<string>): number {
+  if (model) {
+    const exact = windows.get(model) ?? windows.get(`${model}[1m]`);
+    if (exact !== undefined) return exact;
+    const base = model.replace(/\[1m\]$/i, "").toLowerCase();
+    for (const [key, win] of windows) {
+      const normalized = key.replace(/\[1m\]$/i, "").toLowerCase();
+      if (normalized === base || key.toLowerCase().startsWith(base)) return win;
+    }
+    if (/\[1m\]/i.test(model)) return 1_000_000;
+    const oneM = `${base}[1m]`;
+    for (const key of keys) {
+      if (key.toLowerCase() === oneM) return 1_000_000;
+    }
+  }
+  return 200_000;
+}
+
+/** Latest main-agent turn token occupancy from read-only JSONL transcript. */
+export async function readTranscriptContext(
+  file: string,
+  sessionId: string,
+  modelWindows?: Record<string, unknown>,
+): Promise<TranscriptContextUsage | undefined> {
+  const costStateWindows = new Map<string, number>();
+  const costStateKeys = new Set<string>();
+  if (isRecord(modelWindows)) collectModelWindows(modelWindows, costStateWindows, costStateKeys);
+
+  let latest: {
+    id: string;
+    model: string;
+    inputTokens: number;
+    cacheCreationTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+  } | undefined;
+
+  await visitLines(file, (line) => {
+    let entry: unknown;
+    try { entry = JSON.parse(line); } catch { return; }
+    if (!isRecord(entry) || entry.isSidechain === true || (entry.sessionId !== undefined && entry.sessionId !== sessionId)) return;
+    if (entry.type === "cost-state") {
+      if (isRecord(entry.modelUsage)) collectModelWindows(entry.modelUsage, costStateWindows, costStateKeys);
+      return;
+    }
+    if (entry.type === "system" && entry.subtype === "compact_boundary") {
+      latest = undefined;
+      return;
+    }
+    if (entry.type !== "assistant" || entry.isMeta === true || entry.parent_tool_use_id || typeof entry.local_command_source === "string") return;
+    const message = entry.message;
+    if (!isRecord(message) || typeof message.id !== "string" || !message.id || message.model === "<synthetic>" ||
+      !isRecord(message.usage)) return;
+    const usage = message.usage;
+    if (!INPUT_FIELDS.some((field) => isCount(usage[field]))) return;
+
+    const inputTokens = isCount(usage.input_tokens) ? usage.input_tokens : 0;
+    const cacheCreationTokens = isCount(usage.cache_creation_input_tokens) ? usage.cache_creation_input_tokens : 0;
+    const cacheReadTokens = isCount(usage.cache_read_input_tokens) ? usage.cache_read_input_tokens : 0;
+    const outputTokens = isCount(usage.output_tokens) ? usage.output_tokens : 0;
+    const model = typeof message.model === "string" ? message.model : "";
+
+    if (latest && latest.id === message.id) {
+      latest = {
+        id: message.id,
+        model: model || latest.model,
+        inputTokens: Math.max(latest.inputTokens, inputTokens),
+        cacheCreationTokens: Math.max(latest.cacheCreationTokens, cacheCreationTokens),
+        cacheReadTokens: Math.max(latest.cacheReadTokens, cacheReadTokens),
+        outputTokens: Math.max(latest.outputTokens, outputTokens),
+      };
+    } else {
+      latest = { id: message.id, model, inputTokens, cacheCreationTokens, cacheReadTokens, outputTokens };
+    }
+  });
+
+  if (!latest) return undefined;
+  const totalTokens = latest.inputTokens + latest.cacheCreationTokens + latest.cacheReadTokens + latest.outputTokens;
+  if (totalTokens <= 0) return undefined;
+
+  const maxTokens = resolveContextWindow(latest.model, costStateWindows, costStateKeys);
+  const percentage = Math.min(100, Math.round((totalTokens / maxTokens) * 1000) / 10);
+  return {
+    totalTokens,
+    maxTokens,
+    rawMaxTokens: maxTokens,
+    percentage,
+    model: latest.model,
+    categories: [],
+    memoryFiles: [],
+    mcpTools: [],
+    breakdown: {
+      inputTokens: latest.inputTokens,
+      cacheCreationTokens: latest.cacheCreationTokens,
+      cacheReadTokens: latest.cacheReadTokens,
+      outputTokens: latest.outputTokens,
+    },
+  };
+}
+
 type MediaRead = { status: "missing" | "too_large" | "unsupported" } | { status: "available"; mediaType: string; bytes: Buffer };
 
 async function physicalLine(file: string, seq: number): Promise<string> {

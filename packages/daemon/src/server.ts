@@ -46,7 +46,7 @@ import { listSessions, readSessionSummary } from "./transcript/indexer.js";
 import { buildProjectIndex } from "./transcript/projects.js";
 import {
   findSubagentIdByToolUse, readBefore, readSubagentMessages, readSubagentSummary, readTail,
-  readTranscriptCheckpoints, readTranscriptMedia, readTranscriptUsage,
+  readTranscriptCheckpoints, readTranscriptContext, readTranscriptMedia, readTranscriptUsage,
 } from "./transcript/reader.js";
 import { searchSessions } from "./transcript/search.js";
 import type { ActivityTracker } from "./watch/activity.js";
@@ -939,13 +939,38 @@ export class DaemonServer {
       }) : undefined;
     if (file === undefined && activeCwd === undefined) return;
     if (operation === "context") {
+      const modelWindows = runner.p1State(sessionId).latestTurn?.sdkTotals?.modelUsage;
       if (tracker.getStatus(sessionId) === "terminal-driving") {
+        if (file !== undefined) {
+          const transcriptCtx = await readTranscriptContext(file, sessionId, modelWindows).catch((error: unknown) => {
+            if (!isEnoent(error)) throw error;
+            return undefined;
+          });
+          if (transcriptCtx) {
+            this.#json(res, 200, { status: "available", source: "transcript", context: transcriptCtx });
+            return;
+          }
+        }
         this.#json(res, 200, { status: "unavailable", reason: "terminal_driving" });
         return;
       }
-      const value = await runner.context(sessionId);
-      this.#json(res, 200, tracker.getStatus(sessionId) === "terminal-driving"
-        ? { status: "unavailable", reason: "terminal_driving" } : value);
+      if (runner.activeRunId(sessionId) !== undefined) {
+        const value = await runner.context(sessionId);
+        this.#json(res, 200, tracker.getStatus(sessionId) === "terminal-driving"
+          ? { status: "unavailable", reason: "terminal_driving" } : value);
+        return;
+      }
+      if (file !== undefined) {
+        const transcriptCtx = await readTranscriptContext(file, sessionId, modelWindows).catch((error: unknown) => {
+          if (!isEnoent(error)) throw error;
+          return undefined;
+        });
+        if (transcriptCtx) {
+          this.#json(res, 200, { status: "available", source: "transcript", context: transcriptCtx });
+          return;
+        }
+      }
+      this.#json(res, 200, { status: "unavailable", reason: "no_active_sdk" });
       return;
     }
     let transcript = {};

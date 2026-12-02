@@ -53,8 +53,18 @@ export function commandCatalog(
   return { source, commands: [...byName.values()] };
 }
 
+export interface TranscriptContextBreakdown {
+  inputTokens: number;
+  cacheCreationTokens: number;
+  cacheReadTokens: number;
+  outputTokens: number;
+}
+
+export type TranscriptContext = ContextUsage & { breakdown?: TranscriptContextBreakdown };
+
 export type ContextReport =
   | { status: "available"; source: "sdk"; context: ContextUsage }
+  | { status: "available"; source: "transcript"; context: TranscriptContext }
   | { status: "unavailable"; reason: "terminal_driving" | "sdk_unavailable" | "session_changed" | "no_active_sdk" };
 
 export function contextReport(value: ContextUsage): ContextReport {
