@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 
+import type { PairInfo } from "@claude-remote/daemon/pair";
 import type { Api, EventStream, ServerFrame, SessionSummary } from "../api.js";
 import {
   autostartEnabled,
@@ -22,6 +23,8 @@ import { loadCliEnv } from "../env.js";
 export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">
   & Partial<Pick<Api, "steer" | "sessions">>;
 
+export type PairingDetails = Pick<PairInfo, "bases" | "token"> & { qr: string | undefined };
+
 export interface TuiDeps {
   baseUrl: string;
   api: ApiLike | undefined;
@@ -35,7 +38,7 @@ export interface TuiDeps {
     restartConfigured?: (signal?: AbortSignal) => Promise<boolean>;
   };
   relay: (args: string[], out: (line: string) => void, signal: AbortSignal) => Promise<number>;
-  pair: (signal?: AbortSignal) => Promise<{ qr: string; bases: string[] } | undefined>;
+  pair: (signal?: AbortSignal) => Promise<PairingDetails | undefined>;
   localChannels?: (signal: AbortSignal) => Promise<string[]>;
   claudeVersion?: (signal: AbortSignal) => Promise<string>;
   readLogTail: (maxLines: number) => string[];
@@ -128,7 +131,10 @@ export function realDeps(ctx: Context): TuiDeps {
       const info = await ctx.admin.pairInfo(signal);
       signal?.throwIfAborted();
       if (info.bases.length === 0) return undefined;
-      return { qr: await terminalQr(info), bases: info.bases };
+      // 候选地址太多时配对 URI 会超过二维码容量，仍可用同一组地址和令牌手动配对。
+      const qr = await terminalQr(info).catch(() => undefined);
+      signal?.throwIfAborted();
+      return { qr, bases: info.bases, token: info.token };
     },
     readLogTail: (n) => readTailLines(ctx.env.logFile, n),
     config: {

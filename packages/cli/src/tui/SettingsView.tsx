@@ -1,11 +1,12 @@
 import { Box, Text, useInput } from "ink";
 import TextInput from "ink-text-input";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import wrapAnsi from "wrap-ansi";
 
 import { displayWidth, fit } from "../format.js";
 import { snapshotRelayLine } from "../relay.js";
 import type { TuiExit } from "./App.js";
-import type { ConfigValue, DaemonSnapshot, TuiDeps } from "./deps.js";
+import type { ConfigValue, DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
 import { RelayForm } from "./RelayForm.js";
 import { theme } from "./theme.js";
 import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
@@ -177,36 +178,63 @@ function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab
   );
 }
 
-function PairTab({ deps, width, active, close, commands, switchTab }: SettingsControls): React.JSX.Element {
-  const [state, setState] = useState<{ qr?: string; bases?: string[]; error?: string }>();
+function PairTab({ deps, width, rows, active, close, commands, switchTab, popover }: SettingsControls): React.JSX.Element {
+  const [state, setState] = useState<{ details?: PairingDetails; error?: string }>();
   const [cycle, setCycle] = useState(0);
+  const [offset, setOffset] = useState(0);
+  const [qrOnly, setQrOnly] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     setState(undefined);
+    setOffset(0);
+    setQrOnly(false);
     void deps.pair(controller.signal).then(
-      (data) => { if (!controller.signal.aborted) setState(data ?? {}); },
+      (data) => { if (!controller.signal.aborted) setState(data ? { details: data } : {}); },
       (error: unknown) => { if (!controller.signal.aborted) setState({ error: errorText(error) }); },
     );
     return () => controller.abort();
   }, [cycle, deps]);
+  const details = state?.details;
+  const qr = details?.qr?.trimEnd();
+  const qrLines = qr?.split("\n") ?? [];
+  const height = Math.max(1, rows - (popover ? 14 : 4));
+  const manual = details ? ["令牌（Token）", plainText(details.token), "地址", ...details.bases.map(plainText)].join("\n") : "";
+  const lines = wrapAnsi(manual, width, { hard: true, trim: false }).split("\n");
+  const qrFits = qrLines.length > 0 && qrLines.length <= height && qrLines.every((line) => displayWidth(plainText(line)) <= width);
+  const bothFit = qrFits && qrLines.length + lines.length <= height;
+  const canToggle = qrFits && !bothFit;
+  const showQrOnly = canToggle && qrOnly;
+  const showQr = bothFit || showQrOnly;
+  const maxStart = Math.max(0, lines.length - height);
+  const start = Math.min(offset, maxStart);
+  let pairingHint = "用地址和令牌手动配对";
+  if (showQr) pairingHint = "用手机相机扫码 · 二维码含访问凭据";
+  else if (!qr) pairingHint = "二维码生成失败，可用地址和令牌配对";
+  else if (!qrFits) pairingHint = "可手动配对，放大终端可扫码";
   useInput((input, key) => {
     if (key.escape || input === "q") close();
     else if (input === "/" || (key.shift && key.tab)) commands();
     else if (key.tab || key.rightArrow) switchTab(1);
     else if (key.leftArrow) switchTab(-1);
     else if (input === "r") setCycle((value) => value + 1);
+    else if (input === "m" && canToggle) setQrOnly((value) => !value);
+    else if (key.pageUp) setOffset(Math.max(0, start - height));
+    else if (key.pageDown) setOffset(Math.min(maxStart, start + height));
   }, { isActive: active });
-  const fits = state?.qr?.split("\n").every((line) => displayWidth(plainText(line)) <= width);
   return (
     <Box flexDirection="column">
-      {state === undefined ? <Hint>正在生成二维码…</Hint>
-        : state.qr === undefined ? <Text color={theme.warning} wrap="truncate-end">{state.error ?? "没有可配对的地址，请检查本机通道或添加 Relay"}</Text>
+      {state === undefined ? <Hint>正在读取配对信息…</Hint>
+        : !details ? <Text color={theme.warning} wrap="truncate-end">{state.error ?? "没有可配对的地址，请检查本机通道或添加 Relay"}</Text>
           : <>
-              {fits ? <Text>{state.qr.trimEnd()}</Text> : <Text color={theme.warning} wrap="truncate-end">窗口太窄，放宽终端后可显示二维码</Text>}
-              {fits && <Hint>用手机相机扫码 · 二维码含访问凭据</Hint>}
-              {state.bases?.map((base) => <Hint key={base}>{plainText(base)}</Hint>)}
+              {showQr && <Text>{qr}</Text>}
+              {!showQrOnly && <Text>{lines.slice(start, start + height).join("\n")}</Text>}
+              <Hint>{pairingHint}</Hint>
             </>}
-      <Hint>r 刷新 · Tab 切换 · / 命令 · Esc 返回</Hint>
+      <Hint>
+        {canToggle && (showQrOnly ? "m 地址和令牌 · " : "m 二维码 · ")}
+        {maxStart > 0 && !showQrOnly && "PgUp/PgDn 翻页 · "}
+        r 刷新 · Tab 切换 · / 命令 · Esc 返回
+      </Hint>
     </Box>
   );
 }

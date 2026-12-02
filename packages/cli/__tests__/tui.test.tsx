@@ -113,7 +113,7 @@ function fakeDeps(overrides: Partial<TuiDeps> = {}) {
       rotateToken: () => void rotateToken(envFile),
     },
     relay: async () => 0,
-    pair: async () => ({ qr: "[QR]", bases: ["http://203.0.113.10:8787"] }),
+    pair: async () => ({ qr: "[QR]", bases: ["http://203.0.113.10:8787"], token: "fixture-pair-token" }),
     readLogTail: () => ["line 1", "error: boom"],
     ...overrides,
   };
@@ -133,7 +133,7 @@ async function slashCommand(ui: ReturnType<typeof render>, name: string): Promis
   await settle();
 }
 
-test("首页：像素 Logo、运行摘要、五项菜单与数字直达", async () => {
+test("首页：手机配对可选择或按 p 打开，原数字快捷键仍可直达", async () => {
   const { deps, calls } = fakeDeps();
   const exits: TuiExit[] = [];
   const ui = render(<App deps={deps} onExit={(exit) => exits.push(exit)} />);
@@ -146,6 +146,20 @@ test("首页：像素 Logo、运行摘要、五项菜单与数字直达", async 
   for (const [index, label] of ["进入聊天接管", "配置设置", "检测", "重启", "退出"].entries()) {
     assert.ok(frame.includes(`${index + 1}  ${label}`));
   }
+  assert.match(frame, /p  手机配对/);
+  assert.doesNotMatch(frame, /fixture-pair-token/);
+  await key(ui, "j");
+  await key(ui, "j");
+  await key(ui, "\r");
+  const paired = ui.lastFrame() ?? "";
+  assert.match(paired, /\[QR\]/);
+  assert.ok(paired.includes("http://203.0.113.10:8787"));
+  assert.ok(paired.includes("fixture-pair-token"));
+  await key(ui, "\x1b");
+  assert.doesNotMatch(ui.lastFrame() ?? "", /fixture-pair-token/);
+  await key(ui, "p");
+  assert.match(ui.lastFrame() ?? "", /fixture-pair-token/);
+  await key(ui, "\x1b");
   await key(ui, "1");
   assert.match(ui.lastFrame() ?? "", /会话列表/);
   await key(ui, "\x1b");
@@ -161,6 +175,48 @@ test("首页：像素 Logo、运行摘要、五项菜单与数字直达", async 
   assert.deepEqual(exits, []);
   await key(ui, "5");
   assert.deepEqual(exits, [{ kind: "quit" }]);
+});
+
+test("配对：二维码放不下时仍可读取完整地址与令牌，刷新失败清除旧凭据", async () => {
+  const base = "https://relay.example.com/d/fixture-device-id";
+  const token = "fixture-long-manual-pairing-token-0123456789";
+  const qr = Array.from({ length: 18 }, () => "Q".repeat(36)).join("\n");
+  const { deps } = fakeDeps({ pair: async () => ({ bases: [base], token, qr }) });
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />, 66, 13);
+  await settle();
+  assert.doesNotMatch(ui.lastFrame() ?? "", /Q{5}/);
+  resize(ui, 29, 18);
+  await settle();
+  const manual = (ui.lastFrame() ?? "").replace(/\s/g, "");
+  assert.ok(manual.includes(base));
+  assert.ok(manual.includes(token));
+  deps.pair = async () => { throw new Error("fixture admin unavailable"); };
+  await key(ui, "r");
+  assert.match(ui.lastFrame() ?? "", /fixture admin unavailable/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /fixture-long|relay\.example/);
+  deps.pair = async () => ({ bases: [base], token, qr: undefined });
+  await key(ui, "r");
+  assert.match(ui.lastFrame() ?? "", /二维码生成失败/);
+  assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(token));
+});
+
+test("配对：地址过多时可翻页，并在同一终端切到完整二维码", async () => {
+  const bases = Array.from({ length: 20 }, (_, i) => `https://relay-${i}.example.com/d/test`);
+  const qr = Array.from({ length: 10 }, () => "[QR row]").join("\n");
+  const { deps } = fakeDeps({ pair: async () => ({ qr, bases, token: "fixture-pair-token" }) });
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />, 62, 17);
+  await settle();
+  assert.ok(ui.lastFrame()?.includes(bases[0]!));
+  assert.ok(ui.lastFrame()?.includes("fixture-pair-token"));
+  assert.match(ui.lastFrame() ?? "", /m 二维码/);
+  await key(ui, "\x1b[6~");
+  assert.ok(ui.lastFrame()?.includes(bases.at(-1)!));
+  await key(ui, "m");
+  assert.equal(ui.lastFrame()?.match(/\[QR row\]/g)?.length, 10);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /relay-19/);
+  await key(ui, "m");
+  await key(ui, "\x1b[5~");
+  assert.ok(ui.lastFrame()?.includes("fixture-pair-token"));
 });
 
 test("Logo：宽屏同排、中屏堆叠、窄屏徽章单行", async () => {
@@ -512,7 +568,7 @@ test("斜杠命令：添加 Relay、用新地址扫码、在控制台查看日�
       state: "connected", base: entry.base!, since: now,
     })) }),
   });
-  deps.pair = async () => ({ qr: "[QR]", bases: configuredRelayBases(envFile) });
+  deps.pair = async () => ({ qr: "[QR]", bases: configuredRelayBases(envFile), token: "fixture-pair-token" });
   const ui = render(<App deps={deps} onExit={() => {}} />);
   t.after(ui.unmount);
   await settle();
@@ -855,7 +911,10 @@ test("设置 Tab 切换、本机配对与 Relay 启停、移除确认", async ()
     });
   };
   let pairSignal: AbortSignal | undefined;
-  deps.pair = async (signal) => { pairSignal = signal; return { qr: "[QR]", bases: ["https://device.example.com"] }; };
+  deps.pair = async (signal) => {
+    pairSignal = signal;
+    return { qr: "[QR]", bases: ["https://device.example.com"], token: "fixture-pair-token" };
+  };
   const ui = render(<App deps={deps} onExit={() => {}} initialView="settings" />);
   await settle();
   await key(ui, "\t");

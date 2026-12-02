@@ -161,9 +161,9 @@ Tailscale Serve 或自建 Relay。部署 Relay 后，在 `cr` 中用 `/relay add
 
 ### 04
 
-**扫码配对**
+**手机配对**
 
-在 `cr` 中用 `/pair` 显示二维码，再用 iPhone 扫码
+在 `cr` 首页按 `p` 进入「手机配对」。用 iPhone 扫码，或在 App 中输入页面上的一个地址和令牌。
 
 </td>
 
@@ -225,7 +225,7 @@ cr --version
 | `/relay add` | 添加自建 Relay 或更新密钥。按提示输入地址和密钥，密钥用掩码显示，界面会显示连接结果。 |
 | `/relay status` | 查看 Relay 连接状态和手机访问地址。 |
 | `/relay on` / `/relay off` | 启用或停用 Relay，保留已保存的配置。 |
-| `/pair` | 根据当前连接配置显示配对二维码。首次配置 Tailscale Serve 时，使用 `cr pair --tailscale`。 |
+| `/pair` | 打开「手机配对」，查看二维码、地址和令牌。首次配置 Tailscale Serve 时，使用 `cr pair --tailscale`。 |
 | `/logs` | 查看最近的 daemon 日志，每秒刷新。 |
 | `/config` | 查看或修改 daemon 配置。 |
 | `/search` | 搜索会话，按 Tab 在标题和路径搜索与全文搜索之间切换。 |

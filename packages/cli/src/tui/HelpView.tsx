@@ -20,7 +20,7 @@ export function HelpView({ width, active, close, commands, popover }: {
       <Text bold color={theme.highlight}>快捷键</Text>
       <Rule width={width} />
       <Text bold>首页</Text>
-      <Hint>↑↓ / j k 选择 · Enter 打开 · 1–5 直达 · / 命令 · a 审批</Hint>
+      <Hint>↑↓ / j k 选择 · Enter 打开 · 1–5 直达 · p 手机配对 · / 命令 · a 审批</Hint>
       <Text bold>聊天接管</Text>
       <Hint>↑↓ 选择 · Enter 打开或发送 · Tab 切换焦点 · f 筛选 · Esc 返回</Hint>
       <Hint>PgUp/PgDn 翻历史 · Ctrl+T 切换思考与工具详情</Hint>

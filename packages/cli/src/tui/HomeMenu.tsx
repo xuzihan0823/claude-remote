@@ -9,11 +9,12 @@ import { Hint, Rule, Selection, spinnerAt, useClock } from "./ui.js";
 import { theme } from "./theme.js";
 
 const menu = [
-  { id: "chat", title: "进入聊天接管", description: "向任意会话发消息，实时查看回复与工具调用", short: "实时聊天、工具调用与审批" },
-  { id: "settings", title: "配置设置", description: "管理 daemon、手机配对和 Relay 节点" },
-  { id: "doctor", title: "检测", description: "检查本机连接、Claude CLI 与 Relay" },
-  { id: "restart", title: "重启", description: "原地重启本机 daemon" },
-  { id: "quit", title: "退出", description: "关闭控制台" },
+  { id: "chat", key: "1", title: "进入聊天接管", description: "向任意会话发消息，实时查看回复与工具调用", short: "实时聊天、工具调用与审批" },
+  { id: "settings", key: "2", title: "配置设置", description: "管理 daemon 和 Relay 节点" },
+  { id: "pair", key: "p", title: "手机配对", description: "扫码或用地址和令牌连接手机" },
+  { id: "doctor", key: "3", title: "检测", description: "检查本机连接、Claude CLI 与 Relay" },
+  { id: "restart", key: "4", title: "重启", description: "原地重启本机 daemon" },
+  { id: "quit", key: "5", title: "退出", description: "关闭控制台" },
 ] as const;
 export type HomeAction = (typeof menu)[number]["id"];
 
@@ -32,7 +33,7 @@ export function HomeMenu({ snap, connected, pending, columns, rows, active, busy
   const [selection, setSelection] = useState(0);
   const time = useClock(busy !== undefined, 80);
   const width = Math.max(1, columns - 4);
-  const compact = rows < 23 || popover !== undefined;
+  const compact = rows < 25 || popover !== undefined;
   const online = snap?.reachable === true && !snap.unauthorized;
   const status = snap === undefined ? "连接中…" : snap.unauthorized ? "● token 不匹配" : online ? "● 运行中" : "○ 离线";
   const relay = snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] }).split(/[（；]/, 1)[0];
@@ -42,8 +43,11 @@ export function HomeMenu({ snap, connected, pending, columns, rows, active, busy
       if (key.upArrow || input === "k") setSelection((i) => (i + menu.length - 1) % menu.length);
       else if (key.downArrow || input === "j") setSelection((i) => (i + 1) % menu.length);
       else if (key.return) act(menu[selection]!.id);
-      else if (/^[1-5]$/.test(input)) act(menu[Number(input) - 1]!.id);
-      else shortcuts(input);
+      else {
+        const item = menu.find((entry) => entry.key === input);
+        if (item) act(item.id);
+        else shortcuts(input);
+      }
     }
   }, { isActive: active });
   return (
@@ -63,7 +67,7 @@ export function HomeMenu({ snap, connected, pending, columns, rows, active, busy
       <Box flexDirection="column" width={Math.min(width, 77)}>
         {menu.map((item, i) => (
           <Selection key={item.id} active={selection === i}>
-            <Text color={selection === i ? theme.highlight : theme.text} bold={selection === i} wrap="truncate-end">{i + 1}  {item.title}
+            <Text color={selection === i ? theme.highlight : theme.text} bold={selection === i} wrap="truncate-end">{item.key}  {item.title}
               {compact && width >= 55 ? <Text color={theme.muted}>  {item.description}</Text> : ""}
             </Text>
             {!compact && <Hint>{fit(width < 48 && "short" in item ? item.short : item.description, width - 4, false)}</Hint>}

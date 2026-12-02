@@ -42,7 +42,7 @@ The host needs macOS or Linux, **Node.js 22.13.0 or later**, and an installed an
    - **Same Wi-Fi:** Run `cr config set host 0.0.0.0` and restart the daemon as prompted.
    - **Self-hosted Relay:** [Deploy Relay on a public Linux server](deploy/relay/README.md), then use `/relay add` in the host console. Enter the Relay URL and secret when prompted. The secret is masked.
 3. Download the [latest iPhone `.ipa`](https://github.com/xuzihan0823/claude-remote/releases/latest). Sign it with your own signing setup before sideloading it.
-4. Use `/pair` in the host console and scan the QR code. If you set up Tailscale Serve with `cr pair --tailscale`, you can scan the QR code from that command.
+4. Press `p` on the console home screen to open phone pairing. Scan the QR code with your iPhone, or enter one of the displayed addresses and the token in the app. If you set up Tailscale Serve with `cr pair --tailscale`, you can scan the QR code from that command.
 
 ### Update an npm installation
 
@@ -109,7 +109,7 @@ Run `cr` for the full-screen console. Press `/` to open the command menu or `?` 
 | `/relay add` | Add a self-hosted Relay or update its secret. The console reports the connection result. |
 | `/relay status` | Show Relay connections and phone addresses. |
 | `/relay on` / `/relay off` | Enable or disable Relay while keeping its settings. |
-| `/pair` | Show the pairing QR code for the current connection settings. |
+| `/pair` | Open phone pairing to view the QR code, addresses, and token. |
 | `/logs` | Follow recent daemon logs. The view refreshes every second. |
 | `/config` | View or change daemon settings. |
 | `/search` | Search sessions. Press Tab to switch between title and path search and full-text search. |

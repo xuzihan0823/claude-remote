@@ -107,10 +107,13 @@ test("cr pair, cr relay and TUI use the running daemon's local admin endpoint", 
   assert.ok(stdout.includes(serveBase));
 
   const deps = realDeps(ctx);
+  const staleLocalEnv = { ...ctx.env, token: "stale-local-test-token" };
+  assert.equal((await realDeps({ ...ctx, env: staleLocalEnv }).pair())?.token, info.token);
   const screen = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
   try {
     for (let attempt = 0; attempt < 40 && !screen.lastFrame()?.includes(serveBase); attempt += 1) await delay(50);
     assert.ok(screen.lastFrame()?.includes(serveBase));
+    assert.ok(screen.lastFrame()?.includes(token));
   } finally {
     screen.unmount();
   }
@@ -136,4 +139,8 @@ test("cr pair, cr relay and TUI use the running daemon's local admin endpoint", 
   await stop(running, "SIGTERM");
   if (process.platform !== "win32") await assert.rejects(stat(ctx.env.adminSocketPath), { code: "ENOENT" });
   await assert.rejects(cr(["pair"]), /无法连接 daemon 的本机管理 Socket.*确认 daemon 已启动/);
+
+  const bases = Array.from({ length: 100 }, (_, i) => `https://relay-${i}.example.com/d/test-device`);
+  t.mock.method(ctx.admin, "pairInfo", async () => ({ ...info, bases }));
+  assert.deepEqual(await deps.pair(), { bases, token, qr: undefined });
 });

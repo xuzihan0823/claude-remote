@@ -248,7 +248,7 @@ export function App({ deps, onExit, initialView = "home" }: {
     { name: "home", label: "返回首页", run: () => { returnTo.current = home; go(home); } },
     { name: "chat", label: "进入聊天接管", run: () => { if (route.view !== "chat") go({ view: "chat" }); } },
     { name: "settings", label: "Daemon 配置", run: () => go({ view: "settings" }) },
-    { name: "pair", label: "手机配对二维码", run: () => go({ view: "pair", revision: (route.revision ?? 0) + 1 }) },
+    { name: "pair", label: "手机配对", run: () => go({ view: "pair", revision: (route.revision ?? 0) + 1 }) },
     { name: "relay", label: "管理 Relay 节点", run: () => openRelay() },
     { name: "check", label: "检测本机与 Relay", run: () => goFromHere({ view: "doctor", revision: (route.revision ?? 0) + 1 }) },
     { name: "logs", label: "查看 daemon 日志", run: () => goFromHere({ view: "logs" }) },
@@ -290,12 +290,11 @@ export function App({ deps, onExit, initialView = "home" }: {
     else if (input === "r") restart();
     else if (input === "s") void control(snap?.reachable ? "down" : "up");
     else if (input === "c") go({ view: "settings" });
-    else if (input === "p") go({ view: "pair" });
     else if (input === "l") goFromHere({ view: "logs" });
     else if (input === "g") refresh();
   };
   const homeLogoRows = columns >= 88 ? 3 : columns >= 52 ? 7 : 1;
-  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 12 : 15)));
+  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 13 : 15)));
   const popover = paletteOpen ? <SlashPopover commands={commands} maxItems={maxItems}
     width={route.view === "chat" && columns >= CHAT_SPLIT_AT && snap?.sessions.length ? width - CHAT_SIDEBAR - 3 : width}
     close={() => setPaletteOpen(false)} /> : undefined;
