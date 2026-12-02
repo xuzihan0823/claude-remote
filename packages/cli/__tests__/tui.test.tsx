@@ -113,6 +113,7 @@ function fakeDeps(overrides: Partial<TuiDeps> = {}) {
       rotateToken: () => void rotateToken(envFile),
     },
     relay: async () => 0,
+    configureTailscale: async () => ({ base: "https://mac.example.ts.net", refreshed: true }),
     pair: async () => ({ qr: "[QR]", bases: ["http://203.0.113.10:8787"], token: "fixture-pair-token" }),
     readLogTail: () => ["line 1", "error: boom"],
     ...overrides,
@@ -217,6 +218,98 @@ test("配对：地址过多时可翻页，并在同一终端切到完整二维�
   await key(ui, "m");
   await key(ui, "\x1b[5~");
   assert.ok(ui.lastFrame()?.includes("fixture-pair-token"));
+});
+
+test("首页配对内接入 Tailscale：展示完整授权链接，完成后刷新二维码、地址和原令牌", async () => {
+  const relay = "https://relay.example.com/d/test";
+  const base = "https://mac.example.ts.net:8443";
+  const consent = "https://login.example.com/authorize/fixture-consent";
+  let configured = false;
+  let attempts = 0;
+  let finish: (() => void) | undefined;
+  const { deps, calls } = fakeDeps({
+    pair: async () => ({ qr: configured ? "[new QR]" : "[old QR]", token: "fixture-pair-token", bases: configured ? [relay, base] : [relay] }),
+    configureTailscale: async (out) => {
+      attempts++;
+      out(consent);
+      await new Promise<void>((resolve) => { finish = resolve; });
+      configured = true;
+      return { base, refreshed: true };
+    },
+  });
+  const ui = render(<App deps={deps} onExit={() => assert.fail("控制台意外退出")} />, 40, 22);
+  await settle();
+  await key(ui, "p");
+  assert.match(ui.lastFrame() ?? "", /t 接入 Tailscale/);
+  assert.equal(attempts, 0);
+  await key(ui, "t");
+  assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(consent));
+  assert.doesNotMatch(ui.lastFrame() ?? "", /old QR|fixture-pair-token/);
+  await key(ui, "t");
+  assert.equal(attempts, 1);
+  finish!();
+  await settle();
+  const paired = ui.lastFrame() ?? "";
+  assert.match(paired, /new QR/);
+  for (const value of [base, relay, "fixture-pair-token"]) assert.ok(paired.replace(/\s/g, "").includes(value));
+  assert.equal(calls.restarts, 0);
+  assert.equal(calls.closed, 0);
+});
+
+test("配对内接入 Tailscale：授权失败可重试，保存后通知失败也显示可用地址", async () => {
+  const base = "https://mac.example.ts.net";
+  const consent = "https://login.example.com/consent";
+  let attempts = 0;
+  const { deps } = fakeDeps({
+    pair: async () => undefined,
+    configureTailscale: async (out) => {
+      if (++attempts === 1) {
+        out(consent);
+        throw new Error("尚需授权");
+      }
+      return { base, refreshed: false };
+    },
+  });
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle();
+  await key(ui, "t");
+  assert.match(ui.lastFrame() ?? "", /尚需授权/);
+  assert.ok(ui.lastFrame()?.includes(consent));
+  await key(ui, "t");
+  assert.equal(attempts, 2);
+  assert.match(ui.lastFrame() ?? "", /地址已保存/);
+  assert.ok(ui.lastFrame()?.includes(base));
+  assert.doesNotMatch(ui.lastFrame() ?? "", /尚需授权/);
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /没有可配对的地址/);
+});
+
+test("配对内接入 Tailscale：可取消等候授权，离开后忽略迟到的结果", async () => {
+  const signals: AbortSignal[] = [];
+  const releases: Array<() => void> = [];
+  const { deps } = fakeDeps({
+    configureTailscale: async (out, signal) => {
+      signals.push(signal);
+      await new Promise<void>((resolve) => { releases.push(resolve); });
+      out("迟到的授权链接");
+      return { base: "https://mac.example.ts.net", refreshed: true };
+    },
+  });
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle();
+  await key(ui, "t");
+  await key(ui, "\x1b");
+  assert.equal(signals[0]?.aborted, true);
+  releases[0]!();
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /fixture-pair-token/);
+  await key(ui, "t");
+  await key(ui, "\t");
+  assert.equal(signals[1]?.aborted, true);
+  releases[1]!();
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /a 添加/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /已接入|迟到/);
 });
 
 test("Logo：宽屏同排、中屏堆叠、窄屏徽章单行", async () => {

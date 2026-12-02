@@ -39,13 +39,8 @@ cr
 ### 方案 A：Tailscale Serve（无需额外服务器）
 
 1. 在主机和 iPhone 上安装 Tailscale，并连接同一个 Tailscale 网络。
-2. 保持主机上的 `cr` 运行（或 macOS 已开启 `autostart` 并运行 `cr up`），在另一个终端运行：
-
-   ```sh
-   cr pair --tailscale
-   ```
-
-3. 首次使用 Serve 时，按 Tailscale 提示在浏览器开启 HTTPS，再扫终端二维码。
+2. 在主机的 `cr` 首页按 `p` 进入「手机配对」，再按 `t` 接入 Tailscale。通过脚本或 SSH 操作时，也可在 daemon 运行期间执行 `cr pair --tailscale`。
+3. 若配对页显示授权链接，在浏览器打开并启用 HTTPS Serve。若页面提示重试，授权后按 `t`。配置完成后，页面自动显示更新后的配对信息。
 
 daemon 可以保持默认的 `127.0.0.1`。命令会复用已经指向 daemon 的私有 HTTPS Serve 地址，或在 Tailscale 的 443、8443 端口中选一个空闲端口。已配对且在线的手机会自动收到新地址。
 
@@ -83,7 +78,7 @@ cr relay add https://<RELAY_HOST> <密钥>
 
 ## 第四步：扫码配对
 
-如果第二步执行 `cr pair --tailscale` 时已经完成扫码，可以直接开始使用。需要再次显示配对码时，在主机终端运行（或在 `cr` 全屏控制台里按 `p`）：
+如果第二步已扫码，可以直接开始使用。需要再次配对时，在 `cr` 首页按 `p` 打开配对页，也可以在主机终端运行下面的命令。
 
 ```sh
 cr pair

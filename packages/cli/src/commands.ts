@@ -240,7 +240,8 @@ export async function cmdLogs(ctx: Context): Promise<void> {
 export async function cmdPair(ctx: Context, args: string[] = []): Promise<void> {
   if (args.length > 0) {
     if (args.length !== 1 || args[0] !== "--tailscale") throw new Error("用法：cr pair [--tailscale]");
-    await configureTailscaleServe(ctx);
+    const { refreshed } = await configureTailscaleServe(ctx);
+    if (!refreshed) console.log("Serve 地址已保存。若已配对的手机没有显示 Tailscale，请更新并重启 Mac 上的 daemon，再从手机重新连接。");
   }
   const info = await ctx.admin.pairInfo();
   if (info.bases.length === 0) throw new Error("没有可配对的地址");

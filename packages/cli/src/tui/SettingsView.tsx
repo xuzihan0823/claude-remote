@@ -1,6 +1,6 @@
 import { Box, Text, useInput } from "ink";
 import TextInput from "ink-text-input";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import wrapAnsi from "wrap-ansi";
 
 import { displayWidth, fit } from "../format.js";
@@ -178,7 +178,75 @@ function ConfigTab({ deps, snap, width, rows, active, close, commands, switchTab
   );
 }
 
-function PairTab({ deps, width, rows, active, close, commands, switchTab, popover }: SettingsControls): React.JSX.Element {
+function PairTab(props: SettingsControls): React.JSX.Element {
+  const [settingUp, setSettingUp] = useState(false);
+  const { flash } = props;
+  const complete = useCallback(() => {
+    setSettingUp(false);
+    flash("已接入 Tailscale");
+  }, [flash]);
+  return settingUp
+    ? <TailscaleSetup {...props} close={() => setSettingUp(false)} complete={complete} />
+    : <PairInfoView {...props} configure={() => setSettingUp(true)} />;
+}
+
+function TailscaleSetup({ deps, width, rows, active, close, commands, switchTab, popover, complete }: SettingsControls & {
+  complete: () => void;
+}): React.JSX.Element {
+  const [attempt, setAttempt] = useState(0);
+  const [output, setOutput] = useState<string[]>([]);
+  const [error, setError] = useState<string>();
+  const [offset, setOffset] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    setOutput([]);
+    setError(undefined);
+    setOffset(0);
+    const report = (line: string): void => {
+      const text = plainText(line).trim();
+      if (!signal.aborted && text) setOutput((lines) => [...lines.slice(-63), text]);
+    };
+    void deps.configureTailscale(report, signal).then(({ base, refreshed }) => {
+      if (signal.aborted) return;
+      if (refreshed) complete();
+      else {
+        setError("地址已保存，但未能通知 daemon。请重试，或在手机上用此地址和原令牌配对。");
+        setOutput([base]);
+        setOffset(0);
+      }
+    }, (reason: unknown) => {
+      if (!signal.aborted) { setError(errorText(reason)); setOffset(0); }
+    });
+    return () => controller.abort();
+  }, [attempt, deps, complete]);
+
+  const height = Math.max(1, rows - (popover ? 14 : 4));
+  const body = [error, ...output].filter(Boolean).join("\n") || "首次启用时，请在浏览器打开 Tailscale 提供的授权链接。";
+  const lines = wrapAnsi(body, width, { hard: true, trim: false }).split("\n");
+  const maxStart = Math.max(0, lines.length - height);
+  const start = Math.min(offset, maxStart);
+  useInput((input, key) => {
+    if (key.escape || input === "q") close();
+    else if (input === "/" || (key.shift && key.tab)) commands();
+    else if (key.tab || key.rightArrow) switchTab(1);
+    else if (key.leftArrow) switchTab(-1);
+    else if (key.pageUp) setOffset(Math.max(0, start - height));
+    else if (key.pageDown) setOffset(Math.min(maxStart, start + height));
+    else if (input === "t" && error && !key.ctrl && !key.meta && key.eventType !== "repeat") setAttempt((value) => value + 1);
+  }, { isActive: active });
+  return (
+    <Box flexDirection="column">
+      <Text color={error ? theme.warning : theme.accent}>{error ? "接入 Tailscale" : "正在接入 Tailscale…"}</Text>
+      <Text>{lines.slice(start, start + height).join("\n")}</Text>
+      <Hint>{error ? "t 重试 · Esc 返回配对" : "Esc 取消"}{maxStart > 0 && " · PgUp/PgDn 翻页"}</Hint>
+    </Box>
+  );
+}
+
+function PairInfoView({ deps, width, rows, active, close, commands, switchTab, popover, configure }: SettingsControls & {
+  configure: () => void;
+}): React.JSX.Element {
   const [state, setState] = useState<{ details?: PairingDetails; error?: string }>();
   const [cycle, setCycle] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -216,6 +284,7 @@ function PairTab({ deps, width, rows, active, close, commands, switchTab, popove
     else if (input === "/" || (key.shift && key.tab)) commands();
     else if (key.tab || key.rightArrow) switchTab(1);
     else if (key.leftArrow) switchTab(-1);
+    else if (input === "t" && !key.ctrl && !key.meta && key.eventType !== "repeat") configure();
     else if (input === "r") setCycle((value) => value + 1);
     else if (input === "m" && canToggle) setQrOnly((value) => !value);
     else if (key.pageUp) setOffset(Math.max(0, start - height));
@@ -231,6 +300,7 @@ function PairTab({ deps, width, rows, active, close, commands, switchTab, popove
               <Hint>{pairingHint}</Hint>
             </>}
       <Hint>
+        {"t 接入 Tailscale · "}
         {canToggle && (showQrOnly ? "m 地址和令牌 · " : "m 二维码 · ")}
         {maxStart > 0 && !showQrOnly && "PgUp/PgDn 翻页 · "}
         r 刷新 · Tab 切换 · / 命令 · Esc 返回

@@ -19,6 +19,7 @@ import {
 import { connectEvents } from "../api.js";
 import { readConfig, rotateToken, setConfig, type ConfigField, type ConfigValue } from "../config.js";
 import { loadCliEnv } from "../env.js";
+import { configureTailscaleServe, type TailscaleSetupResult } from "../tailscale.js";
 
 export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">
   & Partial<Pick<Api, "steer" | "sessions">>;
@@ -39,6 +40,7 @@ export interface TuiDeps {
   };
   relay: (args: string[], out: (line: string) => void, signal: AbortSignal) => Promise<number>;
   pair: (signal?: AbortSignal) => Promise<PairingDetails | undefined>;
+  configureTailscale: (out: (line: string) => void, signal: AbortSignal) => Promise<TailscaleSetupResult>;
   localChannels?: (signal: AbortSignal) => Promise<string[]>;
   claudeVersion?: (signal: AbortSignal) => Promise<string>;
   readLogTail: (maxLines: number) => string[];
@@ -119,6 +121,7 @@ export function realDeps(ctx: Context): TuiDeps {
           },
         },
     relay: (args, out, signal) => runContextRelay(ctx, args, out, signal),
+    configureTailscale: (out, signal) => configureTailscaleServe(ctx, out, signal),
     localChannels: async (signal) => (await ctx.admin.pairInfo(signal)).bases,
     claudeVersion: async (signal) => {
       const { stdout } = await promisify(execFile)(claudeBin(ctx.env.envFile), ["--version"], { signal, timeout: 2500,
