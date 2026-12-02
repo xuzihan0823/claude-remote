@@ -899,11 +899,15 @@ export class TurnRunner {
     }
     if (this.#metadataClosing || options.signal.aborted) return { error: "sdk_unavailable" };
     const controller = new AbortController();
+    let dispatched = false;
+    const abortBeforeDispatch = (): void => {
+      if (!dispatched) controller.abort();
+    };
+    options.signal.addEventListener("abort", abortBeforeDispatch, { once: true });
     const signal = AbortSignal.any([controller.signal, options.signal]);
     this.#rewinds.set(key, controller);
     this.#gate.beginRun(sessionId);
     let sdk: SdkQueryHandle | undefined;
-    let dispatched = false;
     try {
       const rewind = startSdkQuery({
         cwd, resume: file, signal: controller.signal, rewindControl: true,
@@ -925,14 +929,17 @@ export class TurnRunner {
       return { error: error instanceof Error && error.message.startsWith("Failed to rewind:")
         ? "rewind_failed" : "rewind_outcome_unknown" };
     } finally {
-      try {
-        await sdk?.closeAndWait();
-      } catch {
-        try { sdk?.close(); } catch { /* The SDK transport is already closing. */ }
-      } finally {
-        this.#rewinds.delete(key);
-        this.#safeEndRun(sessionId);
+      options.signal.removeEventListener("abort", abortBeforeDispatch);
+      if (sdk) {
+        const active = sdk;
+        try {
+          await control(() => active.closeAndWait(), new AbortController().signal);
+        } catch {
+          try { active.close(); } catch { /* The SDK transport is already closing. */ }
+        }
       }
+      this.#rewinds.delete(key);
+      this.#safeEndRun(sessionId);
     }
   }
 

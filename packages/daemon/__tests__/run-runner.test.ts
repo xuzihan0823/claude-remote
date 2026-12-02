@@ -513,16 +513,91 @@ test("replacing a Query settles its tasks and fences a delayed stop acknowledgem
   assert.deepEqual(await run.completion, { state: "done" });
 });
 
+const rewindOptions = {
+  sessionId: "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa", cwd: "/tmp/project", file: "/tmp/projects/session.jsonl",
+  userMessageId: "bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb", isCliAlive: async () => false,
+};
+
+for (const phase of ["preview", "CLI preflight"] as const) {
+  test(`rewind interrupts the SDK on disconnect during ${phase} and releases the turn lock`, async () => {
+    const { gate, ended } = stubGate();
+    const { sessionId, cwd } = rewindOptions;
+    const { factory, state } = fakeFactory(async function* () { yield resultMessage("done", "r1", sessionId); });
+    const client = new AbortController();
+    const entered = deferred();
+    const release = deferred();
+    const calls: Array<boolean | undefined> = [];
+    const waitForDisconnect = async () => {
+      entered.resolve();
+      await release.promise;
+    };
+    const runner = new TurnRunner({ gate, permissions: denyAll, queryFactory: (params) => Object.assign(factory(params), {
+      rewindFiles: async (_id: string, options?: { dryRun?: boolean }) => {
+        calls.push(options?.dryRun);
+        if (phase === "preview") await waitForDisconnect();
+        return { canRewind: true };
+      },
+    }) });
+    const pending = runner.rewindFiles({
+      ...rewindOptions, signal: client.signal, dryRun: phase === "preview",
+      isCliAlive: async () => { await waitForDisconnect(); return false; },
+    });
+    await entered.promise;
+    try {
+      client.abort();
+      assert.equal(state.interrupts, 1);
+      assert.deepEqual(await pending, { error: "sdk_unavailable" });
+      assert.deepEqual(calls, [true]);
+      assert.deepEqual(ended, [sessionId]);
+      assert.deepEqual(await runner.startTurn({ sessionId, cwd, text: "continue" }).completion, { state: "done" });
+    } finally {
+      release.resolve();
+    }
+  });
+}
+
+test("rewind falls back to close and releases the turn lock after five seconds of SDK shutdown", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { gate, ended } = stubGate();
+  const { sessionId, cwd } = rewindOptions;
+  const { factory, state } = fakeFactory(async function* () { yield resultMessage("done", "r1", sessionId); });
+  const closing = deferred();
+  const runner = new TurnRunner({ gate, permissions: denyAll, queryFactory: (params) => Object.assign(factory(params), {
+    rewindFiles: async () => ({ canRewind: true }),
+    return: () => {
+      closing.resolve();
+      return new Promise<never>(() => {});
+    },
+  }) });
+  const pending = runner.rewindFiles({ ...rewindOptions, dryRun: true, signal: new AbortController().signal });
+  await closing.promise;
+  t.mock.timers.tick(4_999);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(state.closes, 0);
+  assert.deepEqual(ended, []);
+  assert.throws(() => runner.startTurn({ sessionId, cwd, text: "continue" }), NotIdleError);
+  t.mock.timers.tick(1);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(state.closes, 1);
+  assert.deepEqual(await pending, { result: { canRewind: true } });
+  assert.deepEqual(ended, [sessionId]);
+  assert.deepEqual(await runner.startTurn({ sessionId, cwd, text: "continue" }).completion, { state: "done" });
+});
+
 test("rewind reserves the turn lock through SDK shutdown, including UUID case variants", async () => {
   const { gate, begun, ended } = stubGate();
+  const client = new AbortController();
+  let interrupts = 0;
   const closing = deferred();
   const release = deferred();
   const calls: Array<boolean | undefined> = [];
   const factory: QueryFactory = () => {
     const generator = (async function* () {})();
     return Object.assign(generator, {
+      interrupt: async () => { interrupts += 1; },
       rewindFiles: async (_id: string, options?: { dryRun?: boolean }) => {
         calls.push(options?.dryRun);
+        if (options?.dryRun === false) client.abort();
         return { canRewind: true };
       },
       return: async () => {
@@ -533,16 +608,13 @@ test("rewind reserves the turn lock through SDK shutdown, including UUID case va
     }) as unknown as SdkQuery;
   };
   const runner = new TurnRunner({ gate, permissions: denyAll, queryFactory: factory });
-  const sessionId = "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa";
-  const options = {
-    sessionId, cwd: "/tmp/project", file: "/tmp/projects/session.jsonl", dryRun: false,
-    userMessageId: "bbbbbbbb-1111-4111-8111-bbbbbbbbbbbb", signal: new AbortController().signal,
-    isCliAlive: async () => false,
-  };
-  const pending = runner.rewindFiles(options);
+  const { sessionId } = rewindOptions;
+  const options = { ...rewindOptions, dryRun: false, signal: new AbortController().signal };
+  const pending = runner.rewindFiles({ ...options, signal: client.signal });
   await closing.promise;
   try {
     assert.deepEqual(calls, [true, false]);
+    assert.equal(interrupts, 0);
     assert.equal(runner.activeRunId(sessionId), undefined);
     assert.throws(() => runner.startTurn({ ...options, sessionId: sessionId.toUpperCase(), text: "continue" }), NotIdleError);
     await assert.rejects(runner.rewindFiles(options), NotIdleError);
