@@ -5,10 +5,12 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 
 import { ApiError, type ApprovalCard, type SearchMatch, type ServerFrame, type SessionStatus, type SessionSummary } from "../api.js";
 import { displayWidth, fit, projectName, relativeTime, STATUS_ICON, STATUS_LABEL } from "../format.js";
-import { ApprovalPanel, useApprovalInput, type Decide } from "./ApprovalsView.js";
+import { ActionBar, type MenuAction } from "./ActionBar.js";
+import { ApprovalPanel, type Decide } from "./ApprovalsView.js";
 import { appendMessages, applyFrame, applySteer, emptyChat, type Outgoing } from "./chat-state.js";
 import type { DaemonSnapshot, TuiDeps } from "./deps.js";
 import { MessageStream, messageLines } from "./MessageStream.js";
+import { useMouseScroll } from "./mouse-scroll.js";
 import { statusColor, symbols, theme } from "./theme.js";
 import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
 
@@ -17,6 +19,10 @@ export const CHAT_SIDEBAR = 34;
 type Session = SessionSummary & { match?: SearchMatch };
 export type ListenSession = (id: string, frame: (frame: ServerFrame) => void, connection: (connected: boolean) => void) => () => void;
 export type ChatActions = { abort: () => void; resume: () => void; search: () => void };
+type ThreadActions = Pick<ChatActions, "abort" | "resume"> & {
+  details: () => void;
+  clearOrHandledCtrlC: () => boolean;
+};
 
 type ChatProps = {
   deps: TuiDeps;
@@ -30,27 +36,31 @@ type ChatProps = {
   initialFocus?: "search" | "compose";
   popover: ReactNode;
   commands: () => void;
+  help: () => void;
   close: () => void;
   approvals: () => void;
   resume: (session: SessionSummary) => void;
   flash: (message: string) => void;
   listen: ListenSession;
   register: (actions: ChatActions) => () => void;
+  registerCtrlC: (handler: () => boolean) => () => void;
   decide: Decide;
   decisionEnabled: boolean;
 };
 
 export function ChatView(props: ChatProps): React.JSX.Element {
-  const { deps, snap, statuses, width, rows, columns, active, commands, close, approvals, flash, register } = props;
+  const { deps, snap, statuses, width, rows, columns, active, commands, help, close, approvals, flash, register, registerCtrlC } = props;
   const wide = columns >= CHAT_SPLIT_AT;
   const [focus, setFocus] = useState<"list" | "search" | "compose">(props.initialFocus ?? "list");
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [inlineId, setInlineId] = useState<string>();
   const [selected, setSelected] = useState<string>();
   const [query, setQuery] = useState("");
   const [full, setFull] = useState(false);
   const [search, setSearch] = useState<{ query: string; full: boolean; items: Session[] }>();
   const [more, setMore] = useState<{ offset: number; items: Session[] }>();
   const pageRequest = useRef<AbortController | undefined>(undefined);
-  const thread = useRef<Omit<ChatActions, "search"> | undefined>(undefined);
+  const thread = useRef<ThreadActions | undefined>(undefined);
   const api = deps.api;
   const q = query.trim();
   const matches = search?.query === q && search.full === full ? search.items : undefined;
@@ -108,17 +118,21 @@ export function ChatView(props: ChatProps): React.JSX.Element {
 
   const selectionIndex = Math.max(0, sessions.findIndex((session) => session.sessionId === selected));
   const session = sessions[selectionIndex];
+  const card = props.pending.find((item) => item.sessionId === session?.sessionId);
+  const editingApproval = !!card && card.interactionId === inlineId && props.decisionEnabled;
+  useEffect(() => { if (!editingApproval) setInlineId(undefined); }, [editingApproval]);
+  const finishApproval = (): void => { setInlineId(undefined); setFocus("compose"); };
   const currentStatus = session ? statuses.get(session.sessionId) ?? session.status : undefined;
   const showList = wide || focus !== "compose" || !session;
   const showThread = !!session && (wide || focus === "compose");
   const listWidth = wide ? CHAT_SIDEBAR : width;
   const threadWidth = wide ? width - CHAT_SIDEBAR - 3 : width;
-  const listRows = Math.max(1, Math.floor((rows - (!showThread && props.popover ? 12 : 5)) / 2));
+  const listRows = Math.max(1, Math.floor((rows - (!showThread && props.popover ? 14 : 7)) / 2));
   const start = Math.max(0, Math.min(selectionIndex - listRows + 1, sessions.length - listRows));
   const showMore = q === "" && api?.sessions !== undefined && nextOffset < total;
 
   useLayoutEffect(() => register({
-    search: () => setFocus("search"),
+    search: () => { setToolsOpen(false); setFocus("search"); },
     abort: () => { if (thread.current) thread.current.abort(); else flash("请先打开会话"); },
     resume: () => {
       if (thread.current) thread.current.resume();
@@ -127,27 +141,41 @@ export function ChatView(props: ChatProps): React.JSX.Element {
     },
   }), [currentStatus, flash, props.resume, register, session]);
 
+  useEffect(() => {
+    return registerCtrlC(() => {
+      if (editingApproval) { finishApproval(); return true; }
+      if (toolsOpen) { setToolsOpen(false); return true; }
+      if (focus === "search" && query !== "") { setQuery(""); setSearch(undefined); return true; }
+      if (focus === "compose" && thread.current?.clearOrHandledCtrlC()) return true;
+      return false;
+    });
+  }, [editingApproval, focus, query, registerCtrlC, toolsOpen]);
+
   useInput((input, key) => {
+    if (editingApproval) { if (key.escape || key.tab) finishApproval(); return; }
+    if (toolsOpen) { if (key.escape || key.tab) setToolsOpen(false); return; }
     if (key.ctrl && input === "a") { approvals(); return; }
+    if (key.ctrl && input === "p" && card && props.decisionEnabled) {
+      setToolsOpen(false);
+      setFocus("compose");
+      setInlineId(card.interactionId);
+      return;
+    }
     if (key.ctrl && input === "o") {
       if (thread.current) thread.current.resume();
       else if (session && currentStatus) props.resume({ ...session, status: currentStatus });
       return;
     }
-    if (key.ctrl && (input === "c" || input === "x")) {
-      if (thread.current && (currentStatus === "daemon-driving" || focus === "compose")) thread.current.abort();
-      else if (input === "c") close();
+    if (key.ctrl && input === "x") {
+      if (thread.current) thread.current.abort();
+      else flash("请先打开会话");
       return;
     }
     if (key.shift && key.tab) { commands(); return; }
     if (key.escape) {
-      if (focus === "search" && q !== "") setQuery("");
+      if (focus === "search" && q !== "") { setQuery(""); setSearch(undefined); }
       else if (focus !== "list") setFocus("list");
       else close();
-      return;
-    }
-    if (focus === "compose") {
-      if (key.tab) setFocus("list");
       return;
     }
     if (focus === "search") {
@@ -155,53 +183,104 @@ export function ChatView(props: ChatProps): React.JSX.Element {
       else if (key.tab) setFull((enabled) => !enabled);
       return;
     }
+    if (key.tab) { setToolsOpen(true); return; }
+    if (focus === "compose") return;
     if (input === "/" || input === ":") commands();
-    else if (input === "a") approvals();
+    else if (input === "?") help();
     else if (input === "f") setFocus("search");
-    else if (input === "q") close();
-    else if ((key.return || key.tab) && session) setFocus("compose");
-    else if (key.upArrow || key.downArrow || input === "j" || input === "k" || key.pageDown || key.pageUp) {
-      const delta = key.pageDown ? listRows : key.pageUp ? -listRows : key.downArrow || input === "j" ? 1 : -1;
+    else if ((key.return || (wide && key.rightArrow)) && session) setFocus("compose");
+    else if (key.upArrow || key.downArrow || key.pageDown || key.pageUp) {
+      const delta = key.pageDown ? listRows : key.pageUp ? -listRows : key.downArrow ? 1 : -1;
       const next = sessions[Math.max(0, Math.min(sessions.length - 1, selectionIndex + delta))];
       if (next) setSelected(next.sessionId);
       if (showMore && selectionIndex + delta >= sessions.length - 1) loadMore();
     }
   }, { isActive: active });
 
+  const tools: MenuAction[] = [
+    ...(card && props.decisionEnabled ? [{ label: "处理审批", run: () => { setFocus("compose"); setInlineId(card.interactionId); } }] : []),
+    { label: "筛选会话", run: () => setFocus("search") },
+    ...(showThread ? [{ label: "切换工具详情", run: () => thread.current?.details() }] : []),
+    ...(session ? [{ label: "本地接管", run: () => thread.current ? thread.current.resume() : props.resume({ ...session, status: currentStatus ?? session.status }) }] : []),
+    ...(showThread && currentStatus === "daemon-driving" ? [{ label: "中止当前轮次", run: () => thread.current?.abort() }] : []),
+    { label: "全部审批", run: approvals }, { label: "更多操作", run: commands }, { label: "返回首页", run: close },
+  ];
+
+  const footerHint = toolsOpen
+    ? "←→ 选按钮 · Enter 确认 · Esc/Tab 关闭"
+    : focus === "search"
+      ? "输入筛选 · Tab 切换全文 · Enter/↓ 回列表 · Esc 清空/返回"
+      : focus === "compose"
+        ? `${card && props.decisionEnabled ? "Ctrl+P 审批 · " : ""}Enter 发送 · Ctrl+X 中止 · Ctrl+T 详情 · Tab 操作 · Esc 返回列表`
+        : "↑↓ 选会话 · Enter/→ 对话 · f 搜索 · Tab 操作 · ? 帮助 · Esc 返回";
+
   return (
-    <Box flexDirection="row" width={width}>
-      {showList && (
-        <Box flexDirection="column" width={listWidth} flexShrink={0}>
-          <Text bold color={theme.highlight} wrap="truncate-end">会话列表{sessions.length > 0 ? ` · ${q === "" ? total : sessions.length}` : ""}</Text>
-          <Box height={1} overflow="hidden">
-            <Text color={focus === "search" ? theme.highlight : theme.muted}>⌕ </Text>
-            <TextInput value={query} onChange={(value) => { setQuery(value); setSearch(undefined); }}
-              focus={focus === "search" && active} placeholder="f 筛选会话" />
+    <>
+      <Box flexDirection="row" width={width}>
+        {showList && (
+          <Box flexDirection="column" width={listWidth} flexShrink={0}>
+            <Text bold color={focus === "list" && active && !toolsOpen ? theme.highlight : theme.muted} wrap="truncate-end">
+              {focus === "list" && active && !toolsOpen ? "▎ " : ""}会话列表{sessions.length > 0 ? ` · ${q === "" ? total : sessions.length}` : ""}
+            </Text>
+            <Box height={1} overflow="hidden">
+              <Text color={focus === "search" ? theme.highlight : theme.muted}>⌕ </Text>
+              <TextInput value={query} onChange={(value) => { setQuery(value); setSearch(undefined); }}
+                focus={focus === "search" && active} placeholder="按 f 筛选会话" />
+            </Box>
+            {focus === "search" && <Hint>{searching ? "搜索中… · " : ""}Tab 切换：{full ? "全文" : "标题/路径"}</Hint>}
+            {sessions.slice(start, start + listRows).map((item, i) => {
+              const status = statuses.get(item.sessionId) ?? item.status;
+              const selectedRow = i + start === selectionIndex;
+              const snippet = item.match?.field === "content" || item.match?.field === "preview" ? item.match.snippet : undefined;
+              return (
+                <Selection key={item.sessionId} active={selectedRow && focus === "list" && !toolsOpen && active}>
+                  <Text wrap="truncate-end">
+                    <Text color={statusColor[status]}>{STATUS_ICON[status]}</Text>{" "}
+                    {noticeLine(projectName(item.cwd), Math.max(3, listWidth - 17))}
+                    <Text color={theme.muted}>  {relativeTime(item.lastActiveAt)}</Text>
+                  </Text>
+                  <Text color={selectedRow ? theme.text : theme.muted} wrap="truncate-end">
+                    {noticeLine(`${item.title}${snippet ? ` ↳ ${snippet}` : ""}`, listWidth - 4)}
+                  </Text>
+                </Selection>
+              );
+            })}
+            {sessions.length === 0 && <Hint>{searching ? "正在筛选…" : q ? "没有匹配的会话" : snap?.error ?? (snap ? "还没有会话" : "正在加载会话…")}</Hint>}
+            {!showThread && props.popover ? props.popover
+              : <Hint>{showMore && selectionIndex >= sessions.length - 1 ? "↓ 加载更多" : "↑↓ 选择 · Enter 打开"}</Hint>}
           </Box>
-          {focus === "search" && <Hint>{searching ? "搜索中… · " : ""}Tab {full ? "全文" : "标题/路径"}</Hint>}
-          {sessions.slice(start, start + listRows).map((item, i) => {
-            const status = statuses.get(item.sessionId) ?? item.status;
-            const selectedRow = i + start === selectionIndex;
-            const snippet = item.match?.field === "content" || item.match?.field === "preview" ? item.match.snippet : undefined;
-            return (
-              <Selection key={item.sessionId} active={selectedRow}>
-                <Text wrap="truncate-end"><Text color={statusColor[status]}>{STATUS_ICON[status]}</Text> {noticeLine(projectName(item.cwd), Math.max(3, listWidth - 17))}
-                  <Text color={theme.muted}>  {relativeTime(item.lastActiveAt)}</Text></Text>
-                <Text color={selectedRow ? theme.text : theme.muted} wrap="truncate-end">{noticeLine(`${item.title}${snippet ? ` ↳ ${snippet}` : ""}`, listWidth - 4)}</Text>
-              </Selection>
-            );
-          })}
-          {sessions.length === 0 && <Hint>{searching ? "正在筛选…" : q ? "没有匹配的会话" : snap?.error ?? (snap ? "还没有会话" : "正在加载会话…")}</Hint>}
-          {!showThread && props.popover ? props.popover
-            : <Hint>{showMore && selectionIndex >= sessions.length - 1 ? "↓ 加载更多 · f 筛选" : "↑↓ 选择 · Enter 打开 · f 筛选"}</Hint>}
-        </Box>
+        )}
+        {showList && showThread && (
+          <Box width={3} flexShrink={0} borderStyle="single" borderLeft borderRight={false} borderTop={false} borderBottom={false} borderColor={theme.line} marginLeft={1} marginRight={-1} />
+        )}
+        {showThread && (
+          <ChatThread
+            key={session.sessionId}
+            {...props}
+            session={{ ...session, status: currentStatus ?? session.status }}
+            width={threadWidth}
+            rows={rows - 2}
+            composing={focus === "compose" && !editingApproval && !toolsOpen}
+            editingApproval={editingApproval}
+            back={finishApproval}
+            active={active && !toolsOpen}
+            thread={thread}
+          />
+        )}
+      </Box>
+      {!props.popover && !editingApproval && (
+        <>
+          {toolsOpen && (
+            <ActionBar
+              width={width}
+              active={active && toolsOpen}
+              actions={tools.map((action) => ({ ...action, run: () => { setToolsOpen(false); action.run(); } }))}
+            />
+          )}
+          <Hint>{noticeLine(footerHint, width)}</Hint>
+        </>
       )}
-      {showList && showThread && <Box width={3} flexShrink={0} borderStyle="single" borderLeft borderRight={false} borderTop={false} borderBottom={false} borderColor={theme.line} marginLeft={1} marginRight={-1} />}
-      {showThread && (
-        <ChatThread key={session.sessionId} {...props} session={{ ...session, status: currentStatus ?? session.status }}
-          width={threadWidth} composing={focus === "compose"} browsing={focus === "list"} thread={thread} />
-      )}
-    </Box>
+    </>
   );
 }
 
@@ -235,11 +314,12 @@ function visibleComposer({ text, cursor }: Composer, width: number): { before: s
   return { before, caret, after };
 }
 
-function ChatThread({ session, composing, browsing, thread, deps, active, width, rows, popover, pending, decisionEnabled, listen, commands, decide, resume }: ChatProps & {
+function ChatThread({ session, composing, editingApproval, back, thread, deps, active, width, rows, popover, pending, decisionEnabled, listen, commands, decide, resume }: ChatProps & {
   session: SessionSummary;
   composing: boolean;
-  browsing: boolean;
-  thread: React.RefObject<Omit<ChatActions, "search"> | undefined>;
+  editingApproval: boolean;
+  back: () => void;
+  thread: React.RefObject<ThreadActions | undefined>;
 }): React.JSX.Element {
   const [state, setState] = useState(emptyChat);
   const [composer, setComposer] = useState(emptyComposer);
@@ -258,7 +338,6 @@ function ChatThread({ session, composing, browsing, thread, deps, active, width,
   const status = state.status ?? session.status;
   const driving = status === "daemon-driving";
   const card = pending.find((item) => item.sessionId === sessionId);
-  const approval = useApprovalInput(card, decide, decisionEnabled);
   const lines = useMemo(() => messageLines(state, status, width, expanded), [expanded, state, status, width]);
   const time = useClock(driving || sending || lines.some((line) => line.spin), 80);
 
@@ -381,13 +460,23 @@ function ChatThread({ session, composing, browsing, thread, deps, active, width,
     ).finally(() => { if (!controller.signal.aborted) stop.current = undefined; });
   };
   useLayoutEffect(() => {
-    const actions = { abort, resume: () => resume({ ...session, status }) };
+    const actions: ThreadActions = {
+      abort,
+      resume: () => resume({ ...session, status }),
+      details: () => setExpanded((value) => !value),
+      clearOrHandledCtrlC: () => {
+        if (composer.text !== "") {
+          setComposer(emptyComposer);
+          return true;
+        }
+        return false;
+      },
+    };
     thread.current = actions;
     return () => { if (thread.current === actions) thread.current = undefined; };
   });
 
-  const optionLimit = Math.min(9, Math.max(0, rows - 17));
-  const approvalRows = card ? 3 + (approval.question ? Math.min(optionLimit, approval.question.options.length) : 1) : 0;
+  const approvalRows = card ? editingApproval ? Math.max(5, Math.floor(rows / 2)) : 4 : 0;
   const height = Math.max(1, rows - 6 - approvalRows - Number(driving || sending) - Number(Boolean(notice || state.runError)) - (popover ? 9 : 0));
   const maxStart = Math.max(0, lines.length - height);
   const anchorIndex = anchor === undefined ? -1 : lines.findIndex((line) => line.id === anchor.id);
@@ -398,17 +487,22 @@ function ChatThread({ session, composing, browsing, thread, deps, active, width,
     const line = lines[next];
     setAnchor(next >= maxStart || !line ? undefined : { id: line.id, index: next });
   };
+
+  useMouseScroll((event) => scroll(event.direction === "up" ? -event.lines : event.lines), active && !editingApproval);
+
   const paste = (text: string): void => {
     const insertion = plainText(text.replace(/\r\n?/g, "\n"));
     if (insertion !== "") setComposer((current) => editComposer(current, insertion));
   };
   usePaste(paste, { isActive: active && composing });
   useInput((input, key) => {
+    if (editingApproval) return;
     if (composing && (key.pageUp || key.pageDown)) { scroll((key.pageUp ? -1 : 1) * Math.max(1, height - 1)); return; }
     if (key.ctrl && input === "t") { setExpanded((value) => !value); return; }
-    if (browsing && key.return) return;
-    if ((composing || browsing) && composer.text === "" && card && optionLimit >= (approval.question?.options.length ?? 0)
-      && approval.handle(input, key)) return;
+    if (composing && composer.text === "" && (key.upArrow || key.downArrow)) {
+      scroll(key.upArrow ? -3 : 3);
+      return;
+    }
     if (!composing || key.ctrl || key.meta || key.super || key.escape || key.tab || key.upArrow || key.downArrow) return;
     if (composer.text === "" && input === "/") { commands(); return; }
     if (key.return) { send(); return; }
@@ -419,27 +513,62 @@ function ChatThread({ session, composing, browsing, thread, deps, active, width,
   }, { isActive: active });
 
   const { before, caret, after } = visibleComposer(composer, Math.max(1, width - 6));
-  const placeholder = !api ? "daemon 未连接" : !composing ? "Enter 聚焦输入" : driving ? "补充引导消息" : "输入消息 · / 命令";
+  const placeholder = !api
+    ? "daemon 未连接"
+    : !composing
+      ? "按 Enter 或 → 聚焦输入"
+      : status === "terminal-driving"
+        ? "终端正在使用中，在原终端 /exit 后可发消息"
+        : driving
+          ? "输入补充引导消息（发送后在轮次边界生效）"
+          : "输入消息（空输入时 ↑↓ 或滚轮可翻历史）";
+  const statusText = status === "terminal-driving"
+    ? `${STATUS_ICON[status]} 终端正在使用（先在终端 /exit 后可发消息）`
+    : `${STATUS_ICON[status]} ${STATUS_LABEL[status]}`;
+
   return (
     <Box flexDirection="column" width={width} flexShrink={0}>
       <Text bold wrap="truncate-end">
-        <Text color={statusColor[status]}>{STATUS_ICON[status]} {STATUS_LABEL[status]}</Text>
-        {"  "}{noticeLine(session.title, width - 13)}{anchor && <Text color={theme.warning}> · 已上翻 {maxStart - start} 行</Text>}
+        <Text color={statusColor[status]}>{statusText}</Text>
+        {"  "}{noticeLine(session.title, Math.max(1, width - (status === "terminal-driving" ? 36 : 13)))}
+        {anchor && <Text color={theme.warning}> · 已上翻 {maxStart - start} 行</Text>}
       </Text>
       <Rule width={width} />
       <MessageStream lines={lines.slice(start, start + height)} time={time} width={width} height={height}
         empty={loading ? "正在载入消息…" : "还没有消息"} />
       {notice || state.runError ? <Text color={theme.warning} wrap="truncate-end">{noticeLine(notice ?? `运行出错：${state.runError}`, width)}</Text> : null}
-      {driving || sending ? <Text color={theme.accent} wrap="truncate-end">{spinnerAt(time)} {driving ? "Claude 正在思考/执行… · Ctrl+C 中止" : "正在发送…"}</Text> : null}
-      {card && <ApprovalPanel key={card.interactionId} card={card} controls={approval} width={width} optionLimit={optionLimit}
-        decisionEnabled={decisionEnabled} keyboardReady={(composing || browsing) && active && !composer.text} />}
+      {driving || sending ? <Text color={theme.accent} wrap="truncate-end">{spinnerAt(time)} {driving ? "Claude 正在思考/执行…" : "正在发送…"}</Text> : null}
+      {card && (
+        <ApprovalPanel
+          key={`${card.interactionId}-${editingApproval}`}
+          card={card}
+          width={width}
+          rows={approvalRows}
+          editing={editingApproval}
+          active={active}
+          decisionEnabled={decisionEnabled}
+          decide={decide}
+          back={back}
+        />
+      )}
       {popover}
       <Box borderStyle="round" borderColor={composing && active ? theme.accent : theme.line} paddingX={1} height={3} overflow="hidden">
-        <Text color={theme.accent}>{symbols.selection} </Text>
-        {composer.text !== "" ? <Text color={theme.text} wrap="truncate-end">{before}
-          <Text inverse={active && composing}>{caret}</Text>{after}</Text> : <Hint>{placeholder}</Hint>}
+        <Text color={composing && active ? theme.accent : theme.muted}>{symbols.selection} </Text>
+        {composer.text !== "" ? (
+          <Text color={theme.text} wrap="truncate-end">
+            {before}<Text inverse={active && composing}>{caret}</Text>{after}
+          </Text>
+        ) : <Hint>{placeholder}</Hint>}
       </Box>
-      <Hint>{composing ? "Enter 发送 · Esc 返回列表 · Ctrl+A 审批" : "Tab 输入 · / 命令 · a 审批"}</Hint>
+      <Hint>
+        {editingApproval
+          ? card?.kind === "question"
+            ? "↑↓ 或 1-9 选择 · Enter 确认 · Esc 返回对话"
+            : "←→ 选按钮 · Enter 确认 · Esc 返回对话"
+          : composing
+            ? "Enter 发送 · PgUp/PgDn/滚轮 翻历史 · Esc 返回列表"
+            : "Enter 或 → 进入输入 · 滚轮 翻历史"}
+      </Hint>
     </Box>
   );
 }

@@ -56,7 +56,7 @@ export const HELP = `cr — Claude Remote 控制台
   cr open <id>          在当前终端 claude --resume 接着聊
   cr uninstall          移除 launchd 服务（不删数据）
 
-进入控制台后按 /，可使用 /relay add、/pair、/logs、/config 等命令。
+在控制台首页选择「配置设置」可接入 Tailscale 或添加 Relay 节点。按 / 打开命令菜单。
 `;
 
 function touch(file: string): void {
@@ -240,7 +240,8 @@ export async function cmdLogs(ctx: Context): Promise<void> {
 export async function cmdPair(ctx: Context, args: string[] = []): Promise<void> {
   if (args.length > 0) {
     if (args.length !== 1 || args[0] !== "--tailscale") throw new Error("用法：cr pair [--tailscale]");
-    await configureTailscaleServe(ctx);
+    const { refreshed } = await configureTailscaleServe(ctx);
+    if (!refreshed) console.log("Serve 地址已保存。若已配对的手机没有显示 Tailscale，请更新并重启 Mac 上的 daemon，再从手机重新连接。");
   }
   const info = await ctx.admin.pairInfo();
   if (info.bases.length === 0) throw new Error("没有可配对的地址");

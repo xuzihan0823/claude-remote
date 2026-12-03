@@ -114,7 +114,7 @@ export function writeRelayConfig(envFile: string, url: string, secret: string): 
 }
 
 export function setRelayEnabled(envFile: string, on: boolean): void {
-  if (!readRelayFile(envFile).configured) throw new Error("还没有配置 relay，先 cr relay add <地址> <密钥>");
+  if (!readRelayFile(envFile).configured) throw new Error("还没有配置 relay，请先添加 Relay 节点");
   editEnvFile(envFile, (text) => upsertDotenv(text, "RELAY_ENABLED", on ? "on" : "off"));
 }
 
@@ -137,8 +137,8 @@ export function removeRelayConfig(envFile: string, url?: string): boolean {
 export function describeRelayError(code: string | undefined): string {
   switch (code) {
     case "auth": return "relay 密钥错误（与服务器的 RELAY_SECRET 不一致）";
-    case "device_key_mismatch": return "设备私钥与设备 ID 不匹配（重新 cr relay add）";
-    case "invalid_device": return "设备 ID 或私钥格式不对（重新 cr relay add）";
+    case "device_key_mismatch": return "设备私钥与设备 ID 不匹配（请重新添加节点）";
+    case "invalid_device": return "设备 ID 或私钥格式不对（请重新添加节点）";
     case "forbidden": return "relay 拒绝接入（HTTP 403）";
     case "replaced": return "同一设备 ID 在别处接入了 relay（两台 Mac 用了同一份配置？）";
     case "unreachable": return "连不上 relay（检查网络、地址与证书）";
@@ -159,9 +159,9 @@ function relayDetail(status: RelayStatus, now: number): string {
 
 export function relayLine(statuses: RelayStatus[] | undefined, file: RelayFileState, now = Date.now()): string {
   const active = statuses?.filter((status) => status.state !== "disabled") ?? [];
-  if (!file.configured && active.length === 0) return "未配置（cr relay add <地址> <密钥>）";
+  if (!file.configured && active.length === 0) return "未配置";
   if (statuses === undefined) return `${file.enabled ? "已配置" : "已停用"}，daemon 未运行`;
-  if (active.length === 0) return file.enabled ? "配置已写入，daemon 尚未加载（重启 daemon 生效）" : "已停用（cr relay on 恢复）";
+  if (active.length === 0) return file.enabled ? "配置已写入，daemon 尚未加载（重启 daemon 生效）" : "已停用";
   const connected = active.filter((status) => status.state === "connected").length;
   const total = new Set([...file.relays.map((entry) => entry.base ?? entry.url), ...active.map((status, index) => status.base ?? `relay ${index + 1}`)]).size;
   const details = active.flatMap((status, index) => status.state === "error" ? [`${status.base ?? `relay ${index + 1}`}：${relayDetail(status, now)}`] : []);
@@ -256,7 +256,7 @@ async function applyRelay(deps: RelayDeps, expect: Expectation): Promise<number>
     return 0;
   }
   if (reload.kind === "invalid") {
-    deps.out(`✗ relay 配置无效：${reload.message}（cr logs 看详情）`);
+    deps.out(`✗ relay 配置无效：${reload.message}（详情见 daemon 日志）`);
     return 1;
   }
   if (reload.kind === "unsupported") {
@@ -267,7 +267,7 @@ async function applyRelay(deps: RelayDeps, expect: Expectation): Promise<number>
       return 0;
     }
     if (restarted.kind === "unhealthy") {
-      deps.out("✗ 重启后 daemon 没有响应，看看日志：cr logs");
+      deps.out("✗ 重启后 daemon 没有响应，详情见 daemon 日志");
       return 1;
     }
   }
@@ -282,7 +282,7 @@ async function applyRelay(deps: RelayDeps, expect: Expectation): Promise<number>
       deps.out(`✗ ${result.status.base ?? "relay"}：${describeRelayError(result.status.error)}`);
       return 1;
     case "pending":
-      deps.out(expect.kind === "connected" ? "✗ 15 秒内没有连上目标 relay，稍后用 cr relay status 查看（配置未生效时检查 cr logs）" : "✗ daemon 仍在使用 relay（进程环境里的 RELAY_* 会覆盖配置文件，看看 cr logs）");
+      deps.out(expect.kind === "connected" ? "✗ 15 秒内没有连上目标 relay，可在「Relay 节点」查看连接状态" : "✗ daemon 仍在使用 relay（进程环境里的 RELAY_* 会覆盖配置文件，详情见 daemon 日志）");
       return 1;
     case "old_daemon":
       deps.out("✗ 配置已写入，daemon 尚未加载（版本过旧，更新后重启 daemon 生效）");
@@ -381,9 +381,9 @@ export async function runRelay(args: string[], deps: RelayDeps): Promise<number>
       deps.out("✓ relay 在线");
       const { deviceId, reusedKey } = writeRelayConfig(deps.envFile, url, secret);
       deps.out(`✓ 已写入配置（设备 ID ${deviceId}，${reusedKey ? "沿用已有设备私钥" : "已生成设备私钥"}）`);
-      if (previous.relays.some((entry) => entry.url !== url)) deps.out("已有其他 relay；如需替换，用 cr relay remove <旧地址>");
+      if (previous.relays.some((entry) => entry.url !== url)) deps.out("已保留其他 Relay 节点。如需替换旧节点，请在「Relay 节点」中移除旧地址。");
       const code = await applyRelay(deps, { kind: "connected", bases: [relayBase({ url, deviceId })] });
-      if (code === 0) deps.out("已配对的手机下次完整连接这台 Mac 时会同步 relay 地址；新手机用 cr pair 扫码");
+      if (code === 0) deps.out("已配对的手机下次完整连接时会同步地址。新手机可在「手机配对」扫码。");
       return code;
     }
     case "status":

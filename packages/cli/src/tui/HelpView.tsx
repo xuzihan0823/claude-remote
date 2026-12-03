@@ -1,8 +1,9 @@
 import { Box, Text, useInput } from "ink";
 import type { ReactNode } from "react";
 
-import { Hint, Rule } from "./ui.js";
+import { ActionBar } from "./ActionBar.js";
 import { theme } from "./theme.js";
+import { Hint, Rule } from "./ui.js";
 
 export function HelpView({ width, active, close, commands, popover }: {
   width: number;
@@ -12,26 +13,25 @@ export function HelpView({ width, active, close, commands, popover }: {
   popover?: ReactNode;
 }): React.JSX.Element {
   useInput((input, key) => {
-    if (key.escape || input === "q") close();
+    if (key.escape || input === "?") close();
     else if (input === "/") commands();
   }, { isActive: active });
+
   return (
     <Box flexDirection="column">
-      <Text bold color={theme.highlight}>快捷键</Text>
+      <Text bold color={theme.highlight}>控制台快捷键说明</Text>
       <Rule width={width} />
-      <Text bold>首页</Text>
-      <Hint>↑↓ / j k 选择 · Enter 打开 · 1–5 直达 · / 命令 · a 审批</Hint>
-      <Text bold>聊天接管</Text>
-      <Hint>↑↓ 选择 · Enter 打开或发送 · Tab 切换焦点 · f 筛选 · Esc 返回</Hint>
-      <Hint>PgUp/PgDn 翻历史 · Ctrl+T 切换思考与工具详情</Hint>
-      <Hint>Ctrl+C 中止当前轮次 · Ctrl+O 在本地接管空闲会话</Hint>
-      <Hint>输入为空时按 / 打开命令 · a 或 Ctrl+A 查看审批</Hint>
-      <Text bold>审批</Text>
-      <Hint>y 允许一次 · n 拒绝 · 1–9 选择答案</Hint>
-      <Text bold>命令行等价</Text>
-      <Hint>cr ls / search / show / open · 列表、搜索、详情、接管</Hint>
-      <Hint>cr pair / logs / status / relay · 配对、日志、状态、Relay</Hint>
-      {popover ?? <Hint>Esc 返回 · / 命令</Hint>}
+      <Text bold>全局与首页</Text>
+      <Hint>1-7 直接打开菜单 · ↑↓ 选行 · / 打开命令面板 · ? 查看帮助 · q 退出（首页）</Hint>
+      <Hint>Ctrl+C：输入时清空当前输入，其它情况安全退出控制台 · Esc 返回上一页</Hint>
+      <Text bold>方向键与滚轮规范</Text>
+      <Hint>↑↓ 仅用于列表选行或滚动正文；←→ 仅用于底部按钮或进入对话</Hint>
+      <Hint>触控板/鼠标滚轮只滚动聊天、检测、日志与配对说明正文，绝不误选菜单或按钮</Hint>
+      <Text bold>聊天接管与审批</Text>
+      <Hint>Enter / → 进入对话 · f 筛选会话 · 空输入时 ↑↓ 或滚轮翻历史 · Tab 打开操作栏</Hint>
+      <Hint>Ctrl+P 立即处理当前审批 · Ctrl+X 中止运行 · Ctrl+T 展开工具详情 · Ctrl+O 终端接管</Hint>
+      <Hint>提问卡片支持 ↑↓ 或 1-9 直接选择 · 工具审批用 ←→ 选择「返回 / 拒绝 / 允许一次」</Hint>
+      {popover ?? <ActionBar width={width} active={active} actions={[{ label: "返回", run: close }, { label: "更多操作", run: commands }]} />}
     </Box>
   );
 }
