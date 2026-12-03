@@ -29,6 +29,7 @@ export function messageLines(state: ChatState, status: SessionStatus, width: num
   };
   const prose = (id: string, text: string, user: boolean, label = ""): void => {
     if (!text.trim()) return;
+    if (lines.length > 0) line(`${id}:gap`, "", theme.text);
     const heading = user ? `${symbols.bar} 你` : `${symbols.agent} Claude`;
     const background = user ? theme.selected : undefined;
     line(id, noticeLine(label ? `${heading} · ${label}` : heading, limit), user ? theme.text : theme.accent,

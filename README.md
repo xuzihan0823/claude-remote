@@ -36,13 +36,13 @@ The host needs macOS or Linux, **Node.js 22.13.0 or later**, and an installed an
    cr
    ```
 
-2. Pick a network route. Keep `cr` open during pairing. To run a console command, press `/`, type its name, then press Enter.
+2. Open **配置设置** (Settings) on the console home screen. Use the arrow keys to select a route and press Enter.
 
-   - **Tailscale Serve:** Sign the host and iPhone into the same tailnet, then run `cr pair --tailscale` on the host.
-   - **Same Wi-Fi:** Run `cr config set host 0.0.0.0` and restart the daemon as prompted.
-   - **Self-hosted Relay:** [Deploy Relay on a public Linux server](deploy/relay/README.md), then use `/relay add` in the host console. Enter the Relay URL and secret when prompted. The secret is masked.
+   - **Tailscale Serve:** Connect the host and iPhone to the same tailnet, then select **一键配置 Tailscale**. If prompted, open the displayed link in your browser to enable Serve.
+   - **Same Wi-Fi:** Select **监听地址** (listen address), enter `0.0.0.0`, and save.
+   - **Self-hosted Relay:** Select **管理 Relay 节点** → **添加 Relay 节点** (Manage Relay → Add Relay). Enter the URL and secret supplied by your Relay server. The console masks the secret and shows the connection result. [Deploy a Relay](deploy/relay/README.md)
 3. Download the [latest iPhone `.ipa`](https://github.com/xuzihan0823/claude-remote/releases/latest). Sign it with your own signing setup before sideloading it.
-4. Use `/pair` in the host console and scan the QR code. If you set up Tailscale Serve with `cr pair --tailscale`, you can scan the QR code from that command.
+4. Press `3` (or select **3 手机配对** and press Enter) on the home screen. Scan the QR code with your iPhone, or enter one of the displayed addresses and the token in the app.
 
 ### Update an npm installation
 
@@ -64,9 +64,9 @@ Help me deploy and pair claude-remote from https://github.com/xuzihan0823/claude
 2. Check the OS with uname -s. Check that Node.js is at least 22.13.0 and that claude --version works. If a prerequisite is missing, tell me what to install or upgrade. Leave the system Node.js installation to me.
 3. If cr is missing, run npm install -g @anyyu/claude-remote. If I explicitly request a source install from the repository, run pnpm install and node packages/cli/bin/cr.mjs setup instead. Run cr setup to initialize the token and detect Claude Code. On macOS, ask whether I want launchd to keep the daemon running and enable it with cr config set autostart on if I agree. Otherwise keep cr open, or run cr up in the foreground. On Linux, suggest tmux or screen for a persistent terminal.
 4. Ask which network route I want:
-   - Tailscale Serve: Check tailscale status and have me sign the host and iPhone into the same tailnet if needed. With the daemon running, run cr pair --tailscale. If Tailscale asks for browser approval to enable HTTPS, stop and show me the approval link.
+   - Tailscale Serve: Have me connect the host and iPhone to the same tailnet, then choose 一键配置 Tailscale in the host console's 配置设置 page. If Tailscale requires browser approval, show me the link.
    - Same Wi-Fi: Run cr config set host 0.0.0.0, restart the daemon as prompted, then run cr pair.
-   - Self-hosted Relay: With my approval, run curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash on my public Linux server. Check that ports 443 and 80 are available as required. Run the generated cr relay add command on the Claude Code host, then run cr pair.
+   - Self-hosted Relay: With my approval, run curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash on my public Linux server. Check that ports 443 and 80 are available as required. Enter the resulting URL and secret in 配置设置 → 管理 Relay 节点 → 添加 Relay 节点 on the Claude Code host.
 5. Point me to the latest iPhone IPA in GitHub Releases so I can sign and install it, then have me scan the pairing QR code.
 ```
 
@@ -102,14 +102,14 @@ The daemon exposes HTTP APIs, WebSocket, and local pairing endpoints. The root U
 
 ## CLI reference
 
-Run `cr` for the full-screen console. Press `/` to open the command menu or `?` for keyboard shortcuts.
+Run `cr` for the full-screen console. Use the arrow keys with Enter—or press `1`–`7` directly—to open a home menu item. Open **2 配置设置** to configure Tailscale or add a Relay, **5 待审批** to review pending approvals, `/` for the command menu, and `?` for keyboard shortcuts.
 
 | Console command | What it does |
 | --- | --- |
 | `/relay add` | Add a self-hosted Relay or update its secret. The console reports the connection result. |
 | `/relay status` | Show Relay connections and phone addresses. |
 | `/relay on` / `/relay off` | Enable or disable Relay while keeping its settings. |
-| `/pair` | Show the pairing QR code for the current connection settings. |
+| `/pair` | View the pairing QR code, classified addresses, and token (with one-click copy). |
 | `/logs` | Follow recent daemon logs. The view refreshes every second. |
 | `/config` | View or change daemon settings. |
 | `/search` | Search sessions. Press Tab to switch between title and path search and full-text search. |

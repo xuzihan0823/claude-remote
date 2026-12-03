@@ -7,7 +7,11 @@ import { checkRelaySecret, parseRelayUrl } from "../relay.js";
 import { theme } from "./theme.js";
 import { plainText } from "./ui.js";
 
-export function RelayForm({ width, save, active = true }: { width: number; active?: boolean; save: (url: string, secret: string) => void }): React.JSX.Element {
+export function RelayForm({ width, save, active = true }: {
+  width: number;
+  active?: boolean;
+  save: (url: string, secret: string) => void;
+}): React.JSX.Element {
   const [address, setAddress] = useState<string>();
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
@@ -37,13 +41,15 @@ export function RelayForm({ width, save, active = true }: { width: number; activ
 
   return (
     <Box flexDirection="column" paddingX={1}>
-      <Text bold>/relay add</Text>
+      <Text bold color={theme.highlight}>
+        添加 Relay 节点 · {address === undefined ? "第 1/2 步：输入地址" : "第 2/2 步：输入服务器密钥"}
+      </Text>
       {address === undefined ? (
         <Text color={theme.muted}>请输入你信任的 Relay 地址。已有同一地址时会更新密钥。</Text>
       ) : (
-        <Text color={theme.muted}>{fit(plainText(address), width - 2, false)}</Text>
+        <Text color={theme.muted}>节点地址：{fit(plainText(address), Math.max(1, width - 12), false)}</Text>
       )}
-      <Box borderStyle="round" borderColor={theme.line} paddingX={1} height={3} overflow="hidden">
+      <Box borderStyle="round" borderColor={theme.accent} paddingX={1} height={3} overflow="hidden">
         <Text color={theme.accent}>{address === undefined ? "地址 ❯ " : "密钥 ❯ "}</Text>
         <TextInput
           focus={active}
@@ -56,7 +62,7 @@ export function RelayForm({ width, save, active = true }: { width: number; activ
         />
       </Box>
       {error !== "" && <Text color={theme.error}>{error}</Text>}
-      <Text color={theme.muted}>Enter {address === undefined ? "下一步" : "检查并保存"} · Esc 取消</Text>
+      <Text color={theme.muted}>Enter {address === undefined ? "下一步" : "检查并保存"} · Esc / Ctrl+C 取消</Text>
     </Box>
   );
 }

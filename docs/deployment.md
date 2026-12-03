@@ -39,13 +39,8 @@ cr
 ### 方案 A：Tailscale Serve（无需额外服务器）
 
 1. 在主机和 iPhone 上安装 Tailscale，并连接同一个 Tailscale 网络。
-2. 保持主机上的 `cr` 运行（或 macOS 已开启 `autostart` 并运行 `cr up`），在另一个终端运行：
-
-   ```sh
-   cr pair --tailscale
-   ```
-
-3. 首次使用 Serve 时，按 Tailscale 提示在浏览器开启 HTTPS，再扫终端二维码。
+2. 在主机的 `cr` 首页选择「配置设置」，选中第一行「一键配置 Tailscale」并按回车。
+3. 若页面显示授权链接，在浏览器打开并启用 HTTPS Serve。若提示重试，授权后按回车。完成后返回首页按 `3` 进入「手机配对」查看新地址或扫码。
 
 daemon 可以保持默认的 `127.0.0.1`。命令会复用已经指向 daemon 的私有 HTTPS Serve 地址，或在 Tailscale 的 443、8443 端口中选一个空闲端口。已配对且在线的手机会自动收到新地址。
 
@@ -61,11 +56,7 @@ Tailscale 会自动处理直连和 DERP 中继，手机使用同一个 HTTPS 地
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
 ```
 
-脚本会自动安装 Docker、拉取镜像、启动 Relay 与 Caddy（支持直接用公网 IP 申请 HTTPS 证书），并在最后打印一条接入命令，复制到你的主机执行即可：
-
-```sh
-cr relay add https://<RELAY_HOST> <密钥>
-```
+脚本会自动安装 Docker、拉取镜像、启动 Relay 与 Caddy（支持直接用公网 IP 申请 HTTPS 证书），并在最后的接入命令中列出 HTTPS 地址和密钥。在主机的 `cr` 首页选择「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」，分别输入这两项并按回车。密钥以星号显示，保存后页面会显示连接结果。
 
 - 支持同时接入多台自有 Relay 容灾；配置热加载生效，无需重启正在进行的会话。
 - 已配对手机完整连接一次（或热加载同步后）会自动获取新 Relay 地址，无需重新扫码。
@@ -83,7 +74,7 @@ cr relay add https://<RELAY_HOST> <密钥>
 
 ## 第四步：扫码配对
 
-如果第二步执行 `cr pair --tailscale` 时已经完成扫码，可以直接开始使用。需要再次显示配对码时，在主机终端运行（或在 `cr` 全屏控制台里按 `p`）：
+如果第二步已扫码，可以直接开始使用。需要再次配对时，在 `cr` 首页按 `3`（或选中「3 手机配对」并按回车），也可以在主机终端运行下面的命令。
 
 ```sh
 cr pair

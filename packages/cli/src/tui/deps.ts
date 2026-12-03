@@ -1,9 +1,10 @@
 // TUI 的外部依赖接口：真实实现由 main 装配，测试注入假实现。
 
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 
+import type { PairInfo } from "@claude-remote/daemon/pair";
 import type { Api, EventStream, ServerFrame, SessionSummary } from "../api.js";
 import {
   autostartEnabled,
@@ -16,14 +17,19 @@ import {
   type DaemonSnapshot,
 } from "../daemon-control.js";
 import { connectEvents } from "../api.js";
-import { readConfig, rotateToken, setConfig, type ConfigField, type ConfigValue } from "../config.js";
+import { readConfig, rotateToken, setConfig, type ConfigField, type ConfigKey, type ConfigValue } from "../config.js";
 import { loadCliEnv } from "../env.js";
+import { configureTailscaleServe, type TailscaleSetupResult } from "../tailscale.js";
 
 export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">
   & Partial<Pick<Api, "steer" | "sessions">>;
 
+export type PairingDetails = Pick<PairInfo, "bases" | "token"> & { qr: string | undefined };
+
 export interface TuiDeps {
   baseUrl: string;
+  e2eeEnabled?: boolean;
+  copyToClipboard?: (text: string) => Promise<void>;
   api: ApiLike | undefined;
   snapshot: (signal?: AbortSignal, withSessions?: boolean) => Promise<DaemonSnapshot>;
   connect: ((handlers: { onFrame: (f: ServerFrame) => void; onConnection?: (up: boolean) => void }) => EventStream) | undefined;
@@ -35,7 +41,8 @@ export interface TuiDeps {
     restartConfigured?: (signal?: AbortSignal) => Promise<boolean>;
   };
   relay: (args: string[], out: (line: string) => void, signal: AbortSignal) => Promise<number>;
-  pair: (signal?: AbortSignal) => Promise<{ qr: string; bases: string[] } | undefined>;
+  pair: (signal?: AbortSignal) => Promise<PairingDetails | undefined>;
+  configureTailscale: (out: (line: string) => void, signal: AbortSignal) => Promise<TailscaleSetupResult>;
   localChannels?: (signal: AbortSignal) => Promise<string[]>;
   claudeVersion?: (signal: AbortSignal) => Promise<string>;
   readLogTail: (maxLines: number) => string[];
@@ -66,6 +73,41 @@ export function readTailLines(file: string, maxLines: number): string[] {
   }
 }
 
+function copyWithCommand(cmd: string, args: string[], text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["pipe", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => { stderr += chunk; });
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `${cmd} 退出码 ${code ?? "unknown"}`));
+    });
+    child.stdin?.end(text, "utf8");
+  });
+}
+
+async function copyTextToClipboard(text: string): Promise<void> {
+  if (process.platform === "darwin") {
+    await copyWithCommand("pbcopy", [], text);
+    return;
+  }
+  if (process.platform === "win32") {
+    await copyWithCommand("clip", [], text);
+    return;
+  }
+  try {
+    await copyWithCommand("wl-copy", [], text);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      await copyWithCommand("xclip", ["-selection", "clipboard"], text);
+    } else {
+      throw error;
+    }
+  }
+}
+
 export function realDeps(ctx: Context): TuiDeps {
   const darwin = process.platform === "darwin";
   const token = ctx.env.token;
@@ -75,6 +117,8 @@ export function realDeps(ctx: Context): TuiDeps {
   });
   return {
     baseUrl: ctx.env.baseUrl,
+    e2eeEnabled: Boolean(ctx.env.e2eeDesktopPublicKey),
+    copyToClipboard: copyTextToClipboard,
     api: ctx.api,
     snapshot: (signal, withSessions = true) => snapshot(ctx, { withSessions, ...(signal === undefined ? {} : { signal }) }),
     connect:
@@ -116,6 +160,7 @@ export function realDeps(ctx: Context): TuiDeps {
           },
         },
     relay: (args, out, signal) => runContextRelay(ctx, args, out, signal),
+    configureTailscale: (out, signal) => configureTailscaleServe(ctx, out, signal),
     localChannels: async (signal) => (await ctx.admin.pairInfo(signal)).bases,
     claudeVersion: async (signal) => {
       const { stdout } = await promisify(execFile)(claudeBin(ctx.env.envFile), ["--version"], { signal, timeout: 2500,
@@ -128,7 +173,10 @@ export function realDeps(ctx: Context): TuiDeps {
       const info = await ctx.admin.pairInfo(signal);
       signal?.throwIfAborted();
       if (info.bases.length === 0) return undefined;
-      return { qr: await terminalQr(info), bases: info.bases };
+      // 候选地址太多时配对 URI 会超过二维码容量，仍可用同一组地址和令牌手动配对。
+      const qr = await terminalQr(info).catch(() => undefined);
+      signal?.throwIfAborted();
+      return { qr, bases: info.bases, token: info.token };
     },
     readLogTail: (n) => readTailLines(ctx.env.logFile, n),
     config: {
@@ -139,4 +187,4 @@ export function realDeps(ctx: Context): TuiDeps {
   };
 }
 
-export type { ConfigField, ConfigValue, DaemonSnapshot, SessionSummary };
+export type { ConfigField, ConfigKey, ConfigValue, DaemonSnapshot, SessionSummary };

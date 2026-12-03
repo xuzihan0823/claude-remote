@@ -143,7 +143,7 @@ cr 命令行 (packages/cli)：全屏 TUI 控制台 · 启停 · 配对 · Relay 
 
 **打通网络**
 
-Tailscale Serve 或自建 Relay。部署 Relay 后，在 `cr` 中用 `/relay add` 输入地址和密钥。
+在 `cr` 首页打开「配置设置」。Mac 和 iPhone 连上同一个 Tailscale 网络后，选择「一键配置 Tailscale」。已有自建 Relay 时，选择「管理 Relay 节点 → 添加 Relay 节点」，按提示输入地址和密钥。
 
 </td>
 
@@ -161,9 +161,9 @@ Tailscale Serve 或自建 Relay。部署 Relay 后，在 `cr` 中用 `/relay add
 
 ### 04
 
-**扫码配对**
+**手机配对**
 
-在 `cr` 中用 `/pair` 显示二维码，再用 iPhone 扫码
+在 `cr` 首页按 `3`（或选中「3 手机配对」并按回车）。用 iPhone 扫码，或在 App 中输入页面上的一个地址和令牌。
 
 </td>
 
@@ -201,9 +201,9 @@ cr --version
    - 若目标主机为 macOS，询问我是否希望开机自启并在后台常驻；如果我同意，执行 `cr config set autostart on`（否则保持默认随 `cr` 启停）。若目标主机为 Linux（无 `launchd`），提醒我在 `tmux`/`screen` 中保持 `cr` 运行，或使用 `cr up` 前台托管 daemon。
 
 4. 询问我选择哪种手机连接方式，然后按对应分支配置（不要替我默认选择）：
-   - 选项 A（Tailscale Serve，无需额外服务器）：先检查目标主机 `tailscale status`，未连接时让我先在目标主机和 iPhone 登录同一个 Tailscale 网络；确认 daemon 运行后（macOS 自启模式确保 `cr up` 成功；随 `cr` 运行模式提醒我保持 `cr` 运行并在另一个终端操作），执行 `cr pair --tailscale`。若提示需要浏览器授权开启 HTTPS Serve，停下来让我点链接授权后再继续。
+   - 选项 A（Tailscale Serve，无需额外服务器）：让我把目标主机和 iPhone 连上同一个 Tailscale 网络，在 `cr` 首页选择「配置设置 → 一键配置 Tailscale」。若需要浏览器授权，显示链接，等我授权后继续。
    - 选项 B（仅同一 Wi-Fi 局域网直连，主要适用于本机）：执行 `cr config set host 0.0.0.0`，按提示重启或重开 daemon 后运行 `cr pair`。
-   - 选项 C（自建公网 Relay）：指导我（或经我授权后通过 SSH）在公网 Linux 服务器运行 `curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash`（并放行安全组 443/80 端口），取得输出的那条 `cr relay add <地址> <密钥>` 在目标主机上执行，再运行 `cr pair`。
+   - 选项 C（自建公网 Relay）：指导我（或经我授权后通过 SSH）在公网 Linux 服务器运行 `curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash`（并放行安全组 443/80 端口）。在目标主机的「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」分别输入部署得到的地址和密钥，再从首页「手机配对」扫码。
 ```
 
 <div align="center">
@@ -218,14 +218,14 @@ cr --version
 
 ## `cr` 控制台与常用命令
 
-运行 `cr` 进入全屏控制台。按 `/` 打开命令菜单，输入命令名后按 Enter。按 `?` 可查看快捷键。
+运行 `cr` 进入全屏控制台。在首页可用方向键加回车，或直接按数字 `1`–`7` 打开对应项。「2 配置设置」可以接入 Tailscale 或添加 Relay 节点，「5 待审批」可处理工具审批与提问；按 `/` 打开命令菜单，按 `?` 查看快捷键说明。
 
 | 控制台命令 | 用途 |
 |---|---|
 | `/relay add` | 添加自建 Relay 或更新密钥。按提示输入地址和密钥，密钥用掩码显示，界面会显示连接结果。 |
 | `/relay status` | 查看 Relay 连接状态和手机访问地址。 |
 | `/relay on` / `/relay off` | 启用或停用 Relay，保留已保存的配置。 |
-| `/pair` | 根据当前连接配置显示配对二维码。首次配置 Tailscale Serve 时，使用 `cr pair --tailscale`。 |
+| `/pair` | 查看二维码、分类地址和令牌（支持一键复制令牌与地址）。 |
 | `/logs` | 查看最近的 daemon 日志，每秒刷新。 |
 | `/config` | 查看或修改 daemon 配置。 |
 | `/search` | 搜索会话，按 Tab 在标题和路径搜索与全文搜索之间切换。 |
