@@ -141,6 +141,66 @@ test("P1 abort cancels both handed-off and pending supplements and stream failur
   assert.equal(runner.steerReceipt(sessionId, failed)?.state, "failed");
 });
 
+test("context retries after an SDK rejection before system/init without logging SDK payloads", async (t) => {
+  const { runner, queries } = harness();
+  const handle = runner.startTurn({ sessionId, cwd, text: "start" });
+  const query = queries[0]!;
+  const warn = t.mock.method(console, "warn", () => {});
+  query.onContext = async () => { throw Object.assign(new Error("private transcript"), { name: "private credential" }); };
+  assert.deepEqual(await runner.context(sessionId), { status: "unavailable", reason: "sdk_unavailable" });
+  assert.equal(warn.mock.callCount(), 1);
+  assert.doesNotMatch(JSON.stringify(warn.mock.calls[0]?.arguments), /private/);
+
+  delete query.onContext;
+  query.init();
+  await setImmediate();
+  const retry = await runner.context(sessionId);
+  assert.equal(retry.status === "available" && retry.source, "sdk");
+  assert.equal(query.contextCalls, 2);
+  query.result((await query.input()).uuid);
+  await handle.completion;
+});
+
+for (const lateOutcome of ["resolve", "reject"]) {
+  test(`context retries after timeout and ignores a late SDK ${lateOutcome} during the retry`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { runner, queries } = harness();
+    const handle = runner.startTurn({ sessionId, cwd, text: "start" });
+    const query = queries[0]!;
+    let releaseOld!: () => void;
+    const oldGate = new Promise<void>((resolve) => { releaseOld = resolve; });
+    query.onContext = async () => {
+      await oldGate;
+      if (lateOutcome === "reject") throw new Error("late failure");
+    };
+    const first = runner.context(sessionId);
+    const concurrent = runner.context(sessionId);
+    await setImmediate();
+    assert.equal(query.contextCalls, 1);
+    t.mock.timers.tick(5000);
+    assert.deepEqual(await first, { status: "unavailable", reason: "sdk_unavailable" });
+    assert.deepEqual(await concurrent, await first);
+
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => { releaseRetry = resolve; });
+    query.onContext = () => retryGate;
+    const retry = runner.context(sessionId);
+    await setImmediate();
+    assert.equal(query.contextCalls, 2);
+    releaseOld();
+    assert.equal(await Promise.race([retry.then(() => true), setImmediate(false)]), false);
+    const poll = runner.context(sessionId);
+    await setImmediate();
+    assert.equal(query.contextCalls, 2);
+    releaseRetry();
+    const recovered = await retry;
+    assert.equal(recovered.status === "available" && recovered.source, "sdk");
+    assert.deepEqual(await poll, recovered);
+    query.result((await query.input()).uuid);
+    await handle.completion;
+  });
+}
+
 test("P1 discovery runs without a user prompt or persisted session and context is gated", { timeout: 4000 }, async () => {
   const { runner, queries, terminal } = harness();
   const commands = await runner.commands(cwd);

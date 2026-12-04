@@ -145,7 +145,9 @@ test("P1 HTTP and WS discovery, queue receipts, quota and usage reconcile across
   assert.doesNotMatch(JSON.stringify(context.json), /gridRows/);
   assert.equal(query.contextCalls, 1);
   query.contextFailable = true;
-  assert.equal((await h.get(route("context"))).json.reason, "sdk_unavailable");
+  assert.deepEqual(await h.get(route("context")), {
+    status: 200, json: { status: "unavailable", reason: "sdk_unavailable" },
+  });
   query.send({ type: "system", subtype: "local_command_output", uuid: "cmd-output", content: "<local-command-stdout>review result</local-command-stdout>" });
   await live.frame("command-output");
   query.send({ type: "rate_limit_event", uuid: "generic", rate_limit_info: { status: "allowed" } });
@@ -767,6 +769,37 @@ test("relay connector rejects reload before forwarding to the daemon", async (t)
   await connected;
   const result = await wire.fetchJson(`/d/${deviceId}/api/relay/reload?fixture=1`, { token: TOKEN, post: {} });
   assert.deepEqual(result, { status: 403, json: { error: "loopback_only" } });
+});
+
+test("active context falls back to assistant usage on SDK failure or terminal takeover during the read", { timeout: 5000 }, async (t) => {
+  const h = await harness(t);
+  const live = await h.subscribe();
+  const id = randomUUID();
+  assert.equal((await h.post(route("messages"), { text: "start", clientMessageId: id })).status, 202);
+  const query = h.queries[0]!;
+  await query.input();
+  await appendFile(h.sessionFile, jsonl({
+    type: "assistant", sessionId: ID, message: { id: "msg-1", model: "fixture", usage: { input_tokens: 400 } },
+  }));
+  const expected = {
+    status: 200, json: { status: "available", source: "transcript", context: {
+      totalTokens: 400, maxTokens: 200_000, rawMaxTokens: 200_000, percentage: 0.2, model: "fixture",
+      categories: [], memoryFiles: [], mcpTools: [],
+      breakdown: { inputTokens: 400, cacheCreationTokens: 0, cacheReadTokens: 0, outputTokens: 0 },
+    } },
+  };
+  query.contextFailable = true;
+  assert.deepEqual(await h.get(route("context")), expected);
+
+  query.contextFailable = false;
+  query.onContext = async () => {
+    h.tracker.endRun(ID);
+    h.tracker.noteCliAlive(ID);
+  };
+  assert.deepEqual(await h.get(route("context")), expected);
+  assert.equal(query.contextCalls, 2);
+  query.result(id);
+  await live.frame("run", (frame) => frame.state === "done");
 });
 
 test("context endpoint falls back to latest transcript usage in idle and terminal-driving sessions and clears across compact boundaries", { timeout: 5000 }, async (t) => {

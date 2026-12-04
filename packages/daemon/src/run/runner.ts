@@ -183,6 +183,7 @@ interface PendingSteer {
 type LiveReplayEvent = Extract<WorkerEvent, { type: "command_output" | "compact_boundary" }>;
 
 interface RunQuery {
+  contextRequest?: Promise<ContextReport>;
   plugins?: Plugin[] | null;
   extensionBusy?: boolean;
   sdk: SdkQueryHandle;
@@ -206,7 +207,6 @@ interface ActiveRun {
   steering?: PendingSteer;
   initialInputId: string | undefined;
   currentInputId: string | undefined;
-  contextRequest?: Promise<ContextReport>;
   commandInit?: Extract<WorkerEvent, { type: "command_init" }>;
   catalog?: CommandCatalog;
   compaction?: CompactReceipt;
@@ -235,6 +235,7 @@ const MAX_RECENT_TASKS = 1024;
 const MAX_PENDING = 16;
 const MAX_PROBES = 4;
 const CONTROL_TIMEOUT_MS = 5_000;
+const CONTROL_STOPPED_MESSAGE = "SDK control request stopped";
 const REWIND_TIMEOUT_MS = 30_000;
 const ROLE_CACHE_TTL_MS = 60_000;
 const MAX_ROLE_CACHE_CWDS = 64;
@@ -289,7 +290,7 @@ function control<T>(operation: (() => Promise<T>) | Promise<T>, signal: AbortSig
   let timer: ReturnType<typeof setTimeout>;
   let stop: () => void;
   const deadline = new Promise<never>((_, reject) => {
-    stop = () => reject(new Error("SDK control request stopped"));
+    stop = () => reject(new Error(CONTROL_STOPPED_MESSAGE));
     timer = setTimeout(stop, timeoutMs);
     signal.addEventListener("abort", stop, { once: true });
     if (signal.aborted) stop();
@@ -764,27 +765,26 @@ export class TurnRunner {
   async context(sessionId: string): Promise<ContextReport> {
     const run = this.#findRun(sessionId);
     if (!run) return { status: "unavailable", reason: "no_active_sdk" };
-    if (run.contextRequest) return run.contextRequest;
     const query = run.query;
-    const request = Promise.resolve().then(() => {
-      run.controller.signal.throwIfAborted();
-      return query.sdk.getContextUsage();
+    // Share the bounded attempt. A late transport response cannot clear a retry or a replacement Query.
+    return query.contextRequest ??= this.#activeContext(run, query).finally(() => {
+      delete query.contextRequest;
     });
-    run.contextRequest = this.#activeContext(run, query, () => request);
-    // A timed-out control may still be pending in the SDK. Share that attempt
-    // until it settles, so polling cannot heap up transport requests.
-    const pending = run.contextRequest;
-    const clear = (): void => { if (run.contextRequest === pending) delete run.contextRequest; };
-    void request.then(clear, clear);
-    return run.contextRequest;
   }
 
-  async #activeContext(run: ActiveRun, query: RunQuery, getContext: SdkQueryHandle["getContextUsage"]): Promise<ContextReport> {
+  async #activeContext(run: ActiveRun, query: RunQuery): Promise<ContextReport> {
     try {
-      const value = await control(getContext, run.controller.signal);
+      const value = await control(() => query.sdk.getContextUsage(), run.controller.signal);
       if (this.#findRun(run.sessionId) !== run || run.query !== query || run.aborted) return { status: "unavailable", reason: "session_changed" };
       return contextReport(value);
-    } catch {
+    } catch (error) {
+      // SDK error names and messages can both contain arbitrary provider data.
+      let diagnostic = "Error";
+      if (error instanceof Error) {
+        if (error.message === CONTROL_STOPPED_MESSAGE) diagnostic = CONTROL_STOPPED_MESSAGE;
+        else if (["TypeError", "RangeError", "TimeoutError", "AbortError"].includes(error.name)) diagnostic = error.name;
+      }
+      console.warn("getContextUsage failed:", diagnostic);
       return { status: "unavailable", reason: "sdk_unavailable" };
     }
   }
@@ -1091,7 +1091,6 @@ export class TurnRunner {
           delete run.catalog;
           delete run.commandInit;
           delete run.effectivePermissionMode;
-          delete run.contextRequest;
           delete run.mcpRequest;
           const nextInput = run.pending.shift();
           if (!nextInput) throw new Error("interrupted");

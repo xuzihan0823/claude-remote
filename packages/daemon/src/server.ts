@@ -39,6 +39,7 @@ import {
 import { readStaticExtensions, type StaticExtensionPaths } from "./static-extensions.js";
 import { SubagentRoleError } from "./subagent-roles.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
+import type { ContextReport } from "./run/p1.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
 import { approvalLink, NotIdleError, sessionLink, RunRequestError, type ApprovalBridge, type ApprovalEvent, type Notifier, type TurnHandle, type TurnRunner } from "./run/index.js";
 import { parseDeviceRegistration, type PushDevices } from "./run/push-devices.js";
@@ -939,38 +940,21 @@ export class DaemonServer {
       }) : undefined;
     if (file === undefined && activeCwd === undefined) return;
     if (operation === "context") {
-      const modelWindows = runner.p1State(sessionId).latestTurn?.sdkTotals?.modelUsage;
+      let value: ContextReport = { status: "unavailable", reason: "no_active_sdk" };
+      if (tracker.getStatus(sessionId) !== "terminal-driving" && runner.activeRunId(sessionId) !== undefined) {
+        value = await runner.context(sessionId);
+      }
       if (tracker.getStatus(sessionId) === "terminal-driving") {
-        if (file !== undefined) {
-          const transcriptCtx = await readTranscriptContext(file, sessionId, modelWindows).catch((error: unknown) => {
-            if (!isEnoent(error)) throw error;
-            return undefined;
-          });
-          if (transcriptCtx) {
-            this.#json(res, 200, { status: "available", source: "transcript", context: transcriptCtx });
-            return;
-          }
-        }
-        this.#json(res, 200, { status: "unavailable", reason: "terminal_driving" });
-        return;
+        value = { status: "unavailable", reason: "terminal_driving" };
       }
-      if (runner.activeRunId(sessionId) !== undefined) {
-        const value = await runner.context(sessionId);
-        this.#json(res, 200, tracker.getStatus(sessionId) === "terminal-driving"
-          ? { status: "unavailable", reason: "terminal_driving" } : value);
-        return;
-      }
-      if (file !== undefined) {
-        const transcriptCtx = await readTranscriptContext(file, sessionId, modelWindows).catch((error: unknown) => {
-          if (!isEnoent(error)) throw error;
-          return undefined;
-        });
-        if (transcriptCtx) {
-          this.#json(res, 200, { status: "available", source: "transcript", context: transcriptCtx });
+      if (value.status === "unavailable") {
+        const context = await this.#transcriptContext(sessionId, file);
+        if (context) {
+          this.#json(res, 200, { status: "available", source: "transcript", context });
           return;
         }
       }
-      this.#json(res, 200, { status: "unavailable", reason: "no_active_sdk" });
+      this.#json(res, 200, value);
       return;
     }
     let transcript = {};
@@ -986,6 +970,18 @@ export class DaemonServer {
     }
     const { latestTurn, quotas } = runner.p1State(sessionId);
     this.#json(res, 200, { sessionId, ...transcript, latestTurn, quotas, gatewayBilling: { status: "unavailable" } });
+  }
+
+  async #transcriptContext(sessionId: string, file: string | undefined) {
+    const { config, runner } = this.#options;
+    try {
+      const path = file ?? await resolveSessionFile(config.projectsDir, sessionId);
+      const modelWindows = runner.p1State(sessionId).latestTurn?.sdkTotals?.modelUsage;
+      return await readTranscriptContext(path, sessionId, modelWindows);
+    } catch (error) {
+      if (!isEnoent(error)) throw error;
+      return undefined;
+    }
   }
 
   #validateSteerText(res: ServerResponse, text: unknown): text is string {

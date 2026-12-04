@@ -17,6 +17,7 @@ export class P1Query {
   mcpStatuses: Array<Record<string, unknown>> = [];
   contextCalls = 0;
   contextFailable = false;
+  onContext?: () => Promise<void>;
   commands = [
     { name: "compact", description: "Summarize conversation", argumentHint: "[focus]" },
     { name: "context", description: "Show context", argumentHint: "" },
@@ -93,6 +94,7 @@ export class P1Query {
       reloadSkills: async () => ({ skills: this.skills.map((name) => ({ name, description: "", argumentHint: "" })) }),
       getContextUsage: async () => {
         this.contextCalls += 1;
+        await this.onContext?.();
         if (this.contextFailable) throw new Error("unsupported control");
         return { model: "fixture", totalTokens: 50, maxTokens: 100, percentage: 50,
           categories: [{ name: "Messages", tokens: 50, color: "text" }], gridRows: [] };
