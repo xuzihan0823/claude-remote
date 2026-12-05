@@ -30,6 +30,7 @@ import type { DaemonConfig } from "./config.js";
 import { loadNativeAttachments } from "./native-media.js";
 import { isLoopbackAddress, looksProxied, pairBases, pairPayload, type PairInfo } from "./pair.js";
 import { isKnownModel, isModelId, readModelCatalog, type ModelCatalog } from "./model-config.js";
+import { listRuleMemory, readRuleMemoryDetail, RULE_MEMORY_ID } from "./rules-memory.js";
 import { FileAccessError, IMAGE_FILE_LIMIT_BYTES, SESSION_FILE_LIMIT_BYTES, fileMeta, fileTypeOf, listWorkspaceFiles, openRequestedFile, parseRange, type SessionFile } from "./session-file-access.js";
 import { sdkSessionOperations, type SessionOperations } from "./session-operations.js";
 import {
@@ -50,6 +51,7 @@ import {
   readTranscriptCheckpoints, readTranscriptContext, readTranscriptMedia, readTranscriptUsage,
 } from "./transcript/reader.js";
 import { searchSessions } from "./transcript/search.js";
+import type { SessionSummary } from "./transcript/types.js";
 import type { ActivityTracker } from "./watch/activity.js";
 import type { SessionWatcher } from "./watch/watcher.js";
 import { E2eeServerSession } from "./e2ee-session.js";
@@ -461,6 +463,12 @@ export class DaemonServer {
 
     // Match the raw path so URL dot-segment normalization cannot hide an unsafe ID.
     const rawPath = req.url?.split("?", 1)[0] ?? "";
+    const rulesMemory = /^\/api\/rules-memory(?:\/([^/]*))?$/.exec(rawPath);
+    if (method === "GET" && rulesMemory) {
+      const id = rulesMemory[1] === undefined ? undefined : decodePathSegment(rulesMemory[1]);
+      await this.#handleRulesMemory(res, url, id);
+      return;
+    }
     const subagents = /^\/api\/sessions\/([^/]*)\/subagents(?:\/([^/]*)\/messages)?$/.exec(rawPath);
     if (method === "GET" && subagents) {
       const sessionId = decodePathSegment(subagents[1]);
@@ -775,13 +783,9 @@ export class DaemonServer {
     return this.#options.modelCatalog?.() ?? readModelCatalog();
   }
 
-  async #knownCwds(): Promise<Set<string>> {
-    const sessions = await listSessions(this.#options.config.projectsDir);
-    return new Set([...sessions.map((session) => session.cwd).filter((cwd) => cwd !== ""), homedir()]);
-  }
-
-  async #validateKnownCwd(res: ServerResponse, cwd: string): Promise<boolean> {
-    if ((await this.#knownCwds()).has(cwd)) return true;
+  async #validateKnownCwd(res: ServerResponse, cwd: string, indexed?: readonly SessionSummary[]): Promise<boolean> {
+    const sessions = indexed ?? await listSessions(this.#options.config.projectsDir);
+    if (cwd === homedir() || (cwd !== "" && sessions.some((session) => session.cwd === cwd))) return true;
     this.#json(res, 400, { error: "unknown_cwd" });
     return false;
   }
@@ -891,6 +895,33 @@ export class DaemonServer {
     } catch {
       this.#json(res, 503, { error: "subagent_roles_scope_unavailable" });
     }
+  }
+
+  async #handleRulesMemory(res: ServerResponse, url: URL, id: string | undefined): Promise<void> {
+    if (id !== undefined && !RULE_MEMORY_ID.test(id)) {
+      this.#json(res, 400, { error: "invalid_rule_id" });
+      return;
+    }
+    const requested = url.searchParams.get("cwd");
+    const cwd = requested === null ? homedir() : requested.trim();
+    if (!isAbsolute(cwd) || cwd.includes("\0")) {
+      this.#json(res, 400, { error: "invalid_cwd" });
+      return;
+    }
+    const { projectsDir } = this.#options.config;
+    const sessions = await listSessions(projectsDir);
+    if (res.destroyed) return;
+    if (requested !== null && !await this.#validateKnownCwd(res, cwd, sessions)) return;
+    const scope = { cwd, projectsDir, sessions };
+    if (id === undefined) {
+      const items = await listRuleMemory(scope);
+      if (!res.destroyed) this.#json(res, 200, { cwd, items });
+      return;
+    }
+    const rule = await readRuleMemoryDetail(id, scope);
+    if (res.destroyed) return;
+    if (rule === undefined) this.#json(res, 404, { error: "rule_not_found" });
+    else this.#json(res, 200, rule);
   }
 
   async #handleCommands(res: ServerResponse, url: URL): Promise<void> {
