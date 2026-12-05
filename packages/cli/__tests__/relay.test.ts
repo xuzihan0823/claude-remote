@@ -170,10 +170,10 @@ test("relay add：15 秒内连不上 → 超时提示；暂时性错误（unreac
 });
 
 test("relay add：daemon 不归 launchd 管时只提示如何生效；旧 daemon（404）提示升级", async () => {
-  const skipped = harness(envFile(), { restart: { kind: "skipped", note: "在 cr 里按 r 重启" } });
+  const skipped = harness(envFile(), { restart: { kind: "skipped", note: "在控制台首页选择「重启 daemon」" } });
   assert.equal(await runRelay(["add", URL_, SECRET], skipped.deps), 0);
   assert.equal(skipped.polls, 0);
-  assert.ok(skipped.lines.includes("在 cr 里按 r 重启"));
+  assert.ok(skipped.lines.includes("在控制台首页选择「重启 daemon」"));
 
   const old = harness(envFile(), { statuses: [new ApiError(404, "not_found")] });
   assert.equal(await runRelay(["add", URL_, SECRET], old.deps), 1);

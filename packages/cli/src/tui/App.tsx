@@ -7,6 +7,7 @@ import { CHAT_SIDEBAR, CHAT_SPLIT_AT, ChatView, type ChatActions, type ListenSes
 import { DoctorView } from "./DoctorView.js";
 import { HelpView } from "./HelpView.js";
 import { HomeMenu, type HomeAction } from "./HomeMenu.js";
+import { MouseScrollContext, type ScrollSource } from "./mouse-scroll.js";
 import { SettingsView, type RelayAction, type SettingsTab } from "./SettingsView.js";
 import { SlashPopover, type SlashCommand } from "./SlashPopover.js";
 import type { DaemonSnapshot, TuiDeps } from "./deps.js";
@@ -45,10 +46,11 @@ function initialRoute(view: View): Route {
   return { view };
 }
 
-export function App({ deps, onExit, initialView = "home" }: {
+export function App({ deps, onExit, initialView = "home", onScroll }: {
   deps: TuiDeps;
   onExit: (exit: TuiExit) => void;
   initialView?: View;
+  onScroll?: ScrollSource;
 }): React.JSX.Element {
   const { exit } = useApp();
   const { columns, rows } = useTerminalSize();
@@ -73,6 +75,7 @@ export function App({ deps, onExit, initialView = "home" }: {
   const toastTimer = useRef<NodeJS.Timeout | undefined>(undefined);
   const returnTo = useRef<Route>(home);
   const chat = useRef<ChatActions | undefined>(undefined);
+  const ctrlCHandler = useRef<(() => boolean) | undefined>(undefined);
 
   useEffect(() => {
     live.current = true;
@@ -227,7 +230,7 @@ export function App({ deps, onExit, initialView = "home" }: {
     setBusy(`${label}中`);
     try {
       const ready = await deps.control[operation](controller.signal);
-      if (!controller.signal.aborted) flash(ready === false ? `${label}后未检测到 daemon · /logs 查看日志` : `daemon 已${label}`);
+      if (!controller.signal.aborted) flash(ready === false ? `${label}后未检测到 daemon · 连接检测 → 查看日志` : `daemon 已${label}`);
     } catch (error) {
       if (!controller.signal.aborted) flash(`${label}失败：${errorText(error)}`);
     } finally {
@@ -241,39 +244,50 @@ export function App({ deps, onExit, initialView = "home" }: {
   };
 
   const openPalette = (): void => setPaletteOpen(true);
+  const openHelp = (): void => goFromHere({ view: "help" });
   const openApprovals = (): void => goFromHere({ view: "approvals" });
-  const openRelay = (extra?: RelayAction): void => go({ view: "relay",
-    ...(extra === undefined ? {} : { extra }), revision: (route.revision ?? 0) + 1 });
+  const openRelay = (extra?: RelayAction): void => go({
+    view: "relay",
+    ...(extra === undefined ? {} : { extra }),
+    revision: (route.revision ?? 0) + 1,
+  });
   const commands: SlashCommand[] = [
+    { name: "approvals", label: `查看待审批${pending.length ? `（${pending.length}）` : ""}`, run: openApprovals },
+    { name: "help", label: "使用帮助", run: openHelp },
+    { name: "up", label: "启动 daemon", run: () => { go(home); void control("up"); } },
+    { name: "down", label: "停止 daemon", run: () => { go(home); void control("down"); } },
+    { name: "refresh", label: "刷新状态", run: refresh },
     { name: "home", label: "返回首页", run: () => { returnTo.current = home; go(home); } },
     { name: "chat", label: "进入聊天接管", run: () => { if (route.view !== "chat") go({ view: "chat" }); } },
-    { name: "settings", label: "Daemon 配置", run: () => go({ view: "settings" }) },
-    { name: "pair", label: "手机配对二维码", run: () => go({ view: "pair", revision: (route.revision ?? 0) + 1 }) },
+    { name: "settings", aliases: ["config"], label: "Daemon 配置", run: () => go({ view: "settings" }) },
+    { name: "pair", label: "手机配对", run: () => go({ view: "pair", revision: (route.revision ?? 0) + 1 }) },
     { name: "relay", label: "管理 Relay 节点", run: () => openRelay() },
     { name: "check", label: "检测本机与 Relay", run: () => goFromHere({ view: "doctor", revision: (route.revision ?? 0) + 1 }) },
     { name: "logs", label: "查看 daemon 日志", run: () => goFromHere({ view: "logs" }) },
-    { name: "approvals", label: "查看待审批", run: openApprovals },
     { name: "restart", label: "重启 daemon", run: restart },
     { name: "abort", label: "中止当前轮次", run: () => { if (chat.current) chat.current.abort(); else flash("请先打开会话"); } },
     { name: "resume", label: "在本地终端接管", run: () => { if (chat.current) chat.current.resume(); else flash("请先打开会话"); } },
-    { name: "help", label: "查看快捷键", run: () => goFromHere({ view: "help" }) },
     { name: "quit", label: "退出控制台", run: () => finish({ kind: "quit" }) },
     { name: "search", label: "筛选会话", run: () => { if (chat.current) chat.current.search(); else go({ view: "chat", extra: "search" }); } },
     { name: "relay status", label: "诊断 Relay 节点", run: () => openRelay("status") },
     { name: "relay add", label: "添加 Relay 节点", run: () => openRelay("add") },
     { name: "relay on", label: "启用 Relay", run: () => openRelay("on") },
     { name: "relay off", label: "停用 Relay", run: () => openRelay("off") },
-    { name: "config", label: "Daemon 配置", run: () => go({ view: "settings" }) },
   ];
   const register = useCallback((actions: ChatActions) => {
     chat.current = actions;
     return () => { if (chat.current === actions) chat.current = undefined; };
   }, []);
+  const registerCtrlC = useCallback((handler: () => boolean) => {
+    ctrlCHandler.current = handler;
+    return () => { if (ctrlCHandler.current === handler) ctrlCHandler.current = undefined; };
+  }, []);
 
   useInput((input, key) => {
-    if (key.ctrl && input === "c" && (route.view !== "chat" || paletteOpen) && !action.current) {
-      if (paletteOpen) setPaletteOpen(false);
-      else finish({ kind: "quit" });
+    if (key.ctrl && input === "c" && key.eventType !== "release") {
+      if (paletteOpen) { setPaletteOpen(false); return; }
+      if (ctrlCHandler.current?.() === true) return;
+      if (!action.current) finish({ kind: "quit" });
     }
   });
 
@@ -282,20 +296,8 @@ export function App({ deps, onExit, initialView = "home" }: {
     else if (choice === "restart") restart();
     else { returnTo.current = home; go({ view: choice }); }
   };
-  const homeShortcuts = (input: string): void => {
-    if (input === "/" || input === ":") openPalette();
-    else if (input === "a") openApprovals();
-    else if (input === "?") goFromHere({ view: "help" });
-    else if (input === "q") finish({ kind: "quit" });
-    else if (input === "r") restart();
-    else if (input === "s") void control(snap?.reachable ? "down" : "up");
-    else if (input === "c") go({ view: "settings" });
-    else if (input === "p") go({ view: "pair" });
-    else if (input === "l") goFromHere({ view: "logs" });
-    else if (input === "g") refresh();
-  };
   const homeLogoRows = columns >= 88 ? 3 : columns >= 52 ? 7 : 1;
-  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 12 : 15)));
+  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 10 : 15)));
   const popover = paletteOpen ? <SlashPopover commands={commands} maxItems={maxItems}
     width={route.view === "chat" && columns >= CHAT_SPLIT_AT && snap?.sessions.length ? width - CHAT_SIDEBAR - 3 : width}
     close={() => setPaletteOpen(false)} /> : undefined;
@@ -303,29 +305,81 @@ export function App({ deps, onExit, initialView = "home" }: {
   const decisionEnabled = deps.api !== undefined && (!deps.connect || connected);
   const settings = route.view === "settings" || route.view === "pair" || route.view === "relay" ? route.view : undefined;
   const screenRows = rows - Number(!!toast);
-  const viewProps = { width, rows: screenRows, active, close, commands: openPalette, popover };
-  const settingsTab = (tab: SettingsTab): void => go({ view: tab });
+  const viewProps = { width, rows: screenRows, active, close, commands: openPalette, help: openHelp, popover };
   const logs = route.view === "logs";
 
   return (
-    <Box flexDirection="column" width={columns}>
-      {route.view === "home" ?
-        <HomeMenu snap={snap} connected={connected} pending={pending.length} columns={columns} rows={screenRows} busy={busy}
-          active={active} popover={popover} act={homeAction} shortcuts={homeShortcuts} />
-        : <Box flexDirection="column" paddingX={2} width={columns}>
-            {route.view === "chat" && <ChatView {...viewProps} deps={deps} snap={snap} columns={columns} statuses={statuses} pending={pending}
-              {...(route.extra === "search" || route.extra === "compose" ? { initialFocus: route.extra } : {})}
-              approvals={openApprovals} resume={resume} register={register} listen={listen} flash={flash}
-              decide={decide} decisionEnabled={decisionEnabled} />}
-            {settings && <SettingsView key={route.revision ?? 0} {...viewProps} deps={deps} snap={snap} tab={settings}
-              relayAction={route.view === "relay" && route.extra !== "search" && route.extra !== "compose" ? route.extra : undefined}
-              selectTab={settingsTab} finish={finish} refresh={refresh} flash={flash} />}
-            {(route.view === "doctor" || logs) && <DoctorView key={route.revision ?? 0} {...viewProps} deps={deps} logs={logs}
-              toggleLogs={() => go({ view: logs ? "doctor" : "logs" })} />}
-            {route.view === "approvals" && <ApprovalsView {...viewProps} pending={pending} decide={decide} decisionEnabled={decisionEnabled} />}
+    <MouseScrollContext.Provider value={onScroll}>
+      <Box flexDirection="column" width={columns}>
+        {route.view === "home" ? (
+          <HomeMenu
+            snap={snap}
+            baseUrl={deps.baseUrl}
+            e2eeEnabled={deps.e2eeEnabled}
+            connected={connected}
+            pending={pending.length}
+            statuses={statuses}
+            columns={columns}
+            rows={screenRows}
+            busy={busy}
+            active={active}
+            popover={popover}
+            commands={openPalette}
+            help={openHelp}
+            act={homeAction}
+          />
+        ) : (
+          <Box flexDirection="column" paddingX={2} width={columns}>
+            {route.view === "chat" && (
+              <ChatView
+                {...viewProps}
+                deps={deps}
+                snap={snap}
+                columns={columns}
+                statuses={statuses}
+                pending={pending}
+                {...(route.extra === "search" || route.extra === "compose" ? { initialFocus: route.extra } : {})}
+                approvals={openApprovals}
+                resume={resume}
+                register={register}
+                registerCtrlC={registerCtrlC}
+                listen={listen}
+                flash={flash}
+                decide={decide}
+                decisionEnabled={decisionEnabled}
+              />
+            )}
+            {settings && (
+              <SettingsView
+                key={route.revision ?? 0}
+                {...viewProps}
+                deps={deps}
+                snap={snap}
+                tab={settings}
+                relayAction={route.view === "relay" && route.extra !== "search" && route.extra !== "compose" ? route.extra : undefined}
+                registerCtrlC={registerCtrlC}
+                finish={finish}
+                refresh={refresh}
+                flash={flash}
+              />
+            )}
+            {(route.view === "doctor" || logs) && (
+              <DoctorView
+                key={route.revision ?? 0}
+                {...viewProps}
+                deps={deps}
+                logs={logs}
+                toggleLogs={() => go({ view: logs ? "doctor" : "logs" })}
+              />
+            )}
+            {route.view === "approvals" && (
+              <ApprovalsView {...viewProps} pending={pending} decide={decide} decisionEnabled={decisionEnabled} />
+            )}
             {route.view === "help" && <HelpView {...viewProps} />}
-          </Box>}
-      {toast && <Box paddingX={2}><Text color={theme.highlight} wrap="truncate-end">{noticeLine(toast, width)}</Text></Box>}
-    </Box>
+          </Box>
+        )}
+        {toast && <Box paddingX={2}><Text color={theme.highlight} wrap="truncate-end">{noticeLine(toast, width)}</Text></Box>}
+      </Box>
+    </MouseScrollContext.Provider>
   );
 }

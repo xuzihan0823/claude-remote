@@ -24,9 +24,10 @@ import { ensureDaemon, makeContext, resumeInTerminal, type Context } from "./dae
 import { loadCliEnv } from "./env.js";
 import { App, type TuiExit, type View } from "./tui/App.js";
 import { realDeps } from "./tui/deps.js";
+import { createMouseScrollStdin } from "./tui/mouse-scroll.js";
 
-const ENTER_ALT = "\x1b[?1049h\x1b[H";
-const LEAVE_ALT = "\x1b[?1049l";
+const ENTER_ALT = "\x1b[?1049h\x1b[H\x1b[?1007l\x1b[?1000h\x1b[?1006h";
+const LEAVE_ALT = "\x1b[?1006l\x1b[?1000l\x1b[?1007h\x1b[?1049l";
 
 /** 全屏 TUI 循环：Ctrl+O 接管会话时退出 TUI 跑 claude，claude 结束后回到 TUI。 */
 async function runTui(initial: Context): Promise<void> {
@@ -44,12 +45,17 @@ async function runTui(initial: Context): Promise<void> {
       }
     }
     let result = { kind: "quit" } as TuiExit;
+    const filtered = createMouseScrollStdin(process.stdin);
     process.stdout.write(ENTER_ALT);
-    const instance = render(<App deps={realDeps(ctx)} initialView={view} onExit={(r) => (result = r)} />, { exitOnCtrlC: false });
+    const instance = render(
+      <App deps={realDeps(ctx)} initialView={view} onScroll={filtered.onScroll} onExit={(r) => (result = r)} />,
+      { stdin: filtered.stdin, exitOnCtrlC: false },
+    );
     try {
       await instance.waitUntilExit();
     } finally {
       instance.cleanup();
+      filtered.dispose();
       process.stdout.write(LEAVE_ALT);
     }
     if (result.kind === "quit") return;
