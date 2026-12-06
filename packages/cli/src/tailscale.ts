@@ -1,9 +1,10 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { isIPv4 } from "node:net";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 
-import { normalizeTailscaleServeUrl, TAILSCALE_SERVE_URL } from "@claude-remote/daemon/pair";
+import { isTailscaleAddress, normalizeTailscaleServeUrl, TAILSCALE_SERVE_URL, type PairInfo } from "@claude-remote/daemon/pair";
 
 import { Api } from "./api.js";
 import { editEnvFile, removeDotenvKey } from "./config.js";
@@ -97,10 +98,51 @@ function enableServe(bin: string, args: string[], env: NodeJS.ProcessEnv, onLine
   });
 }
 
+async function findDirectBase(ctx: Context, token: string, signal?: AbortSignal): Promise<string | undefined> {
+  // The local admin endpoint enumerates this machine's interfaces on every request.
+  // Do not require the Tailscale CLI or enable HTTPS when direct access already works.
+  let info: PairInfo;
+  try {
+    info = await ctx.admin.pairInfo(signal);
+  } catch {
+    signal?.throwIfAborted();
+    return undefined;
+  }
+  if (!info.daemonId) return undefined;
+  for (const base of info.bases) {
+    signal?.throwIfAborted();
+    try {
+      const url = new URL(base);
+      if (url.protocol !== "http:" || !isIPv4(url.hostname) || !isTailscaleAddress(url.hostname)
+        || url.username || url.password || url.pathname !== "/" || url.search || url.hash) continue;
+      const health = await new Api(url.origin, token, 2_000).health(signal);
+      signal?.throwIfAborted();
+      if (health.ok && health.daemonId === info.daemonId) return url.origin;
+    } catch {
+      signal?.throwIfAborted();
+    }
+  }
+  return undefined;
+}
+
+async function refreshChannels(ctx: Context, base: string): Promise<TailscaleSetupResult> {
+  // Finish the bounded admin notification even if the user leaves the page.
+  try {
+    const { ok } = await ctx.admin.refreshChannels();
+    return { base, refreshed: ok };
+  } catch {
+    return { base, refreshed: false };
+  }
+}
+
 export async function configureTailscaleServe(ctx: Context, onLine?: (line: string) => void, signal?: AbortSignal): Promise<TailscaleSetupResult> {
   signal?.throwIfAborted();
   const { port, token, envFile } = ctx.env;
   if (token === undefined) throw new Error("没有找到 BRIDGE_TOKEN，先运行 cr");
+  const direct = await findDirectBase(ctx, token, signal);
+  signal?.throwIfAborted();
+  if (direct !== undefined) return refreshChannels(ctx, direct);
+
   const target = `http://127.0.0.1:${port}`;
   const api = new Api(target, token, 2_000);
   try {
@@ -125,11 +167,5 @@ export async function configureTailscaleServe(ctx: Context, onLine?: (line: stri
   signal?.throwIfAborted();
   const serveBase = base;
   editEnvFile(envFile, (config) => upsertDotenv(removeDotenvKey(config, TAILSCALE_SERVE_URL), TAILSCALE_SERVE_URL, serveBase));
-  // The address is committed. Finish the bounded admin notification even if the user leaves the page.
-  try {
-    const { ok } = await ctx.admin.refreshChannels();
-    return { base, refreshed: ok };
-  } catch {
-    return { base, refreshed: false };
-  }
+  return refreshChannels(ctx, base);
 }

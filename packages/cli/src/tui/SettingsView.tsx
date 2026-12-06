@@ -56,7 +56,7 @@ export function SettingsView({ tab, relayAction, finish, refresh, ...props }: Se
 }
 
 const connectionActions = [
-  { action: "tailscale" as const, label: "一键配置 Tailscale", hint: "为本机创建或复用 Tailscale 私有 HTTPS 地址，无需公网服务器" },
+  { action: "tailscale" as const, label: "一键配置 Tailscale", hint: "自动检测可用的 Tailscale 直连地址，必要时配置 HTTPS Serve" },
   { action: "relay" as const, label: "管理 Relay 节点", hint: "添加、诊断、启停或移除自建 Relay 节点" },
 ];
 const resetToken = { action: "token" as const, label: "重置 token", hint: "生成新的访问凭据；旧令牌会失效，已配对手机需重新扫码" };
@@ -326,7 +326,7 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
       if (signal.aborted) return;
       if (refreshed) complete();
       else {
-        setError("地址已保存，但未能通知 daemon。请重试，或在手机上用此地址和原令牌配对。");
+        setError("地址可用，但未能通知 daemon。请重试，或在手机上用此地址和原令牌配对。");
         setOutput([base]);
         setOffset(0);
       }
@@ -337,7 +337,7 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
   }, [attempt, deps, complete]);
 
   const height = Math.max(1, rows - (popover ? 15 : 6));
-  const body = [error, ...output].filter(Boolean).join("\n") || "首次启用时，请在浏览器打开 Tailscale 提供的授权链接。";
+  const body = [error, ...output].filter(Boolean).join("\n") || "正在检测本机 Tailscale 直连地址；若需配置 HTTPS Serve，将显示浏览器授权链接。";
   const lines = wrapAnsi(body, width, { hard: true, trim: false }).split("\n");
   const maxStart = Math.max(0, lines.length - height);
   const start = Math.min(offset, maxStart);

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { AdminApi } from "../src/api.js";
+import { AdminApi, Api, ApiError } from "../src/api.js";
 import { makeContext } from "../src/daemon-control.js";
 import { loadCliEnv, readDotenv } from "../src/env.js";
 import { configureTailscaleServe } from "../src/tailscale.js";
@@ -39,11 +39,14 @@ async function serveFixture(t: TestContext, mode: "ready" | "wait" | "authorize"
     AllowFunnel: { [`${host}:443`]: true },
   }));
   const callsFile = join(dir, "serve-calls");
+  const cliCallsFile = join(dir, "cli-calls");
+  const directBases: string[] = [];
   const pidFile = join(dir, "serve.pid");
   const consent = "https://login.example.com/consent/fixture";
   await writeFile(join(dir, "tailscale"), `#!/usr/bin/env node
 const fs = require("node:fs");
 const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(cliCallsFile)}, JSON.stringify(args) + "\\n");
 if (args[0] === "status") {
   console.log(JSON.stringify({ BackendState: "Running" }));
 } else if (args[1] === "status") {
@@ -78,7 +81,7 @@ if (args[0] === "status") {
   const adminServer = createServer((req, res) => {
     if (req.method === "GET" && req.url === "/api/pair-info" && req.headers.authorization === undefined) {
       const base = readDotenv(envFile).TAILSCALE_SERVE_URL;
-      res.end(JSON.stringify({ token: "test-token", daemonId: "fixture-daemon", bases: base ? [base, relayBase] : [relayBase] }));
+      res.end(JSON.stringify({ token: "test-token", daemonId: "fixture-daemon", bases: [...(base ? [base] : []), ...directBases, relayBase] }));
       return;
     }
     if (req.method !== "POST" || req.url !== "/api/channels/refresh" || req.headers.authorization !== undefined) {
@@ -90,10 +93,128 @@ if (args[0] === "status") {
   }).listen(socketPath);
   t.after(() => adminServer.close());
   await once(adminServer, "listening");
-  return { ctx, dir, envFile, configFile, callsFile, expectedBase, target, tcpPaths, refreshed, pidFile, consent, relayBase };
+  return { ctx, dir, envFile, configFile, callsFile, cliCallsFile, directBases, expectedBase, target, tcpPaths, refreshed, pidFile, consent, relayBase };
 }
 
 const posixOnly = { skip: process.platform === "win32" };
+
+test("一键接入自动验证本机 Tailscale IP，不调用 CLI 或配置 Serve，重复接入保持配对凭据", posixOnly, async (t) => {
+  const { ctx, envFile, configFile, cliCallsFile, directBases, refreshed, relayBase } = await serveFixture(t, "authorize");
+  const direct = `http://100.64.0.1:${ctx.env.port}`;
+  directBases.push(direct);
+  const envBefore = await readFile(envFile, "utf8");
+  const serveBefore = await readFile(configFile, "utf8");
+  const probes: string[] = [];
+  t.mock.method(Api.prototype, "health", async function (this: Api) {
+    probes.push(this.baseUrl);
+    assert.equal(this.token, "test-token");
+    assert.equal(this.baseUrl, direct);
+    return { ok: true, version: "fixture", claudeCliVersion: "fixture", daemonId: "fixture-daemon" };
+  });
+  const deps = realDeps(ctx);
+  const before = await deps.pair();
+  const result = { base: direct, refreshed: true };
+  assert.deepEqual(await deps.configureTailscale(() => {}, new AbortController().signal), result);
+  // A daemon bound only to its Tailscale address must not require loopback health.
+  assert.deepEqual(await configureTailscaleServe({ ...ctx, env: { ...ctx.env, host: "100.64.0.1", baseUrl: direct } }), result);
+  const after = await deps.pair();
+  assert.deepEqual(after?.bases, [direct, relayBase]);
+  assert.equal(after?.token, before?.token);
+  assert.equal(after?.qr, before?.qr);
+  assert.deepEqual(probes, [direct, direct]);
+  assert.deepEqual(refreshed, [undefined, undefined]);
+  assert.equal(await readFile(envFile, "utf8"), envBefore);
+  assert.equal(await readFile(configFile, "utf8"), serveBefore);
+  await assert.rejects(readFile(cliCallsFile), { code: "ENOENT" });
+});
+
+for (const failure of ["unreachable", "unauthorized", "unhealthy", "wrong-daemon", "missing-daemon"] as const) {
+  test(`Tailscale IP ${failure} 时不会误报成功，回退到 Serve`, posixOnly, async (t) => {
+    const { ctx, directBases, expectedBase, refreshed } = await serveFixture(t);
+    const direct = `http://100.64.0.1:${ctx.env.port}`;
+    directBases.push(direct);
+    const health = Api.prototype.health;
+    t.mock.method(Api.prototype, "health", async function (this: Api, signal?: AbortSignal) {
+      if (this.baseUrl !== direct) return health.call(this, signal);
+      if (failure === "unreachable") throw new Error("ECONNREFUSED");
+      if (failure === "unauthorized") throw new ApiError(401, "unauthorized");
+      return {
+        ok: failure !== "unhealthy", version: "fixture", claudeCliVersion: "fixture",
+        daemonId: failure === "missing-daemon" ? undefined : failure === "wrong-daemon" ? "another-daemon" : "fixture-daemon",
+      };
+    });
+    assert.deepEqual(await configureTailscaleServe(ctx), { base: expectedBase, refreshed: true });
+    assert.deepEqual(refreshed, [expectedBase]);
+  });
+}
+
+test("直连检测会跳过不可用地址，并继续验证下一个本机 Tailscale 地址", posixOnly, async (t) => {
+  const { ctx, directBases, cliCallsFile } = await serveFixture(t);
+  const first = `http://100.64.0.1:${ctx.env.port}`;
+  const second = `http://100.64.0.2:${ctx.env.port}`;
+  directBases.push(first, second);
+  const probes: string[] = [];
+  t.mock.method(Api.prototype, "health", async function (this: Api) {
+    probes.push(this.baseUrl);
+    if (this.baseUrl === first) throw new Error("ECONNREFUSED");
+    assert.equal(this.baseUrl, second);
+    return { ok: true, version: "fixture", claudeCliVersion: "fixture", daemonId: "fixture-daemon" };
+  });
+  assert.deepEqual(await configureTailscaleServe(ctx), { base: second, refreshed: true });
+  assert.deepEqual(probes, [first, second]);
+  await assert.rejects(readFile(cliCallsFile), { code: "ENOENT" });
+});
+
+test("直连成功保留已有 HTTPS Serve、监听配置和令牌，通知失败时返回可重试地址", posixOnly, async (t) => {
+  const { ctx, envFile, configFile, directBases, cliCallsFile } = await serveFixture(t);
+  const direct = `http://100.64.0.1:${ctx.env.port}`;
+  directBases.push(direct);
+  await writeFile(envFile, `${await readFile(envFile, "utf8")}BRIDGE_HOST=0.0.0.0\nTAILSCALE_SERVE_URL=https://mac.example.ts.net\n`);
+  const envBefore = await readFile(envFile, "utf8");
+  const serveBefore = await readFile(configFile, "utf8");
+  t.mock.method(Api.prototype, "health", async function (this: Api) {
+    assert.equal(this.baseUrl, direct);
+    return { ok: true, version: "fixture", claudeCliVersion: "fixture", daemonId: "fixture-daemon" };
+  });
+  const notify = t.mock.method(ctx.admin, "refreshChannels", async () => { throw new Error("offline"); });
+  assert.deepEqual(await configureTailscaleServe(ctx), { base: direct, refreshed: false });
+  notify.mock.restore();
+  assert.deepEqual(await configureTailscaleServe(ctx), { base: direct, refreshed: true });
+  assert.equal(await readFile(envFile, "utf8"), envBefore);
+  assert.equal(await readFile(configFile, "utf8"), serveBefore);
+  await assert.rejects(readFile(cliCallsFile), { code: "ENOENT" });
+});
+
+test("直连检测只探测 Tailscale IPv4 根地址，不向其他候选发送凭据", posixOnly, async (t) => {
+  const { ctx, directBases } = await serveFixture(t);
+  const direct = `http://100.127.255.254:${ctx.env.port}`;
+  directBases.push(
+    "invalid-url", "http://192.0.2.1:8787", "http://100.63.255.254:8787", "http://100.128.0.1:8787",
+    "http://100.64.example.com:8787", "https://mac.example.ts.net", "http://user@100.64.0.1:8787",
+    "http://100.64.0.1:8787/path", "http://100.64.0.1:8787/?query", "http://100.64.0.1:8787/#hash", direct,
+  );
+  const probes: string[] = [];
+  t.mock.method(Api.prototype, "health", async function (this: Api) {
+    probes.push(this.baseUrl);
+    assert.equal(this.baseUrl, direct);
+    return { ok: true, version: "fixture", claudeCliVersion: "fixture", daemonId: "fixture-daemon" };
+  });
+  assert.deepEqual(await configureTailscaleServe(ctx), { base: direct, refreshed: true });
+  assert.deepEqual(probes, [direct]);
+});
+
+test("直连验证时取消接入，不刷新通道也不回退配置 Serve", posixOnly, async (t) => {
+  const { ctx, directBases, cliCallsFile, refreshed } = await serveFixture(t);
+  directBases.push(`http://100.64.0.1:${ctx.env.port}`);
+  const controller = new AbortController();
+  t.mock.method(Api.prototype, "health", async () => {
+    controller.abort();
+    return { ok: true, version: "fixture", claudeCliVersion: "fixture", daemonId: "fixture-daemon" };
+  });
+  await assert.rejects(configureTailscaleServe(ctx, () => {}, controller.signal), { name: "AbortError" });
+  assert.deepEqual(refreshed, []);
+  await assert.rejects(readFile(cliCallsFile), { code: "ENOENT" });
+});
 
 test("首次配对跳过 Funnel 端口，通过管理 Socket 刷新地址；重复配对复用已有配置", posixOnly, async (t) => {
   const { ctx, envFile, callsFile, expectedBase, target, tcpPaths, refreshed, relayBase } = await serveFixture(t);

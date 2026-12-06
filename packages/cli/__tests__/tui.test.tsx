@@ -313,7 +313,7 @@ test("配置页接入 Tailscale：授权失败可重试，保存后通知失败�
   assert.ok(ui.lastFrame()?.includes(consent));
   await chooseAction(ui, "重试");
   assert.equal(attempts, 2);
-  assert.match(ui.lastFrame() ?? "", /地址已保存/);
+  assert.match(ui.lastFrame() ?? "", /地址可用/);
   assert.ok(ui.lastFrame()?.includes(base));
   assert.doesNotMatch(ui.lastFrame() ?? "", /尚需授权/);
   await key(ui, "\x1b");

@@ -236,7 +236,7 @@ cr --version
 |---|---|
 | `cr` | 进入全屏控制台（首次运行自动初始化） |
 | `cr setup` | 重新探测 `claude` 路径并检查初始化状态 |
-| `cr pair [--tailscale]` | 打印配对二维码与候选地址；加 `--tailscale` 自动配置 Tailscale Serve |
+| `cr pair [--tailscale]` | 打印配对二维码与候选地址；加 `--tailscale` 自动检测 Tailscale 直连地址，必要时配置 HTTPS Serve |
 | `cr status` | 查看 daemon、launchd、通道（Tailscale / Relay）与会话状态 |
 | `cr up` / `cr down` / `cr restart` | 启动 / 停止 / 重启 daemon |
 | `cr config` | 查看或修改配置（`host`、`port`、`bark`、`ntfy`、`autostart` 等） |

@@ -46,7 +46,7 @@ export const HELP = `cr — Claude Remote 控制台
                         随 cr 运行时：cr up 在前台运行 daemon（Ctrl-C 停止），cr down 停止 daemon
   cr status             daemon 状态、配对地址、会话与待审批数量
   cr logs               跟随 daemon 日志
-  cr pair [--tailscale]  终端打印配对二维码；--tailscale 首次接入 Tailscale Serve
+  cr pair [--tailscale]  终端打印配对二维码；--tailscale 自动检测直连地址，必要时配置 Serve
   cr config             查看配置；cr config set <项> <值> / unset <项> / reset-token
                         项：host port bark ntfy timeout cooldown claude uploads autostart（改完自动重启 daemon）
   cr relay              自建 relay：add <地址> <密钥> | status | on | off | remove
@@ -241,7 +241,7 @@ export async function cmdPair(ctx: Context, args: string[] = []): Promise<void> 
   if (args.length > 0) {
     if (args.length !== 1 || args[0] !== "--tailscale") throw new Error("用法：cr pair [--tailscale]");
     const { refreshed } = await configureTailscaleServe(ctx);
-    if (!refreshed) console.log("Serve 地址已保存。若已配对的手机没有显示 Tailscale，请更新并重启 Mac 上的 daemon，再从手机重新连接。");
+    if (!refreshed) console.log("Tailscale 地址可用，但未能通知 daemon。请重试，或从手机重新连接以同步地址。");
   }
   const info = await ctx.admin.pairInfo();
   if (info.bases.length === 0) throw new Error("没有可配对的地址");

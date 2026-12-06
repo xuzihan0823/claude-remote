@@ -62,7 +62,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 - 运行中改 relay 配置不必重启 daemon。`cr relay add/remove/on/off` 写完文件后通过管理 Socket 调用 `POST /api/relay/reload`。Daemon 重读配置文件里的 `RELAY_*` 并按地址增删 connector，复用参数（地址、密钥、设备身份）相同的连接。成功后向在线客户端广播 `{"type":"channels"}`，已启用 E2EE 的连接通过加密应用帧接收。旧 daemon 缺少管理 Socket 时，CLI 沿用既有的重启流程。端口、token、通知等进程级配置仍需要重启。
 - 所有 relay 共用 `RELAY_DEVICE_ID` / `RELAY_DEVICE_KEY`。`add` 追加地址或更新已有地址的密钥；`remove <地址>` 重排编号并保留设备身份；`remove --all` 清除身份。每台 relay 都会收到 relay 设备密钥，并能看到转发的 token、HTTP 内容和未加密的 WS 载荷，因此仅适用于自己控制的服务器。
 - 配对码和 `GET /api/connect-info` 都在直连地址后追加所有已启用的 relay 地址，暂时故障的 relay 也保留。`connect-info` 返回 `{ bases: string[], relays: RelayStatus[], daemonId: string }`。未启用时 `relays` 为空，状态只含 `state`、`base`、`since` 和可选 `error`。
-- `cr pair --tailscale` 写入私有 HTTPS Serve 地址，配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。CLI 通过管理 Socket 调用 `POST /api/channels/refresh`，通知在线手机同步地址。
+- 「一键配置 Tailscale」与 `cr pair --tailscale` 先从本机管理 Socket 的配对信息检测 Tailscale IPv4 直连地址，用现有 token 请求健康检查并校验 `daemonId`。直连可用时直接完成，不要求 CLI 或 HTTPS 授权，也不更改监听地址或 Serve 配置；直连不可用时沿用私有 HTTPS Serve 配置流程，将地址保存并由配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。两种路径均通过管理 Socket 调用 `POST /api/channels/refresh`，通知在线手机同步地址。
 - `daemonId` 是用于多端配对设备去重的安装标识。daemon 启动或 `cr setup` 首次需要时生成随机 UUID，保存在配置文件同目录的 `.data/DAEMON_ID`。进程环境或配置文件可显式设置 `DAEMON_ID`，有效值统一为小写。标识与 token、relay 密钥、主机名和通道地址独立，重启及 token 轮换后保持稳定。
 - `GET /api/health` 和 `GET /api/connect-info` 鉴权后返回 `daemonId`。本机 `GET /api/pair-info` 和配对 URI 发布同一个值。URI 保留 `v=1` 并追加 `&daemonId=<uuid>`，旧客户端可忽略这个参数。
 

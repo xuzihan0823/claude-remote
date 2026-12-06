@@ -38,7 +38,7 @@ The host needs macOS or Linux, **Node.js 22.13.0 or later**, and an installed an
 
 2. Open **配置设置** (Settings) on the console home screen. Use the arrow keys to select a route and press Enter.
 
-   - **Tailscale Serve:** Connect the host and iPhone to the same tailnet, then select **一键配置 Tailscale**. If prompted, open the displayed link in your browser to enable Serve.
+   - **Tailscale:** Connect the host and iPhone to the same tailnet, then select **一键配置 Tailscale**. CR detects and verifies the host's Tailscale IP address first. If direct access is unavailable, it configures HTTPS Serve; open the displayed browser authorization link if prompted.
    - **Same Wi-Fi:** Select **监听地址** (listen address), enter `0.0.0.0`, and save.
    - **Self-hosted Relay:** Select **管理 Relay 节点** → **添加 Relay 节点** (Manage Relay → Add Relay). Enter the URL and secret supplied by your Relay server. The console masks the secret and shows the connection result. [Deploy a Relay](deploy/relay/README.md)
 3. Download the [latest iPhone `.ipa`](https://github.com/xuzihan0823/claude-remote/releases/latest). Sign it with your own signing setup before sideloading it.
@@ -120,7 +120,7 @@ Shell commands are also available for scripts and quick operations.
 | --- | --- |
 | `cr` | Open the console and initialize it on first run. |
 | `cr setup` | Check initialization and detect the Claude Code executable. |
-| `cr pair [--tailscale]` | Print a pairing QR code and connection addresses. Add `--tailscale` to configure Tailscale Serve. |
+| `cr pair [--tailscale]` | Print a pairing QR code and connection addresses. Add `--tailscale` to detect a direct Tailscale address, with HTTPS Serve as a fallback. |
 | `cr status` | Show daemon, launchd, connection, and session status. |
 | `cr up` / `cr down` / `cr restart` | Start, stop, or restart the daemon. |
 | `cr config` | View or change settings such as `host`, `port`, `bark`, `ntfy`, and `autostart`. |
