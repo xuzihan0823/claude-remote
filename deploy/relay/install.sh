@@ -7,6 +7,7 @@
 # 参数（全部可省略；省略时沿用上次安装的值，首次安装用默认值）：
 #   --domain <域名或 IP>     首次无参数安装会询问；无域名可回车用探测到的公网 IPv4
 #   --non-interactive        不询问，沿用已有地址或探测公网 IPv4（带参数调用也保持非交互）
+#   --proxy-guide            只读显示复用现有代理的接入步骤，不检查环境或执行安装
 #   --https-port <端口>      默认 443
 #   --cert <fullchain> --key <私钥>   使用已有证书（如 acme.sh DNS 验证签发），不自动申请
 #   --auto-cert              取消之前设置的 --cert/--key，改回自动申请证书
@@ -32,7 +33,125 @@ die() {
 trap 'warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
 trap 'warn "安装已终止；修正当前阶段的问题后可重新执行。"; exit 143' TERM
 
-arg_domain="" arg_port="" arg_cert="" arg_key="" arg_version="" arg_image="" auto_cert=0
+# 指南只打印命令；使用带引号的 heredoc，不能展开/执行其中的密钥生成或部署命令。
+proxy_guide() {
+  cat <<'GUIDE'
+以下是操作步骤，尚未执行安装。
+复用现有代理：保留当前 Compose/Caddy 配置，另建一个仅提供 Relay 后端的容器。
+前提：Docker 已安装，宿主机 127.0.0.1:8790 可用；请先检查同名容器和目录/文件。
+以下命令需由你审查后手动执行；已有同名容器、目录或 relay.env 时停止，不直接覆盖旧密钥。
+
+1. 在服务器创建独立目录（0700）和 root 所有的 relay.env（0600），生成 64 位十六进制随机密钥：
+
+sudo bash <<'RELAY_BACKEND'
+set -euo pipefail
+umask 077
+set -C # noclobber：拒绝覆盖已有 relay.env
+backend_dir=/opt/claude-remote-relay-backend
+if [ -e "$backend_dir" ] || [ -L "$backend_dir" ]; then
+  printf '%s\n' '后端目录已存在，请人工检查；未覆盖任何旧文件。' >&2
+  exit 1
+fi
+docker info >/dev/null 2>&1 || {
+  printf '%s\n' 'Docker 不可用，请先安装并启动 Docker；未创建后端目录。' >&2
+  exit 1
+}
+if docker container inspect claude-remote-relay-backend >/dev/null 2>&1; then
+  printf '%s\n' '同名容器已存在，请人工检查；未替换容器。' >&2
+  exit 1
+fi
+mkdir -m 0700 "$backend_dir"
+relay_secret=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+[[ "$relay_secret" =~ ^[0-9a-f]{64}$ ]]
+printf 'RELAY_SECRET=%s\nRELAY_HOST=0.0.0.0\nRELAY_PORT=8790\n' "$relay_secret" > "$backend_dir/relay.env"
+chmod 0600 "$backend_dir/relay.env"
+unset relay_secret
+docker run -d --name claude-remote-relay-backend \
+  --restart unless-stopped \
+  --env-file /opt/claude-remote-relay-backend/relay.env \
+  -p 127.0.0.1:8790:8790 \
+  ghcr.io/xuzihan0823/claude-remote-relay:latest
+RELAY_BACKEND
+
+2. 自行检查、合并并重载现有代理配置。不要用下面片段替换整个站点或原有 /app 路由。
+先确认 /agent、/d/*、/healthz 的路径是否冲突；有冲突请使用独立子域名或自行审查路由。
+域名 relay.example.com 是公开占位示例，不代表该域名或任何路径空闲。
+宿主机上的 Caddy/Nginx 上游使用 127.0.0.1:8790。
+Caddy 示例（仅将片段合并到选定站点内，保留其它业务配置）：
+
+@relay path /agent /d/* /healthz
+handle @relay {
+  reverse_proxy 127.0.0.1:8790 {
+    flush_interval -1
+  }
+}
+
+若现有代理运行在 Docker 内，它不能用自己的 127.0.0.1 访问新 Relay。
+先替换下面的占位名称，检查代理所用的用户自定义网络，再将新容器接入该网络：
+
+sudo docker ps --format '{{.Names}}  {{.Image}}'
+sudo docker inspect '<代理容器>' --format '{{json .NetworkSettings.Networks}}'
+sudo docker network connect '<代理网络>' claude-remote-relay-backend
+
+此时代理上游改用 claude-remote-relay-backend:8790；请自行确认网络、DNS 和访问权限。
+脚本不会修改、删除、迁移或重载现有代理配置。完整 Nginx 样例和检查步骤：
+https://github.com/xuzihan0823/claude-remote/blob/main/deploy/relay/README.md#复用已有反向代理
+
+3. 你完成代理检查、配置合并和重载后，再从公网验证 HTTPS：
+
+curl -fsS https://relay.example.com/healthz
+
+验证通过后，在 Mac 上执行（将占位密钥替换为新 relay.env 内的值，妥善保管）：
+
+cr relay add https://relay.example.com '<RELAY_SECRET>'
+cr relay status
+GUIDE
+}
+
+exclusive_guide() {
+  cat <<'GUIDE'
+以下是操作步骤，尚未执行安装。
+请准备一台全新独占服务器，确认 80 和 443 端口空闲，并放行所需公网端口。
+下面的命令应在该独立环境中执行，不是用于绕过当前目录保护；在原目录换端口也不能解除保护。
+有域名时先将 DNS 指向新服务器；执行后按提示填写域名或公网 IPv4：
+
+curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
+
+当前服务器的服务和配置均保留；以上命令尚未执行。
+GUIDE
+}
+
+existing_deployment() {
+  local location=$1 reason=$2 choice
+  warn "$reason"
+  printf '检测位置：%s\n当前配置无法确认属于可直接覆盖的标准 Relay 专用部署。\n它可能仍为其他服务提供代理，覆盖会影响这些服务；已有配置未修改。\n' "$location" >&2
+  # stdin 可能仍包含 curl 管道中的脚本文本，只能从独立控制终端 FD 读取。
+  if [ "$non_interactive" -eq 0 ] && { exec 3</dev/tty; } 2>/dev/null; then
+    trap 'exec 3<&-; warn "已取消，保留现有服务和配置。"; exit 130' INT
+    printf '\n1) 查看复用现有代理的接入步骤（推荐）\n2) 查看全新独占部署步骤\n0) 退出，保留现有服务\n' >&2
+    while :; do
+      printf '请选择操作 [0]：' >&2
+      if ! IFS= read -r -u 3 choice; then
+        exec 3<&-
+        die "未收到完整选项，已取消；保留现有服务和配置"
+      fi
+      case "$choice" in
+        1) exec 3<&-; proxy_guide; exit 0 ;;
+        2) exec 3<&-; exclusive_guide; exit 0 ;;
+        0 | '') exec 3<&-; printf '已退出，保留现有服务和配置。\n'; exit 0 ;;
+        *) warn "请输入 1、2 或 0；回车默认退出" ;;
+      esac
+    done
+  fi
+  cat >&2 <<'NEXT'
+请保留现有配置；可以复制以下只读命令查看复用现有代理的接入步骤（不会执行安装）：
+  curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | bash -s -- --proxy-guide
+全新独占部署需要另备独立环境和空闲的 80/443 端口，不能绕过当前目录保护。
+NEXT
+  exit 1
+}
+
+arg_domain="" arg_port="" arg_cert="" arg_key="" arg_version="" arg_image="" auto_cert=0 show_proxy_guide=0
 # 保持已有带参数的自动化调用不询问；只有首次无参数安装尝试使用控制终端。
 non_interactive=0
 [ $# -eq 0 ] || non_interactive=1
@@ -51,13 +170,15 @@ while [ $# -gt 0 ]; do
     --version) need_value "$@"; arg_version=$2; shift 2 ;;
     --image) need_value "$@"; arg_image=$2; shift 2 ;;
     --non-interactive) non_interactive=1; shift ;;
+    --proxy-guide) show_proxy_guide=1; shift ;;
     -h | --help)
       cat <<'HELP'
 用法：sudo bash install.sh [参数]（重复执行即升级）
-首次无参数安装只询问访问地址；有域名填域名，无域名回车用展示的公网 IPv4。
-带参数、已有配置或无控制终端时不询问；未指定地址时沿用已有地址或探测公网 IPv4。
+首次无参数安装询问访问地址；检测到非标准/共享配置时只提供查看指南或退出的菜单。
+带参数、标准升级或无控制终端时不询问；未指定地址时沿用已有地址或探测公网 IPv4。
   --domain <域名或 IPv4>  指定访问地址
   --non-interactive      明确关闭交互，适用于自动化
+  --proxy-guide          只读显示复用现有代理的接入步骤，无需 root 或环境检查
   --https-port <端口>     HTTPS 端口，默认 443
   --cert <fullchain> --key <私钥>  使用已有证书
   --auto-cert            改回自动申请证书
@@ -69,6 +190,11 @@ HELP
     *) die "未知参数：$1（用 --help 查看用法）" ;;
   esac
 done
+
+if [ "$show_proxy_guide" -eq 1 ]; then
+  proxy_guide
+  exit 0
+fi
 
 # ---------- 环境检查 ----------
 
@@ -178,27 +304,27 @@ COMPOSE
 }
 
 # Compose 可以通过环境变量或更高优先级文件选到其它配置，不能只检查 docker-compose.yml。
-[ -z "${COMPOSE_FILE:-}" ] || die "检测到自定义 COMPOSE_FILE，已停止；请保留现有配置并单独部署 Relay"
-[ -z "${COMPOSE_ENV_FILES:-}" ] || die "检测到自定义 COMPOSE_ENV_FILES，已停止；请保留现有配置并单独部署 Relay"
+[ -z "${COMPOSE_FILE:-}" ] || existing_deployment "进程环境（COMPOSE_FILE）" "检测到自定义 COMPOSE_FILE，已停止；实际配置可能来自其他位置"
+[ -z "${COMPOSE_ENV_FILES:-}" ] || existing_deployment "进程环境（COMPOSE_ENV_FILES）" "检测到自定义 COMPOSE_ENV_FILES，已停止；实际配置可能来自其他位置"
 if [ -f "$ENV_FILE" ]; then
   while IFS= read -r env_line || [ -n "$env_line" ]; do
     if [[ "$env_line" =~ ^[[:space:]]*(export[[:space:]]+)?(COMPOSE_FILE|COMPOSE_ENV_FILES)([[:space:]]*[:=]|[[:space:]]*$) ]]; then
-      die "检测到已有配置声明 COMPOSE_FILE 或 COMPOSE_ENV_FILES，已停止；请保留现有配置并单独部署 Relay"
+      existing_deployment "$ENV_FILE" "检测到已有配置声明 COMPOSE_FILE 或 COMPOSE_ENV_FILES，已停止；实际配置可能来自其他位置"
     fi
   done < "$ENV_FILE"
 fi
 for alternate in compose.yaml compose.yml docker-compose.yaml compose.override.yaml compose.override.yml docker-compose.override.yaml; do
   if [ -e "$INSTALL_DIR/$alternate" ] || [ -L "$INSTALL_DIR/$alternate" ]; then
-    die "检测到非标准或共享的 Compose 配置，已停止；请保留现有配置并单独部署 Relay"
+    existing_deployment "$INSTALL_DIR/$alternate" "检测到非标准或共享的 Compose 配置，已停止；存在可能优先于标准模板的配置文件"
   fi
 done
 if [ -e "$INSTALL_DIR/docker-compose.yml" ] || [ -L "$INSTALL_DIR/docker-compose.yml" ]; then
   standard_relay_compose "$INSTALL_DIR/docker-compose.yml" ||
-    die "检测到非标准或共享的 Compose 配置，已停止；请保留现有配置并单独部署 Relay"
+    existing_deployment "$INSTALL_DIR/docker-compose.yml" "检测到非标准或共享的 Compose 配置，已停止；内容不匹配已知专用模板，或文件不可安全读取"
 fi
 if [ -e "$OVERRIDE_FILE" ] || [ -L "$OVERRIDE_FILE" ]; then
   standard_relay_override "$OVERRIDE_FILE" ||
-    die "检测到非标准或共享的 Compose 配置，已停止；请保留现有配置并单独部署 Relay"
+    existing_deployment "$OVERRIDE_FILE" "检测到非标准或共享的 Compose 配置，已停止；override 不匹配已知专用模板，或文件不可安全读取"
 fi
 
 standard_relay_caddyfile() {
@@ -219,26 +345,26 @@ standard_relay_caddyfile() {
 }
 
 if [ -e "$INSTALL_DIR/docker-compose.yml" ]; then
-  command -v docker >/dev/null || die "无法校验已有 Compose 配置：请先恢复 Docker，再重试；已有配置未修改"
+  command -v docker >/dev/null || existing_deployment "$INSTALL_DIR/docker-compose.yml" "无法校验已有 Compose 配置：请先恢复 Docker，再重试；已有配置未修改"
   # 仅为只读解析提供占位值，兼容删除旧密钥后重跑轮换；不会启动容器或写入密钥。
   existing_services=$(cd "$INSTALL_DIR" && RELAY_SECRET=relay-install-preflight docker compose config --services 2>/dev/null) ||
-    die "无法校验已有 Compose 配置：请检查 Docker Compose 和配置文件；已有配置未修改"
+    existing_deployment "$INSTALL_DIR/docker-compose.yml" "无法校验已有 Compose 配置：请检查 Docker Compose 和配置文件；已有配置未修改"
   has_relay=0 has_caddy=0
   while IFS= read -r service; do
     case "$service" in
-      relay) [ "$has_relay" -eq 0 ] || die "检测到非专用 Relay 配置，已停止以保护现有服务"; has_relay=1 ;;
-      caddy) [ "$has_caddy" -eq 0 ] || die "检测到非专用 Relay 配置，已停止以保护现有服务"; has_caddy=1 ;;
-      *) die "检测到非专用 Relay 配置，已停止以保护现有服务；请保留现有反代并单独部署 Relay" ;;
+      relay) [ "$has_relay" -eq 0 ] || existing_deployment "$INSTALL_DIR/docker-compose.yml" "检测到非专用 Relay 配置，已停止；服务列表包含重复的 relay"; has_relay=1 ;;
+      caddy) [ "$has_caddy" -eq 0 ] || existing_deployment "$INSTALL_DIR/docker-compose.yml" "检测到非专用 Relay 配置，已停止；服务列表包含重复的 caddy"; has_caddy=1 ;;
+      *) existing_deployment "$INSTALL_DIR/docker-compose.yml" "检测到非专用 Relay 配置，已停止；服务列表包含标准 relay/caddy 之外的条目" ;;
     esac
   done <<< "$existing_services"
   [ "$has_relay" -eq 1 ] && [ "$has_caddy" -eq 1 ] ||
-    die "检测到非专用 Relay 配置，已停止以保护现有服务；请保留现有反代并单独部署 Relay"
+    existing_deployment "$INSTALL_DIR/docker-compose.yml" "检测到非专用 Relay 配置，已停止；服务列表未同时包含 relay 和 caddy"
 fi
-if [ -e "$INSTALL_DIR/Caddyfile" ]; then
+if [ -e "$INSTALL_DIR/Caddyfile" ] || [ -L "$INSTALL_DIR/Caddyfile" ]; then
   [ -f "$INSTALL_DIR/Caddyfile" ] && [ -r "$INSTALL_DIR/Caddyfile" ] && [ ! -L "$INSTALL_DIR/Caddyfile" ] ||
-    die "无法读取已有 Caddy 配置，已停止；请先检查配置文件"
+    existing_deployment "$INSTALL_DIR/Caddyfile" "无法读取已有 Caddy 配置，已停止；文件不是可安全读取的普通文件"
   standard_relay_caddyfile "$INSTALL_DIR/Caddyfile" ||
-    die "检测到非标准或共享的 Caddy 配置，已停止以保护现有服务；请保留现有反代并单独部署 Relay"
+    existing_deployment "$INSTALL_DIR/Caddyfile" "检测到非标准或共享的 Caddy 配置，已停止；包含已知专用模板之外的站点、路由或指令"
 fi
 
 is_upgrade=0

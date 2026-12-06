@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 - **没有域名**：核对显示的 IP，按回车使用；探测不准时直接填正确的公网 IPv4。
 - **有域名**：填写 `relay.example.com`。先在 DNS 服务商把该域名的 A 记录指向服务器公网 IP。
 
-脚本会提示需要放行的端口：域名默认使用 TCP 443，IP 地址还需要 TCP 80。请在云安全组和服务器防火墙放行；脚本不会代为修改。端口已被 Nginx / Caddy 占用时，参考[复用已有反向代理](#不用-docker-部署)。
+脚本会提示需要放行的端口：域名默认使用 TCP 443，IP 地址还需要 TCP 80。请在云安全组和服务器防火墙放行；脚本不会代为修改。端口已被 Nginx / Caddy 占用时，参考[复用已有反向代理](#复用已有反向代理)。
 
 之后脚本自动准备 Docker、启动服务并配置 HTTPS，证书自动续期。配置保存在 `/opt/claude-remote-relay/`。
 
@@ -40,6 +40,28 @@ cr relay add https://relay.example.com <脚本打印的密钥>
 ```
 
 用 `cr relay status` 确认 Mac 已连接。已配对手机重新连接即可同步地址，新手机用 `cr pair` 扫码。
+
+### 检测到已有配置时
+
+脚本会先说明检测位置和停止原因。现有配置可能仍为其他服务提供 HTTPS，覆盖前需要先确定接入方式。
+
+终端中的无参数安装会提供三个选项：
+
+| 选项 | 下一步 |
+|---|---|
+| 查看复用现有代理的接入步骤（推荐） | 显示独立 Relay 的启动命令、代理接入片段和验证步骤 |
+| 查看全新独占部署步骤 | 显示在独立服务器上安装的步骤与端口要求 |
+| 退出，保留现有服务 | 结束本次安装，回车默认选择此项 |
+
+选择查看步骤只显示操作指南，尚未执行安装。已有配置始终保留；修改端口不能绕过共享目录保护。
+
+无人值守安装或显式提供参数时仍会非零退出，并提示如何查看指南。也可以直接运行只读指南：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | bash -s -- --proxy-guide
+```
+
+具体接入步骤见[复用已有反向代理](#复用已有反向代理)。
 
 ### 自动化与高级用法
 
@@ -83,6 +105,7 @@ cr relay remove --all                 # 删除全部配置，含设备私钥
 |---|---|
 | `--domain <域名或 IP>` | 直接指定访问地址，跳过询问 |
 | `--non-interactive` | 不询问；沿用已有地址，首次安装时探测公网 IP |
+| `--proxy-guide` | 只显示复用现有代理的接入步骤，不执行安装 |
 | `--https-port <端口>` | 默认 443 |
 | `--cert <fullchain> --key <私钥>` | 使用已有证书，不自动申请 |
 | `--auto-cert` | 取消之前的 `--cert/--key`，改回自动申请 |
@@ -101,7 +124,7 @@ cr relay remove --all                 # 删除全部配置，含设备私钥
 
 重复执行安装命令即可。脚本会保留密钥和证书，拉取新镜像后重启；已接入的 Mac 会自动重连，手机上不需要任何操作。
 
-如果原安装目录已改为共享反向代理，或 Caddy 还转发其他服务，脚本会停止，避免覆盖现有配置。此时应复用已有代理手动部署 Relay，不能靠换一个端口绕过目录保护。
+如果原安装目录已改为共享反向代理，或 Caddy 还转发其他服务，脚本会说明检测原因，并在终端中提供下一步选项。推荐查看复用代理的接入步骤；无人值守安装仍会停止。不能靠换一个端口绕过目录保护。
 
 ## 卸载
 
@@ -176,9 +199,86 @@ sudo sed -i '/^RELAY_SECRET=/d' /opt/claude-remote-relay/.env
 
 再执行一次安装命令，会生成新密钥并打印新的 `cr relay add` 命令，在每台 Mac 上重新执行一次即可。设备私钥不变，手机里保存的 relay 地址不需要更新。
 
+## 复用已有反向代理
+
+由现有代理继续负责 HTTPS 和证书，Relay 单独运行。以下是首次部署示例，需要 Docker 已安装且服务已启动、本机 8790 端口可用，并确认示例目录和容器名没有被其他服务使用。
+
+### 1. 在独立目录准备密钥并启动 Relay
+
+```bash
+sudo install -d -m 700 /opt/claude-remote-relay-backend
+sudo sh -c 'set -euC; umask 077; relay_secret=$(od -An -tx1 -N32 /dev/urandom | tr -d " \n"); test "${#relay_secret}" -eq 64; printf "RELAY_SECRET=%s\n" "$relay_secret" > /opt/claude-remote-relay-backend/relay.env'
+sudo docker run -d --name claude-remote-relay-backend \
+  --restart unless-stopped \
+  --env-file /opt/claude-remote-relay-backend/relay.env \
+  -p 127.0.0.1:8790:8790 \
+  ghcr.io/xuzihan0823/claude-remote-relay:latest
+```
+
+密钥文件已存在时，生成命令会拒绝覆盖。同名容器已存在时，先核对原部署；保留原密钥，按原有方式管理该容器。
+
+### 2. 按现有代理的运行位置接入
+
+**代理运行在宿主机上**：上游使用 `127.0.0.1:8790`。
+
+**代理运行在 Docker 中**：先查看代理容器的网络，将新 Relay 接入同一个用户自定义网络。替换下面的容器、网络占位符：
+
+```bash
+sudo docker ps --format '{{.Names}}  {{.Image}}'
+sudo docker inspect '<CADDY_CONTAINER>' --format '{{json .NetworkSettings.Networks}}'
+sudo docker network connect '<PROXY_NETWORK>' claude-remote-relay-backend
+```
+
+此时上游使用 `claude-remote-relay-backend:8790`。容器中的 `127.0.0.1` 指向容器自身，不能作为另一个容器的地址；Docker 默认的 `bridge` 网络也不提供这里需要的容器名解析。
+
+Caddy 示例：在现有 HTTPS 站点内合并下面的片段。宿主机代理使用下方地址；Docker 代理需替换成上述容器地址。
+
+```caddyfile
+@claude_remote path /agent /d/* /healthz
+handle @claude_remote {
+    reverse_proxy 127.0.0.1:8790 {
+        flush_interval -1
+    }
+}
+```
+
+这三个路径若已被其他应用使用，应为 Relay 使用独立子域名。检查现有路由优先级并验证配置后，再按原代理的方式重载。
+
+Nginx 可在现有 HTTPS `server` 中合并下列片段，Docker 代理同样需要替换上游地址：
+
+```nginx
+location ~ ^/(agent$|d/|healthz$) {
+    proxy_pass http://127.0.0.1:8790;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    client_max_body_size 25m;
+}
+```
+
+### 3. 验证公网入口并在 Mac 接入
+
+将示例地址换成现有代理为 Relay 提供的 HTTPS 地址：
+
+```bash
+curl -fsS https://relay.example.com/healthz
+```
+
+应返回包含 `"ok":true` 的 JSON。随后在 Mac 执行：
+
+```bash
+cr relay add https://relay.example.com '<relay.env中的RELAY_SECRET>'
+cr relay status
+```
+
+这里使用新后端密钥文件中的 `RELAY_SECRET`。公网检查与 Mac 接入成功后，才表示整条链路已打通。
+
 ## 不用 Docker 部署
 
-已有反向代理（nginx / Caddy）的服务器可以参考 [relay.service](relay.service) 用 systemd 直接运行 relay，反向代理把请求转发到 `127.0.0.1:8790`，并开启 WebSocket 支持、关闭响应缓冲。
+已有反向代理（nginx / Caddy）的服务器也可以参考 [relay.service](relay.service) 用 systemd 直接运行 relay，反向代理把请求转发到 `127.0.0.1:8790`，并开启 WebSocket 支持、关闭响应缓冲。
 
 ## 镜像
 
