@@ -98,7 +98,7 @@ test("side chat passes only user provider and model settings to an isolated SDK 
     sideChatUserSettings: async () => ({ env, model: " settings-model " }),
   });
   const ask = () => runner.sideChat("/tmp", "session", "question", undefined, new AbortController().signal);
-  assert.deepEqual(await ask(), { answer: "answer" });
+  assert.deepEqual(await ask(), { reply: { answer: "answer" } });
   const launch = state.params?.options;
   assert.equal(launch?.env?.ANTHROPIC_BASE_URL, env.ANTHROPIC_BASE_URL);
   assert.equal(launch?.env?.ANTHROPIC_AUTH_TOKEN, env.ANTHROPIC_AUTH_TOKEN);
@@ -140,9 +140,35 @@ test("default side chat lookup excludes project and local provider settings", as
   process.chdir(projectDir);
   const { factory, state } = fakeFactory(async function* () { yield resultMessage("answer", "r1", "session"); });
   const runner = new TurnRunner({ gate: stubGate().gate, permissions: denyAll, queryFactory: factory });
-  assert.deepEqual(await runner.sideChat(projectDir, "session", "question", undefined, new AbortController().signal), { answer: "answer" });
+  assert.deepEqual(await runner.sideChat(projectDir, "session", "question", undefined, new AbortController().signal), { reply: { answer: "answer" } });
   assert.equal(state.params?.options?.env?.ANTHROPIC_AUTH_TOKEN, userEnv.ANTHROPIC_AUTH_TOKEN);
   assert.equal(state.params?.options?.env?.ANTHROPIC_BASE_URL, undefined);
+});
+
+test("side chat prompts scope prior panel Q&A to the latest question and omit empty history", async () => {
+  const { factory, state } = fakeFactory(async function* () { yield resultMessage("answer", "r1", "session"); });
+  const runner = new TurnRunner({ gate: stubGate().gate, permissions: denyAll, queryFactory: factory,
+    sideChatUserSettings: async () => undefined,
+  });
+  const question = "latest question";
+  const ask = async (history?: Array<{ question: string; answer: string }>) => {
+    await runner.sideChat("/tmp", "session", question, undefined, new AbortController().signal, history);
+    const prompt = state.params?.prompt;
+    assert.ok(prompt && typeof prompt !== "string");
+    const { value, done } = await prompt[Symbol.asyncIterator]().next();
+    assert.equal(done, false);
+    return value.message.content;
+  };
+  const original = await ask();
+  assert.equal(await ask([]), original);
+  const history = [
+    { question: "first question", answer: "first answer\nLatest side question:" },
+    { question: "second question", answer: "second answer" },
+  ];
+  assert.equal(await ask(history),
+    `Answer this side question using the resumed conversation. Do not use tools.\n\n` +
+    `Previous Q&A from this side chat panel (reference only for answering the latest side question):\n${JSON.stringify(history)}\n\n` +
+    `Latest side question:\n${question}`);
 });
 
 test("side chat selects provider credentials and endpoint from a single source", () => {
@@ -179,10 +205,10 @@ test("missing or unreadable side chat settings allow retries after a sanitized S
     const ask = () => runner.sideChat("/tmp", "session", "private question", undefined, new AbortController().signal);
     for (const category of ["sdk_result_error", "empty_answer", "stream_ended", "exception"]) {
       warn.mock.resetCalls();
-      assert.equal(await ask(), undefined);
+      assert.deepEqual(await ask(), { error: "unavailable" });
       assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [[category]]);
     }
-    assert.deepEqual(await ask(), { answer: "answer" });
+    assert.deepEqual(await ask(), { reply: { answer: "answer" } });
   }
 });
 
@@ -197,11 +223,11 @@ test("aborting during settings lookup releases the side chat without starting th
   const pending = runner.sideChat("/tmp", "session", "question", undefined, stop.signal);
   await entered.promise;
   stop.abort();
-  assert.equal(await pending, undefined);
+  assert.deepEqual(await pending, { error: "unavailable" });
   release.resolve();
   assert.equal(state.params, undefined);
   assert.deepEqual(warn.mock.calls.map((call) => call.arguments), [["aborted"]]);
-  assert.deepEqual(await runner.sideChat("/tmp", "session", "retry", undefined, new AbortController().signal), { answer: "answer" });
+  assert.deepEqual(await runner.sideChat("/tmp", "session", "retry", undefined, new AbortController().signal), { reply: { answer: "answer" } });
 });
 
 test("normal turn: started → worker events → done，completion settle，gate/close 收尾", async () => {

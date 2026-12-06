@@ -56,7 +56,7 @@ export function SettingsView({ tab, relayAction, finish, refresh, ...props }: Se
 }
 
 const connectionActions = [
-  { action: "tailscale" as const, label: "一键配置 Tailscale", hint: "为本机创建或复用 Tailscale 私有 HTTPS 地址，无需公网服务器" },
+  { action: "tailscale" as const, label: "一键配置 Tailscale", hint: "自动检测可用的 Tailscale 直连地址，必要时配置 HTTPS Serve" },
   { action: "relay" as const, label: "管理 Relay 节点", hint: "添加、诊断、启停或移除自建 Relay 节点" },
 ];
 const resetToken = { action: "token" as const, label: "重置 token", hint: "生成新的访问凭据；旧令牌会失效，已配对手机需重新扫码" };
@@ -311,12 +311,14 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
   const [attempt, setAttempt] = useState(0);
   const [output, setOutput] = useState<string[]>([]);
   const [error, setError] = useState<string>();
+  const [result, setResult] = useState<string>();
   const [offset, setOffset] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
     setOutput([]);
     setError(undefined);
+    setResult(undefined);
     setOffset(0);
     const report = (line: string): void => {
       const text = plainText(line).trim();
@@ -324,9 +326,12 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
     };
     void deps.configureTailscale(report, signal).then(({ base, refreshed }) => {
       if (signal.aborted) return;
-      if (refreshed) complete();
-      else {
-        setError("地址已保存，但未能通知 daemon。请重试，或在手机上用此地址和原令牌配对。");
+      if (refreshed) {
+        setResult(base);
+        setOutput([]);
+        setOffset(0);
+      } else {
+        setError("地址可用，但未能通知 daemon。请重试，或在手机上用此地址和原令牌配对。");
         setOutput([base]);
         setOffset(0);
       }
@@ -334,10 +339,13 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
       if (!signal.aborted) { setError(errorText(reason)); setOffset(0); }
     });
     return () => controller.abort();
-  }, [attempt, deps, complete]);
+  }, [attempt, deps]);
 
+  const leave = (): void => { if (result) complete(); else close(); };
   const height = Math.max(1, rows - (popover ? 15 : 6));
-  const body = [error, ...output].filter(Boolean).join("\n") || "首次启用时，请在浏览器打开 Tailscale 提供的授权链接。";
+  const body = result
+    ? `连接方式：${result.startsWith("https:") ? "HTTPS Serve" : "Tailscale IP 直连"}\n连接地址：\n${result}\n\n返回首页按 3 查看手机配对。`
+    : [error, ...output].filter(Boolean).join("\n") || "正在检测本机 Tailscale 直连地址；若需配置 HTTPS Serve，将显示浏览器授权链接。";
   const lines = wrapAnsi(body, width, { hard: true, trim: false }).split("\n");
   const maxStart = Math.max(0, lines.length - height);
   const start = Math.min(offset, maxStart);
@@ -346,7 +354,7 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
   useMouseScroll((event) => scrollBy(event.direction === "up" ? -event.lines : event.lines), active && maxStart > 0);
 
   useInput((input, key) => {
-    if (key.escape) close();
+    if (key.escape) leave();
     else if (input === "/") commands();
     else if (input === "?") help();
     else if (key.upArrow) scrollBy(-1);
@@ -357,11 +365,11 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
 
   return (
     <Box flexDirection="column">
-      <Text color={error ? theme.warning : theme.accent}>{error ? "接入 Tailscale" : "正在接入 Tailscale…"}</Text>
+      <Text color={result ? theme.online : error ? theme.warning : theme.accent}>{result ? "已接入 Tailscale" : error ? "接入 Tailscale" : "正在接入 Tailscale…"}</Text>
       <Text>{lines.slice(start, start + height).join("\n")}</Text>
-      <ActionBar key={error ? "retry" : "waiting"} active={active} width={width} actions={[
+      <ActionBar key={result ? "ready" : error ? "retry" : "waiting"} active={active} width={width} actions={[
         ...(error ? [{ label: "重试", run: () => setAttempt((value) => value + 1) }] : []),
-        { label: error ? "返回" : "取消接入", run: close },
+        { label: result || error ? "返回" : "取消接入", run: leave },
       ]} />
       <Hint>←→ 选按钮 · Enter 确认{maxStart > 0 ? " · ↑↓/滚轮 滚动" : ""} · Esc 返回</Hint>
     </Box>
@@ -373,17 +381,20 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
   const [cycle, setCycle] = useState(0);
   const [offset, setOffset] = useState(0);
   const [qrOnly, setQrOnly] = useState(false);
+  const channelBases = JSON.stringify(snap?.connect?.bases ?? []);
+  useEffect(() => {
+    setOffset(0);
+    setQrOnly(false);
+  }, [cycle, deps]);
   useEffect(() => {
     const controller = new AbortController();
     setState(undefined);
-    setOffset(0);
-    setQrOnly(false);
     void deps.pair(controller.signal).then(
       (data) => { if (!controller.signal.aborted) setState(data ? { details: data } : {}); },
       (error: unknown) => { if (!controller.signal.aborted) setState({ error: errorText(error) }); },
     );
     return () => controller.abort();
-  }, [cycle, deps]);
+  }, [cycle, deps, channelBases]);
 
   const details = state?.details;
   const qr = details?.qr?.trimEnd();

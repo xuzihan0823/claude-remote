@@ -16,7 +16,7 @@ import { configuredRelayBases, type DaemonSnapshot } from "../src/daemon-control
 import { readRelayFile, runRelay } from "../src/relay.js";
 import { PixelLogo } from "../src/tui/PixelLogo.js";
 import { App, type TuiExit } from "../src/tui/App.js";
-import type { TuiDeps } from "../src/tui/deps.js";
+import type { PairingDetails, TuiDeps } from "../src/tui/deps.js";
 import type { ScrollEvent } from "../src/tui/mouse-scroll.js";
 
 type Screen = ReturnType<typeof inkRender>;
@@ -206,6 +206,86 @@ test("首页：选项按显示顺序编号，数字直接打开，↑↓ 加回�
   assert.deepEqual(exits, [{ kind: "quit" }]);
 });
 
+test("配对：页面打开后通道地址变化会更新二维码，普通状态刷新不重新生成", async () => {
+  const lan = "http://192.168.1.2:8787";
+  const tailscale = "http://100.64.1.2:8787";
+  let bases = [lan];
+  let pairReads = 0;
+  const { deps, push } = fakeDeps();
+  const snap = await deps.snapshot();
+  deps.snapshot = async () => ({ ...snap, connect: { bases: [...bases], relays: [] } });
+  deps.pair = async () => {
+    pairReads += 1;
+    return { bases: [...bases], token: "fixture-pair-token", qr: bases.includes(tailscale) ? "[QR:TAILSCALE]" : "[QR:LAN]" };
+  };
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle(200);
+  assert.match(ui.lastFrame() ?? "", /\[QR:LAN\]/);
+
+  bases = [tailscale, lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.match(ui.lastFrame() ?? "", /\[QR:TAILSCALE\]/);
+  assert.ok(ui.lastFrame()?.includes(tailscale));
+
+  const reads = pairReads;
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(pairReads, reads, "地址未变时不重新读取配对凭据或重置二维码视图");
+
+  bases = [lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.match(ui.lastFrame() ?? "", /\[QR:LAN\]/);
+  assert.ok(!ui.lastFrame()?.includes(tailscale));
+});
+
+test("配对：自动更新取消旧请求，迟到结果不能覆盖新二维码，离开页面时清理请求", async () => {
+  const lan = "http://192.168.1.2:8787";
+  const tailscale = "http://100.64.1.2:8787";
+  const replacement = "http://100.64.1.3:8787";
+  let bases = [lan];
+  let pending = false;
+  const requests: Array<{ signal: AbortSignal; resolve: (details: PairingDetails) => void }> = [];
+  const { deps, push } = fakeDeps();
+  const snap = await deps.snapshot();
+  deps.snapshot = async () => ({ ...snap, connect: { bases: [...bases], relays: [] } });
+  deps.pair = async (signal) => {
+    if (pending) return new Promise<PairingDetails>((resolve) => {
+      assert.ok(signal);
+      requests.push({ signal, resolve });
+    });
+    return { bases: [...bases], token: "fixture-pair-token", qr: "[QR:LAN]" };
+  };
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle(200);
+  pending = true;
+  bases = [tailscale, lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(requests.length, 1);
+
+  bases = [replacement, lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0]!.signal.aborted, true);
+  requests[1]!.resolve({ bases, token: "fixture-pair-token", qr: "[QR:CURRENT]" });
+  await settle();
+  requests[0]!.resolve({ bases: [tailscale, lan], token: "fixture-pair-token", qr: "[QR:STALE]" });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /\[QR:CURRENT\]/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /\[QR:STALE\]/);
+
+  bases = [lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(requests.length, 3);
+  ui.unmount();
+  assert.equal(requests[2]!.signal.aborted, true);
+  requests[2]!.resolve({ bases, token: "fixture-pair-token", qr: "[QR:AFTER-UNMOUNT]" });
+});
+
 test("配对：二维码放不下时仍可读取完整地址与令牌，刷新失败清除旧凭据", async () => {
   const base = "https://relay.example.com/d/fixture-device-id";
   const token = "fixture-long-manual-pairing-token-0123456789";
@@ -250,7 +330,7 @@ test("配对：地址过多时可翻页，并在同一终端切到完整二维�
   assert.ok(ui.lastFrame()?.includes("fixture-pair-token"));
 });
 
-test("配置页接入 Tailscale：展示完整授权链接，完成后返回首页配对可看到新地址与原令牌", async () => {
+test("配置页接入 Tailscale：展示授权链接，成功后保留结果直到确认返回，配对仍可看到新地址与原令牌", async () => {
   const relay = "https://relay.example.com/d/test";
   const base = "https://mac.example.ts.net:8443";
   const consent = "https://login.example.com/authorize/fixture-consent";
@@ -283,6 +363,14 @@ test("配置页接入 Tailscale：展示完整授权链接，完成后返回首�
   finish!();
   await settle();
   assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /HTTPS Serve/);
+  assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(base));
+  assert.match(ui.lastFrame() ?? "", /❯ 返回/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置|取消接入|正在接入|fixture-pair-token/);
+  await key(ui, "t");
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
   await key(ui, "\x1b");
   await homeChoice(ui, "3");
   const paired = ui.lastFrame() ?? "";
@@ -290,6 +378,29 @@ test("配置页接入 Tailscale：展示完整授权链接，完成后返回首�
   for (const value of [base, relay, "fixture-pair-token"]) assert.ok(paired.replace(/\s/g, "").includes(value));
   assert.equal(calls.restarts, 0);
   assert.equal(calls.closed, 0);
+});
+
+test("Tailscale 直连瞬时成功也保留地址与返回按钮，回车确认后才退出结果页", async () => {
+  const base = "http://100.64.0.1:8788";
+  let attempts = 0;
+  const { deps, calls } = fakeDeps({
+    configureTailscale: async () => { attempts++; return { base, refreshed: true }; },
+  });
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => assert.fail("意外退出")} />, 40, 16);
+  await settle();
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /Tailscale IP 直连/);
+  assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(base));
+  assert.match(ui.lastFrame() ?? "", /❯ 返回/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置|取消接入|正在接入|重试/);
+  await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  assert.equal(attempts, 1);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.equal(attempts, 1);
+  assert.equal(calls.restarts, 0);
 });
 
 test("配置页接入 Tailscale：授权失败可重试，保存后通知失败也显示可用地址", async () => {
@@ -313,7 +424,7 @@ test("配置页接入 Tailscale：授权失败可重试，保存后通知失败�
   assert.ok(ui.lastFrame()?.includes(consent));
   await chooseAction(ui, "重试");
   assert.equal(attempts, 2);
-  assert.match(ui.lastFrame() ?? "", /地址已保存/);
+  assert.match(ui.lastFrame() ?? "", /地址可用/);
   assert.ok(ui.lastFrame()?.includes(base));
   assert.doesNotMatch(ui.lastFrame() ?? "", /尚需授权/);
   await key(ui, "\x1b");
@@ -362,9 +473,12 @@ test("配置页：方向键和回车接入 Tailscale，失败可回车重试，�
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /请先连接 Tailscale[\s\S]*❯ 重试/);
   await key(ui, "\r");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale[\s\S]*已接入 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale[\s\S]*❯ 返回/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
   assert.equal(attempts, 2);
   assert.equal(calls.restarts, 0);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
   await key(ui, "\x1b");
   await homeChoice(ui, "3");
   assert.match(ui.lastFrame() ?? "", /fixture-pair-token/);

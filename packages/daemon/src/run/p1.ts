@@ -123,6 +123,15 @@ export interface SideChatReply {
   usage?: ResultUsage["usage"];
 }
 
+export interface SideChatExchange {
+  question: string;
+  answer: string;
+}
+
+export type SideChatOutcome =
+  | { reply: SideChatReply; error?: never }
+  | { reply?: never; error: "busy" | "timeout" | "unavailable" };
+
 export type McpOverview =
   | { status: "available"; servers: Array<{ name: string; status: "connected" | "failed" | "needs-auth" | "pending" | "disabled" }> }
   | { status: "unavailable" };

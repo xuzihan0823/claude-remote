@@ -36,15 +36,17 @@ cr
 
 手机会把直连地址和 Relay 地址视作同一台主机的多个通道，**能直连时优先直连，不通时自动走 Relay**。
 
-### 方案 A：Tailscale Serve（无需额外服务器）
+### 方案 A：Tailscale（无需额外服务器）
 
 1. 在主机和 iPhone 上安装 Tailscale，并连接同一个 Tailscale 网络。
 2. 在主机的 `cr` 首页选择「配置设置」，选中第一行「一键配置 Tailscale」并按回车。
 3. 若页面显示授权链接，在浏览器打开并启用 HTTPS Serve。若提示重试，授权后按回车。完成后返回首页按 `3` 进入「手机配对」查看新地址或扫码。
 
-daemon 可以保持默认的 `127.0.0.1`。命令会复用已经指向 daemon 的私有 HTTPS Serve 地址，或在 Tailscale 的 443、8443 端口中选一个空闲端口。已配对且在线的手机会自动收到新地址。
+命令会先检测 daemon 发布的本机 Tailscale IP，并通过鉴权健康检查确认地址属于当前 daemon。若直连可用，就直接使用 `http://<TAILSCALE_IP>:<PORT>`，无需启用 HTTPS，也不改动监听地址或现有 Serve 配置。已配对且在线的手机会收到地址刷新通知。
 
-Tailscale 会自动处理直连和 DERP 中继，手机使用同一个 HTTPS 地址。也配置了自建 Relay 时，在 App 的「设置 → 设备 → 设备详情 → 通道偏好」选择「Relay」「Tailscale」或「自动」。切换当前设备的通道时，App 会先试连，再保存偏好。
+daemon 可以保持默认的 `127.0.0.1`。直连不可用时，命令会复用已经指向 daemon 的私有 HTTPS Serve 地址，或在 Tailscale 的 443、8443 端口中选一个空闲端口；首次配置可能需要浏览器授权。
+
+Tailscale 会自动处理直连和 DERP 中继，手机使用检测到的 IP 地址或配置好的 HTTPS 地址。也配置了自建 Relay 时，在 App 的「设置 → 设备 → 设备详情 → 通道偏好」选择「Relay」「Tailscale」或「自动」。切换当前设备的通道时，App 会先试连，再保存偏好。
 
 > 只在同一个 Wi-Fi 下使用时，也可以用 `cr config set host 0.0.0.0` 开启局域网直连。默认随 `cr` 启停时，重开 `cr` 使设置生效，再运行 `cr pair`。
 

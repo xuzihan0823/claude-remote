@@ -62,7 +62,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 - 运行中改 relay 配置不必重启 daemon。`cr relay add/remove/on/off` 写完文件后通过管理 Socket 调用 `POST /api/relay/reload`。Daemon 重读配置文件里的 `RELAY_*` 并按地址增删 connector，复用参数（地址、密钥、设备身份）相同的连接。成功后向在线客户端广播 `{"type":"channels"}`，已启用 E2EE 的连接通过加密应用帧接收。旧 daemon 缺少管理 Socket 时，CLI 沿用既有的重启流程。端口、token、通知等进程级配置仍需要重启。
 - 所有 relay 共用 `RELAY_DEVICE_ID` / `RELAY_DEVICE_KEY`。`add` 追加地址或更新已有地址的密钥；`remove <地址>` 重排编号并保留设备身份；`remove --all` 清除身份。每台 relay 都会收到 relay 设备密钥，并能看到转发的 token、HTTP 内容和未加密的 WS 载荷，因此仅适用于自己控制的服务器。
 - 配对码和 `GET /api/connect-info` 都在直连地址后追加所有已启用的 relay 地址，暂时故障的 relay 也保留。`connect-info` 返回 `{ bases: string[], relays: RelayStatus[], daemonId: string }`。未启用时 `relays` 为空，状态只含 `state`、`base`、`since` 和可选 `error`。
-- `cr pair --tailscale` 写入私有 HTTPS Serve 地址，配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。CLI 通过管理 Socket 调用 `POST /api/channels/refresh`，通知在线手机同步地址。
+- 「一键配置 Tailscale」与 `cr pair --tailscale` 先从本机管理 Socket 的配对信息检测 Tailscale IPv4 直连地址，用现有 token 请求健康检查并校验 `daemonId`。直连可用时直接完成，不要求 CLI 或 HTTPS 授权，也不更改监听地址或 Serve 配置；直连不可用时沿用私有 HTTPS Serve 配置流程，将地址保存并由配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。两种路径均通过管理 Socket 调用 `POST /api/channels/refresh`，通知在线手机同步地址。
 - `daemonId` 是用于多端配对设备去重的安装标识。daemon 启动或 `cr setup` 首次需要时生成随机 UUID，保存在配置文件同目录的 `.data/DAEMON_ID`。进程环境或配置文件可显式设置 `DAEMON_ID`，有效值统一为小写。标识与 token、relay 密钥、主机名和通道地址独立，重启及 token 轮换后保持稳定。
 - `GET /api/health` 和 `GET /api/connect-info` 鉴权后返回 `daemonId`。本机 `GET /api/pair-info` 和配对 URI 发布同一个值。URI 保留 `v=1` 并追加 `&daemonId=<uuid>`，旧客户端可忽略这个参数。
 
@@ -407,9 +407,11 @@ Runner 在生成或工具执行期间接收请求，常规发送在 SDK Query �
 
 #### 旁白对话（`/btw`）
 
-`POST /api/sessions/:id/btw` 接受 `{ question, clientMessageId? }`，question 去空白后须非空，最多 32 KiB UTF-8，禁止 NUL；clientMessageId 若提供须为 UUID，用于关联临时 SDK 输入。成功返回 `200 { sessionId, question, answer, model?, usage? }`，model 和 usage 取 SDK 实际返回。格式错误为 400 `invalid_question` 或 `invalid_client_message_id`，未知会话为 404 `session_not_found`。
+`POST /api/sessions/:id/btw` 接受 `{ question, clientMessageId?, history? }`。question 去空白后须非空，最多 32 KiB UTF-8，禁止 NUL。clientMessageId 若提供须为 UUID，用于关联临时 SDK 输入。history 是最多 20 组 `{ question, answer }` 的数组，每个字段须为无 NUL 的非空字符串，字段合计最多 32 KiB UTF-8。格式错误分别返回 400 `invalid_question`、`invalid_client_message_id` 或 `invalid_history`。成功返回 `200 { sessionId, question, answer, model?, usage? }`，model 和 usage 取 SDK 实际返回。未知会话返回 404 `session_not_found`。
 
-旁白从会话 JSONL 解析 cwd，以独立的 SDK Query 恢复该会话上下文，关闭持久化、文件设置来源、hooks、工具和 MCP 自动加载，并继续由拒绝回调处理工具请求。question 作为普通问题传入。旁白可以与主线 run 并行，返回值仅经本次 HTTP 请求交付。每会话允许 1 个旁白 Query，daemon 最多同时 4 个，等待上限 60 秒，连接断开时关闭 Query。达到并发限制、SDK 失败、超时或无法获取真实 cwd 返回 503 `btw_unavailable`，可带 `message`。SDK 原始错误不向客户端转发。
+旁白从会话 JSONL 解析 cwd，以独立的单轮 SDK Query 恢复该会话上下文。非空 history 作为当前旁白面板的先前问答，仅供回答最新问题时参考。省略 history 或传空数组时沿用原有 prompt。旁白关闭持久化、文件设置来源、hooks、工具、Skills 和 MCP 自动加载，工具请求由回调拒绝。旁白可与主线 run 并行，也可在终端占用期间提问。返回值仅经本次 HTTP 请求交付。
+
+每会话允许 1 个旁白 Query，daemon 最多同时 4 个。连接断开时中止 Query，清理最长等待 5 秒，随后释放槽位。SDK 原始错误留在 daemon 内部。
 
 #### 会话工作区
 
@@ -544,6 +546,7 @@ POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非�
 | --- | --- | --- |
 | 400 | `invalid_session_id`、`ambiguous_scope`、`unknown_cwd` | 会话或命令目录参数非法 |
 | 400 | `invalid_json`、`invalid_client_message_id`、`invalid_run_id`、`invalid_text`、`invalid_instructions` | 请求体缺字段、格式非法或超出字段限制 |
+| 400 | `invalid_question`、`invalid_history` | 旁白问题或历史格式非法，或超出字段限制 |
 | 400 | `command_unavailable` | steer 不接受会重置会话身份的 `/clear`、`/reset`、`/new` |
 | 401 / 404 / 413 | `unauthorized` / `session_not_found` / `payload_too_large` | 鉴权失败、会话未知、请求体超 1 MiB |
 | 409 | `not_idle` | steer 没有可接收的 daemon run，或 compact 遇到会话占用。终端占用时 status 为 `terminal-driving` |
@@ -553,7 +556,11 @@ POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非�
 | 409 | `run_stopping` | 当前 run 已受理停止，拒绝新补充指令 |
 | 409 | `queue_full`、`message_id_conflict` | 队列或回执容量已满，或同一会话的消息 ID 已用于另一种写入 |
 | 500 | `internal` | 未预期的服务器错误 |
-| 503 | `btw_unavailable`、`workspace_unavailable` | 旁白或工作区查询不可用 |
+| 503 | `btw_busy` | 每会话 1 个或 daemon 同时 4 个旁白名额已满 |
+| 503 | `btw_context_unavailable` | 旁白无法读取会话上下文或获取可用的绝对路径 cwd |
+| 503 | `server_closing` | daemon 正在关闭 |
+| 503 | `btw_unavailable`、`workspace_unavailable` | 旁白 SDK 或配置故障，或工作区查询不可用 |
+| 504 | `btw_timeout` | 旁白 SDK 执行达到 60 秒上限 |
 
 ### Auto 执行环境与兼容配置
 
