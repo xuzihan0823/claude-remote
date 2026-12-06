@@ -20,7 +20,20 @@ The Relay server and Claude Code host can be separate machines. The Relay cannot
 
 ## Deploy the Relay
 
-### 1. Install on a public Linux server
+### 1. Prepare the address and ports
+
+Choose the server's public IPv4 address or your own domain. For a domain, point its DNS A record at the server first. Before running the installer, allow these ports in both your cloud security group and server firewall. The installer does not change those rules.
+
+| Certificate setup | Required TCP ports |
+| --- | --- |
+| Domain with the default HTTPS port | 443 |
+| Public IP with an automatically issued IP certificate | The HTTPS port (443 by default) and 80; keep 80 open for issuance and every renewal |
+| Domain with a custom HTTPS port and automatic certificates | The custom port and 80 |
+| Existing certificate | The chosen HTTPS port; renewal is handled by your own certificate process |
+
+The deployment needs these local ports to be available. If Nginx or Caddy already uses them, see [using an existing reverse proxy (Chinese)](deploy/relay/README.md#不用-docker-部署).
+
+### 2. Install on a public Linux server
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
@@ -29,22 +42,9 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 On the first installation with no arguments and a controlling terminal, the script displays the detected public IPv4 address and asks for an access address:
 
 - **Without a domain:** Check the IP and press Enter, or enter the correct public IPv4 address if detection is wrong.
-- **With a domain:** Point its DNS A record at the server first, then enter the domain, such as `relay.example.com`.
+- **With a domain:** Enter the domain already pointing at the server, such as `relay.example.com`.
 
 The script checks local ports, prepares Docker, starts the Relay and Caddy, and configures HTTPS with automatic renewal. Files are installed under `/opt/claude-remote-relay/`. Once the service is ready, it prints a complete `cr relay add` command for the host.
-
-### 2. Allow the required ports
-
-Allow these ports in both your cloud security group and server firewall. The installer does not change those rules.
-
-| Certificate setup | Required TCP ports |
-| --- | --- |
-| Domain with the default HTTPS port | 443 |
-| Public IP with an automatically issued IP certificate | 443 and 80; keep 80 open for issuance and every renewal |
-| Domain with a custom HTTPS port and automatic certificates | The custom port and 80 |
-| Existing certificate | The chosen HTTPS port; renewal is handled by your own certificate process |
-
-The deployment needs these local ports to be available. If Nginx or Caddy already uses them, see [using an existing reverse proxy (Chinese)](deploy/relay/README.md#不用-docker-部署).
 
 ### 3. Specify an address or certificate when needed
 

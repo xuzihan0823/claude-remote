@@ -20,7 +20,20 @@ Relay 服务器与 Claude Code 主机可以是不同机器。主机或 daemon �
 
 ## 部署 Relay
 
-### 1. 在公网 Linux 服务器安装
+### 1. 准备地址并放行端口
+
+选择服务器的公网 IPv4 或自己的域名；使用域名时，先把 DNS A 记录指向服务器。在运行安装命令前，请在云安全组和服务器防火墙中放行对应端口；安装脚本不会代为修改这些规则。
+
+| 证书方式 | 需要放行的 TCP 端口 |
+| --- | --- |
+| 域名，默认 HTTPS 端口 | 443 |
+| 公网 IP，自动申请 IP 证书 | HTTPS 端口（默认 443）和 80；80 用于签发和每次续期，需持续开放 |
+| 域名，自定义 HTTPS 端口，自动申请证书 | 自定义端口和 80 |
+| 使用已有证书 | 所选 HTTPS 端口；证书续期由你自己的签发流程负责 |
+
+这些端口需要可供本次部署使用。服务器已有 Nginx / Caddy 时，参考[复用已有反向代理](deploy/relay/README.md#不用-docker-部署)。
+
+### 2. 在公网 Linux 服务器安装
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
@@ -29,22 +42,9 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 首次在终端无参数安装时，脚本会展示探测到的公网 IPv4，并询问访问地址：
 
 - **没有域名**：核对 IP 后按回车；探测不准时手动填写正确的公网 IPv4。
-- **有域名**：先把域名的 DNS A 记录指向服务器，再输入域名，例如 `relay.example.com`。
+- **有域名**：输入已解析到服务器的域名，例如 `relay.example.com`。
 
 脚本会检查本地端口、准备 Docker、启动 Relay 与 Caddy，并配置自动续期的 HTTPS。安装目录是 `/opt/claude-remote-relay/`。服务就绪后，会打印完整的 `cr relay add` 接入命令。
-
-### 2. 放行端口
-
-请在云安全组和服务器防火墙中放行对应端口；安装脚本不会代为修改这些规则。
-
-| 证书方式 | 需要放行的 TCP 端口 |
-| --- | --- |
-| 域名，默认 HTTPS 端口 | 443 |
-| 公网 IP，自动申请 IP 证书 | 443 和 80；80 用于签发和每次续期，需持续开放 |
-| 域名，自定义 HTTPS 端口，自动申请证书 | 自定义端口和 80 |
-| 使用已有证书 | 自定义 HTTPS 端口；证书续期由你自己的签发流程负责 |
-
-这些端口需要可供本次部署使用。服务器已有 Nginx / Caddy 时，参考[复用已有反向代理](deploy/relay/README.md#不用-docker-部署)。
 
 ### 3. 按需指定地址或证书
 
