@@ -1,6 +1,6 @@
 # 详细部署文档
 
-本文档说明如何手动完成主机端（macOS / Linux）初始化、网络通道打通与 iPhone 客户端安装。如果你想让主机上的 AI Agent 帮你自动完成配置，可以直接复制 [README](../README.zh-CN.md#快速开始) 中的「Agent 自动化部署提示词」。
+本文档说明如何手动完成主机端（macOS / Linux）初始化、网络通道打通与 iPhone 客户端安装。自建 Relay 的简明安装与主机接入步骤见 [README](../README.zh-CN.md#部署-relay)。
 
 ---
 
