@@ -381,17 +381,20 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
   const [cycle, setCycle] = useState(0);
   const [offset, setOffset] = useState(0);
   const [qrOnly, setQrOnly] = useState(false);
+  const channelBases = JSON.stringify(snap?.connect?.bases ?? []);
+  useEffect(() => {
+    setOffset(0);
+    setQrOnly(false);
+  }, [cycle, deps]);
   useEffect(() => {
     const controller = new AbortController();
     setState(undefined);
-    setOffset(0);
-    setQrOnly(false);
     void deps.pair(controller.signal).then(
       (data) => { if (!controller.signal.aborted) setState(data ? { details: data } : {}); },
       (error: unknown) => { if (!controller.signal.aborted) setState({ error: errorText(error) }); },
     );
     return () => controller.abort();
-  }, [cycle, deps]);
+  }, [cycle, deps, channelBases]);
 
   const details = state?.details;
   const qr = details?.qr?.trimEnd();

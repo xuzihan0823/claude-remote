@@ -16,7 +16,7 @@ import { configuredRelayBases, type DaemonSnapshot } from "../src/daemon-control
 import { readRelayFile, runRelay } from "../src/relay.js";
 import { PixelLogo } from "../src/tui/PixelLogo.js";
 import { App, type TuiExit } from "../src/tui/App.js";
-import type { TuiDeps } from "../src/tui/deps.js";
+import type { PairingDetails, TuiDeps } from "../src/tui/deps.js";
 import type { ScrollEvent } from "../src/tui/mouse-scroll.js";
 
 type Screen = ReturnType<typeof inkRender>;
@@ -204,6 +204,86 @@ test("首页：选项按显示顺序编号，数字直接打开，↑↓ 加回�
   assert.match(ui.lastFrame() ?? "", /daemon 已重启/);
   await key(ui, "7");
   assert.deepEqual(exits, [{ kind: "quit" }]);
+});
+
+test("配对：页面打开后通道地址变化会更新二维码，普通状态刷新不重新生成", async () => {
+  const lan = "http://192.168.1.2:8787";
+  const tailscale = "http://100.64.1.2:8787";
+  let bases = [lan];
+  let pairReads = 0;
+  const { deps, push } = fakeDeps();
+  const snap = await deps.snapshot();
+  deps.snapshot = async () => ({ ...snap, connect: { bases: [...bases], relays: [] } });
+  deps.pair = async () => {
+    pairReads += 1;
+    return { bases: [...bases], token: "fixture-pair-token", qr: bases.includes(tailscale) ? "[QR:TAILSCALE]" : "[QR:LAN]" };
+  };
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle(200);
+  assert.match(ui.lastFrame() ?? "", /\[QR:LAN\]/);
+
+  bases = [tailscale, lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.match(ui.lastFrame() ?? "", /\[QR:TAILSCALE\]/);
+  assert.ok(ui.lastFrame()?.includes(tailscale));
+
+  const reads = pairReads;
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(pairReads, reads, "地址未变时不重新读取配对凭据或重置二维码视图");
+
+  bases = [lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.match(ui.lastFrame() ?? "", /\[QR:LAN\]/);
+  assert.ok(!ui.lastFrame()?.includes(tailscale));
+});
+
+test("配对：自动更新取消旧请求，迟到结果不能覆盖新二维码，离开页面时清理请求", async () => {
+  const lan = "http://192.168.1.2:8787";
+  const tailscale = "http://100.64.1.2:8787";
+  const replacement = "http://100.64.1.3:8787";
+  let bases = [lan];
+  let pending = false;
+  const requests: Array<{ signal: AbortSignal; resolve: (details: PairingDetails) => void }> = [];
+  const { deps, push } = fakeDeps();
+  const snap = await deps.snapshot();
+  deps.snapshot = async () => ({ ...snap, connect: { bases: [...bases], relays: [] } });
+  deps.pair = async (signal) => {
+    if (pending) return new Promise<PairingDetails>((resolve) => {
+      assert.ok(signal);
+      requests.push({ signal, resolve });
+    });
+    return { bases: [...bases], token: "fixture-pair-token", qr: "[QR:LAN]" };
+  };
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle(200);
+  pending = true;
+  bases = [tailscale, lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(requests.length, 1);
+
+  bases = [replacement, lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0]!.signal.aborted, true);
+  requests[1]!.resolve({ bases, token: "fixture-pair-token", qr: "[QR:CURRENT]" });
+  await settle();
+  requests[0]!.resolve({ bases: [tailscale, lan], token: "fixture-pair-token", qr: "[QR:STALE]" });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /\[QR:CURRENT\]/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /\[QR:STALE\]/);
+
+  bases = [lan];
+  push({ type: "channels" });
+  await settle(200);
+  assert.equal(requests.length, 3);
+  ui.unmount();
+  assert.equal(requests[2]!.signal.aborted, true);
+  requests[2]!.resolve({ bases, token: "fixture-pair-token", qr: "[QR:AFTER-UNMOUNT]" });
 });
 
 test("配对：二维码放不下时仍可读取完整地址与令牌，刷新失败清除旧凭据", async () => {
