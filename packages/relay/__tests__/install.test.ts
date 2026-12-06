@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -51,7 +51,7 @@ try:
             if not chunk:
                 break
             output += chunk
-            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode())
+            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode())
             if prompts > sent and sent < len(answers):
                 os.write(master, answers[sent].encode())
                 sent += 1
@@ -98,7 +98,9 @@ function fixture(t: TestContext, options: { docker?: boolean; tty?: string; real
   for (const command of ["sed", "tr", "tail", "mkdir", "mktemp", "cp", "chmod", "mv", "rm", "cat", "dirname", "sleep", "sh"]) {
     const found = spawnSync("/bin/bash", ["-c", `command -v ${command}`], { encoding: "utf8" }).stdout.trim();
     assert.ok(found, `missing test prerequisite: ${command}`);
-    symlinkSync(found, join(bin, command));
+    const path = join(bin, command);
+    writeFileSync(path, `#!/bin/bash\nprintf '%s\\n' '${command}' "$*" >> "$TEST_CALLS"\nexec '${found}' "$@"\n`);
+    chmodSync(path, 0o755);
   }
   const mock = (name: string, body: string) => {
     const path = join(bin, name);
@@ -109,6 +111,7 @@ function fixture(t: TestContext, options: { docker?: boolean; tty?: string; real
   mock("id", "echo 0");
   mock("uname", "echo x86_64");
   mock("systemctl", "exit 0");
+  mock("install", "exit 94");
   mock("od", `printf '%s' '${TEST_SECRET}'`);
   mock("realpath", '[ -f "$1" ] && printf "%s\\n" "$1"');
   if (options.portTool === undefined || options.portTool === "ss") {
@@ -201,6 +204,200 @@ esac`.replaceAll("@@", "$"));
     },
   };
 }
+
+function sharedSnapshot(f: ReturnType<typeof fixture>) {
+  return readdirSync(f.installDir).sort().map((name) => [name, readFileSync(join(f.installDir, name))]);
+}
+
+function sharedFixture(t: TestContext, options: Parameters<typeof fixture>[1] = {}) {
+  const f = fixture(t, options);
+  f.seed();
+  writeFileSync(join(f.installDir, "docker-compose.yml"), standardCompose + "\n  # shared configuration\n  other-service:\n    image: example.com/other-service\n");
+  return f;
+}
+
+function assertGuideReadOnly(f: ReturnType<typeof fixture>, before: ReturnType<typeof sharedSnapshot>, result: RunResult) {
+  assert.deepEqual(sharedSnapshot(f), before);
+  assert.doesNotMatch(f.calls(), /^(docker|systemctl|curl|install|mkdir|mktemp|cp|chmod|mv|rm|od)$/m);
+  assert.doesNotMatch(result.output, /a{64}|b{64}|服务器端已就绪|升级完成|Mac 尚需接入/);
+}
+
+function assertProxyGuide(output: string) {
+  assert.match(output, /以下是操作步骤，尚未执行安装/);
+  assert.match(output, /Docker 已安装.*8790.*可用/);
+  assert.match(output, /\/opt\/claude-remote-relay-backend/);
+  assert.match(output, /umask 077/);
+  assert.match(output, /set -C|noclobber/);
+  assert.match(output, /od -An -tx1 -N32 \/dev\/urandom \| tr -d ' \\n'/);
+  assert.match(output, /root.*0600|0600.*root/);
+  assert.match(output, /0700/);
+  assert.match(output, /docker run -d --name claude-remote-relay-backend/);
+  assert.match(output, /--restart unless-stopped/);
+  assert.match(output, /--env-file \/opt\/claude-remote-relay-backend\/relay\.env/);
+  assert.match(output, /-p 127\.0\.0\.1:8790:8790/);
+  assert.match(output, /ghcr\.io\/xuzihan0823\/claude-remote-relay:latest/);
+  assert.match(output, /docker inspect '<代理容器>' --format '\{\{json \.NetworkSettings\.Networks\}\}'/);
+  assert.match(output, /docker network connect '<代理网络>' claude-remote-relay-backend/);
+  assert.match(output, /claude-remote-relay-backend:8790/);
+  assert.match(output, /path \/agent \/d\/\* \/healthz/);
+  assert.match(output, /reverse_proxy 127\.0\.0\.1:8790/);
+  assert.match(output, /flush_interval -1/);
+  assert.match(output, /路径.*冲突|冲突.*路径/);
+  assert.match(output, /独立子域名/);
+  assert.match(output, /自行.*检查.*合并.*重载/);
+  assert.match(output, /curl -fsS https:\/\/relay\.example\.com\/healthz/);
+  assert.match(output, /cr relay add https:\/\/relay\.example\.com '<RELAY_SECRET>'/);
+  assert.match(output, /README\.md#复用已有反向代理/);
+}
+
+test("代理指南：--proxy-guide 无需 root 或环境探测，只打印可执行步骤", (t) => {
+  const f = sharedFixture(t, { docker: false });
+  for (const name of ["id", "uname", "curl", "od", "install", "mkdir", "systemctl"]) f.mock(name, "exit 95");
+  const before = sharedSnapshot(f);
+  const result = f.stdinPipe(["--proxy-guide"], { COMPOSE_FILE: "private-value-must-not-leak" });
+  assert.equal(result.status, 0, result.output);
+  assertProxyGuide(result.output);
+  assertGuideReadOnly(f, before, result);
+  assert.doesNotMatch(f.calls(), /^(id|uname|sed|tr)$/m);
+  assert.doesNotMatch(result.output, /private-value-must-not-leak|请选择操作|PIPE_SCRIPT_FINISHED/);
+  const help = f.run(["--help"]);
+  assert.equal(help.status, 0, help.output);
+  assert.match(help.output, /--proxy-guide.*只读/);
+});
+
+test("代理指南：打印的后端示例在隔离目录拒绝不可用 Docker、同名容器和旧密钥", (t) => {
+  const f = fixture(t);
+  const guide = f.run(["--proxy-guide"]);
+  assert.equal(guide.status, 0, guide.output);
+  const body = guide.output.match(/sudo bash <<'RELAY_BACKEND'\n([\s\S]*?)\nRELAY_BACKEND/)?.[1];
+  assert.ok(body, "guide must contain a copyable quoted backend block");
+  const backendDir = join(f.root, "backend");
+  const script = join(f.root, "backend-example.sh");
+  writeFileSync(script, body.replaceAll("/opt/claude-remote-relay-backend", backendDir));
+  f.mock("docker", 'case "$*" in info) exit "${TEST_INFO_STATUS:-0}" ;; "container inspect "*) exit "${TEST_CONTAINER_STATUS:-1}" ;; run*) exit 0 ;; *) exit 96 ;; esac');
+  const run = (extraEnv: Record<string, string> = {}) => {
+    const result = spawnSync("/bin/bash", [script], { cwd: f.root, env: { ...f.env, ...extraEnv }, encoding: "utf8", timeout: 8000 });
+    assert.ifError(result.error);
+    return { status: result.status, output: result.stdout + result.stderr };
+  };
+  const unavailable = run({ TEST_INFO_STATUS: "1" });
+  assert.notEqual(unavailable.status, 0, unavailable.output);
+  assert.ok(!existsSync(backendDir));
+  const collision = run({ TEST_CONTAINER_STATUS: "0" });
+  assert.notEqual(collision.status, 0, collision.output);
+  assert.ok(!existsSync(backendDir));
+  const first = run();
+  assert.equal(first.status, 0, first.output);
+  const envFile = join(backendDir, "relay.env");
+  const before = readFileSync(envFile);
+  assert.match(before.toString(), /^RELAY_SECRET=a{64}$/m);
+  assert.equal(statSync(backendDir).mode & 0o777, 0o700);
+  assert.equal(statSync(envFile).mode & 0o777, 0o600);
+  const second = run();
+  assert.notEqual(second.status, 0, second.output);
+  assert.deepEqual(readFileSync(envFile), before);
+  assert.equal(f.calls().match(/^run -d --name claude-remote-relay-backend /gm)?.length, 1);
+  assert.doesNotMatch(first.output + second.output, /a{64}/);
+});
+
+for (const [choice, label] of [["1\n", "复用指南"], ["2\n", "独占指南"], ["0\n", "取消"], ["\n", "默认取消"], ["bad\n1\n", "非法输入重试"]] as const) {
+  test(`代理指南：pipe + 独立终端 FD 菜单${label}不改共享配置`, (t) => {
+    const f = sharedFixture(t, { tty: choice });
+    const before = sharedSnapshot(f);
+    const result = f.stdinPipe();
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /检测位置：.*docker-compose\.yml/);
+    assert.match(result.output, /无法确认属于可直接覆盖的标准 Relay 专用部署/);
+    assert.match(result.output, /可能仍为其他服务提供代理/);
+    assert.match(result.output, /覆盖.*影响这些服务/);
+    assert.match(result.output, /1.*查看复用现有代理的接入步骤（推荐）/);
+    assert.match(result.output, /2.*查看全新独占部署步骤/);
+    assert.match(result.output, /0.*退出，保留现有服务/);
+    assertGuideReadOnly(f, before, result);
+    assert.doesNotMatch(result.output, /PIPE_SCRIPT_FINISHED/);
+    if (choice.endsWith("1\n")) assertProxyGuide(result.output);
+    else if (choice === "2\n") {
+      assert.match(result.output, /以下是操作步骤，尚未执行安装/);
+      assert.match(result.output, /全新独占服务器/);
+      assert.match(result.output, /80.*443.*空闲/);
+      assert.match(result.output, /独立环境.*执行/);
+      assert.match(result.output, /不是.*绕过当前目录保护/);
+      assert.match(result.output, /curl -fsSL https:\/\/raw\.githubusercontent\.com\/xuzihan0823\/claude-remote\/main\/deploy\/relay\/install\.sh \| sudo bash/);
+    } else {
+      assert.match(result.output, /已退出，保留现有服务/);
+      assert.doesNotMatch(result.output, /docker run|cr relay add/);
+    }
+    if (choice.startsWith("bad")) assert.equal(result.output.match(/请选择操作/g)?.length, 2);
+  });
+}
+
+for (const tty of ["", "1"]) {
+  test(`代理指南：菜单 EOF ${JSON.stringify(tty)} 非零退出且不修改配置`, (t) => {
+    const f = sharedFixture(t, { tty });
+    const before = sharedSnapshot(f);
+    const result = f.stdinPipe();
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, /未收到完整选项.*取消/);
+    assertGuideReadOnly(f, before, result);
+    assert.doesNotMatch(result.output, /docker run|cr relay add|PIPE_SCRIPT_FINISHED/);
+  });
+}
+
+for (const [answer, label] of [["1\n", "复用"], ["2\n", "独占"], ["0\n", "取消"], ["\n", "默认取消"], ["bad\n", "非法输入"], ["\u0004", "EOF"], ["\u0003", "Ctrl-C"]] as const) {
+  test(`代理指南：真实 pipe 和控制 TTY 菜单${label}`, { skip: ptySkip }, (t) => {
+    const f = sharedFixture(t, { realTty: true });
+    const before = sharedSnapshot(f);
+    const result = f.pipe(label === "非法输入" ? [answer, "1\n"] : [answer]);
+    assert.equal(result.timedOut, false, result.output);
+    assert.equal(result.sent, label === "非法输入" ? 2 : 1, result.output);
+    if (label === "EOF" || label === "Ctrl-C") assert.notEqual(result.status, 0, result.output);
+    else assert.equal(result.status, 0, result.output);
+    assertGuideReadOnly(f, before, result);
+    assert.doesNotMatch(result.output, /PIPE_SCRIPT_FINISHED/);
+    if (label === "复用" || label === "非法输入") assertProxyGuide(result.output);
+  });
+}
+
+test("代理指南：无 TTY 和原有带参数调用早停，提供具体查看命令", (t) => {
+  for (const args of [[], ["--non-interactive"], ["--domain", "relay.example.com"], ["--https-port", "8443"]]) {
+    const f = sharedFixture(t, args.length ? { tty: "1\n" } : {});
+    const before = sharedSnapshot(f);
+    const result = f.stdinPipe(args);
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, /\| bash -s -- --proxy-guide/);
+    assert.doesNotMatch(result.output, /sudo bash -s -- --proxy-guide/);
+    assert.match(result.output, /检测位置：.*docker-compose\.yml/);
+    assertGuideReadOnly(f, before, result);
+    assert.doesNotMatch(result.output, /请选择操作|docker run|cr relay add|PIPE_SCRIPT_FINISHED/);
+  }
+});
+
+test("代理指南：各类现有保护说明具体原因和位置，不输出配置值", (t) => {
+  const cases: { file?: string; content?: string; env?: Record<string, string>; reason: RegExp; services?: string }[] = [
+    { env: { COMPOSE_FILE: "private-value-must-not-leak" }, reason: /COMPOSE_FILE/ },
+    { env: { COMPOSE_ENV_FILES: "private-value-must-not-leak" }, reason: /COMPOSE_ENV_FILES/ },
+    { file: ".env", content: "COMPOSE_FILE=private-value-must-not-leak\n", reason: /COMPOSE_FILE/ },
+    { file: "compose.yaml", content: "services: {}\n", reason: /Compose 配置/ },
+    { file: "docker-compose.override.yml", content: "services: {}\n", reason: /Compose 配置/ },
+    { file: "Caddyfile", content: "import private-value-must-not-leak\n", reason: /Caddy 配置/ },
+    { services: "caddy\nrelay\nprivate-value-must-not-leak", reason: /非专用 Relay 配置/ },
+  ];
+  for (const item of cases) {
+    const f = fixture(t);
+    f.seed();
+    if (item.file) writeFileSync(join(f.installDir, item.file), item.content ?? "");
+    const before = sharedSnapshot(f);
+    const result = f.stdinPipe([], { ...item.env, ...(item.services ? { TEST_SERVICES: item.services } : {}) });
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, item.reason);
+    assert.ok(result.output.includes(item.file ? join(f.installDir, item.file) : item.services ? join(f.installDir, "docker-compose.yml") : "进程环境"), result.output);
+    assert.match(result.output, /可能仍为其他服务提供代理/);
+    assert.match(result.output, /--proxy-guide/);
+    assert.deepEqual(sharedSnapshot(f), before);
+    assert.doesNotMatch(f.calls(), /^(systemctl|curl|install|mkdir|mktemp|cp|chmod|mv|rm|od)$/m);
+    assert.doesNotMatch(result.output, /private-value-must-not-leak|a{64}|b{64}|cr relay add/);
+  }
+});
 
 test("pipe 脚本使用独立输入 FD 询问地址，不消费后续脚本文本", (t) => {
   const f = fixture(t, { tty: "relay.example.com\n" });
