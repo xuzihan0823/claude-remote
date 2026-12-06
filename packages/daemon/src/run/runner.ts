@@ -44,7 +44,8 @@ import {
 } from "../subagent-roles.js";
 import {
   commandCatalog, contextReport, NO_COMPACTION_NEEDED, usageScope,
-  type CommandCatalog, type CompactReceipt, type ContextReport, type McpOverview, type Quota, type SideChatReply, type SteerReceipt, type TurnUsage,
+  type CommandCatalog, type CompactReceipt, type ContextReport, type McpOverview, type Quota,
+  type SideChatExchange, type SideChatOutcome, type SteerReceipt, type TurnUsage,
 } from "./p1.js";
 import { RunTasks, type TaskSnapshot } from "./tasks.js";
 
@@ -265,9 +266,9 @@ export function selectSideChatUserEnv(userEnv: unknown, baseEnv: NodeJS.ProcessE
   return selected;
 }
 
-function sideChatFailure(category: "sdk_result_error" | "empty_answer" | "stream_ended" | "aborted" | "exception"): undefined {
+function sideChatFailure(category: "sdk_result_error" | "empty_answer" | "stream_ended" | "aborted" | "exception"): SideChatOutcome {
   console.warn(category);
-  return undefined;
+  return { error: "unavailable" };
 }
 
 interface RecentReceipt<T> {
@@ -286,12 +287,16 @@ function fresh<T>(entry: RecentReceipt<T> | undefined): T | undefined {
   return entry && entry.expiresAt > Date.now() ? entry.receipt : undefined;
 }
 
+class ControlTimeoutError extends Error {
+  constructor() { super(CONTROL_STOPPED_MESSAGE); }
+}
+
 function control<T>(operation: (() => Promise<T>) | Promise<T>, signal: AbortSignal, timeoutMs = CONTROL_TIMEOUT_MS): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   let stop: () => void;
   const deadline = new Promise<never>((_, reject) => {
     stop = () => reject(new Error(CONTROL_STOPPED_MESSAGE));
-    timer = setTimeout(stop, timeoutMs);
+    timer = setTimeout(() => reject(new ControlTimeoutError()), timeoutMs);
     signal.addEventListener("abort", stop, { once: true });
     if (signal.aborted) stop();
   });
@@ -877,23 +882,31 @@ export class TurnRunner {
     return pending;
   }
 
-  async sideChat(cwd: string, sessionId: string, question: string, clientMessageId: string | undefined, clientSignal: AbortSignal): Promise<SideChatReply | undefined> {
+  async sideChat(
+    cwd: string, sessionId: string, question: string, clientMessageId: string | undefined, clientSignal: AbortSignal,
+    history?: readonly SideChatExchange[],
+  ): Promise<SideChatOutcome> {
     if (clientSignal.aborted) return sideChatFailure("aborted");
-    if (this.#metadataClosing || this.#sideChats.size >= MAX_SIDE_CHATS || this.#sideChats.has(sessionId)) return undefined;
+    if (this.#metadataClosing) return { error: "unavailable" };
+    const key = sessionRunKey(sessionId);
+    if (this.#sideChats.size >= MAX_SIDE_CHATS || this.#sideChats.has(key)) return { error: "busy" };
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, clientSignal]);
-    this.#sideChats.set(sessionId, controller);
+    this.#sideChats.set(key, controller);
     let sdk: SdkQueryHandle | undefined;
     try {
       const userSettings = await control(() => this.#sideChatUserSettings().catch(() => undefined), signal);
       signal.throwIfAborted();
       const sideChatEnv = selectSideChatUserEnv(userSettings?.env);
       const fallbackModel = typeof userSettings?.model === "string" ? userSettings.model.trim() : undefined;
+      const priorPanel = history?.length
+        ? `Previous Q&A from this side chat panel (reference only for answering the latest side question):\n${JSON.stringify(history)}\n\nLatest side question:\n`
+        : "";
       const side = startSdkQuery({
         ...(Object.keys(sideChatEnv).length ? { sideChatEnv } : {}),
         ...(fallbackModel && !process.env.ANTHROPIC_MODEL?.trim() && !sideChatEnv.ANTHROPIC_MODEL ? { model: fallbackModel } : {}),
         cwd, resume: sessionId, persistSession: false, signal, readOnlySideChat: true,
-        prompt: `Answer this side question using the resumed conversation. Do not use tools.\n\n${question}`,
+        prompt: `Answer this side question using the resumed conversation. Do not use tools.\n\n${priorPanel}${question}`,
         ...(clientMessageId === undefined ? {} : { clientMessageId }),
         canUseTool: async () => ({ behavior: "deny", message: "Read-only /btw side chat" }),
       }, this.#queryFactory);
@@ -917,8 +930,12 @@ export class TurnRunner {
         }
         return "stream_ended" as const;
       }, signal, SIDE_CHAT_TIMEOUT_MS);
-      return typeof reply === "string" ? sideChatFailure(reply) : reply;
-    } catch {
+      return typeof reply === "string" ? sideChatFailure(reply) : { reply };
+    } catch (error) {
+      if (sdk && error instanceof ControlTimeoutError) {
+        controller.abort();
+        return { error: "timeout" };
+      }
       return sideChatFailure(signal.aborted ? "aborted" : "exception");
     } finally {
       if (sdk) {
@@ -929,7 +946,7 @@ export class TurnRunner {
           try { side.close(); } catch { /* SDK may already be closed. */ }
         }
       }
-      this.#sideChats.delete(sessionId);
+      this.#sideChats.delete(key);
     }
   }
 

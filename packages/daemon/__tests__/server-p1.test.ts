@@ -7,7 +7,7 @@ import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, trunc
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { WebSocket } from "ws";
 
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
@@ -338,9 +338,12 @@ test("P1 /btw is isolated, denies tools, validates requests and preserves the tr
   const params = side.params.options;
   assert.equal(params?.resume, ID);
   assert.equal(params?.persistSession, false);
+  assert.equal(params?.maxTurns, 1);
   assert.equal(params?.permissionMode, "dontAsk");
   assert.equal(params?.strictMcpConfig, true);
   assert.deepEqual(params?.tools, []);
+  assert.deepEqual(params?.skills, []);
+  assert.deepEqual(params?.mcpServers, {});
   assert.deepEqual(params?.settingSources, []);
   assert.equal(params?.agents, undefined);
   assert.deepEqual(params?.settings, { disableAllHooks: true });
@@ -349,9 +352,8 @@ test("P1 /btw is isolated, denies tools, validates requests and preserves the tr
   }), { behavior: "deny", message: "Read-only /btw side chat" });
   const sent = await side.input();
   assert.equal(sent.uuid, clientMessageId);
-  assert.equal(sent.message.content.startsWith("/"), false);
-  assert.equal(sent.message.content.endsWith(question), true);
-  assert.equal((await h.post(route("btw"), { question: "concurrent" })).json.error, "btw_unavailable");
+  assert.equal(sent.message.content, `Answer this side question using the resumed conversation. Do not use tools.\n\n${question}`);
+  assert.deepEqual(await h.post(route("btw"), { question: "concurrent" }), { status: 503, json: { error: "btw_busy" } });
   side.send({ type: "system", subtype: "init", model: "side-model" });
   side.result(clientMessageId, { result: "Side answer" });
   const received = await reply;
@@ -367,6 +369,73 @@ test("P1 /btw is isolated, denies tools, validates requests and preserves the tr
   h.queries[2]?.result(clientMessageId, { error: "provider error includes private info" });
   assert.deepEqual(await failure, { status: 503, json: { error: "btw_unavailable" } });
   assert.equal(await readFile(h.sessionFile, "utf8"), original);
+});
+
+test("P1 /btw rejects invalid history and accepts both UTF-8 limits after JSON escaping", { timeout: 5000 }, async (t) => {
+  const h = await harness(t);
+  const invalid = [
+    null, {}, "history", [null], [[]], [{}], [{ question: "", answer: "a" }], [{ question: "q", answer: "" }],
+    [{ question: 1, answer: "a" }], [{ question: "q", answer: false }],
+    [{ question: "q\0", answer: "a" }], [{ question: "q", answer: "a\0" }],
+    Array.from({ length: 21 }, () => ({ question: "q", answer: "a" })),
+    [{ question: "q", answer: "鱼".repeat(10_922) + "ab" }],
+  ];
+  for (const history of invalid) {
+    assert.deepEqual(await h.post(route("btw"), { question: "valid", history }), {
+      status: 400, json: { error: "invalid_history" },
+    });
+  }
+  assert.equal(h.queries.length, 0);
+
+  const max = 32 * 1024;
+  const question = "跟进" + "\u0001".repeat(max - Buffer.byteLength("跟进"));
+  const history = Array.from({ length: 20 }, () => ({ question: "q", answer: "a" }));
+  history[19]!.answer = "鱼" + "\u0001".repeat(max - 39 - Buffer.byteLength("鱼"));
+  assert.equal(Buffer.byteLength(question), max);
+  assert.equal(history.reduce((size, item) => size + Buffer.byteLength(item.question) + Buffer.byteLength(item.answer), 0), max);
+  h.tracker.noteCliAlive(ID);
+  const reply = h.post(route("btw"), { question, history });
+  while (h.queries.length === 0) await setImmediate();
+  const side = h.queries[0]!;
+  const { message } = await side.input();
+  assert.ok(message.content.includes(JSON.stringify(history)));
+  assert.ok(message.content.endsWith(question));
+  side.result(randomUUID(), { result: "follow-up" });
+  const received = await reply;
+  assert.equal(received.status, 200);
+  assert.equal(received.json.question, question);
+  assert.equal(received.json.answer, "follow-up");
+  assert.equal(h.tracker.getStatus(ID), "terminal-driving");
+});
+
+test("P1 /btw reports unavailable context for missing or unusable session cwd", async (t) => {
+  const h = await harness(t);
+  for (const cwd of [undefined, "relative", "/invalid\0path", join(h.root, "absent"), h.sessionFile]) {
+    await writeFile(h.sessionFile, jsonl({ type: "user", cwd, sessionId: ID }));
+    assert.deepEqual(await h.post(route("btw"), { question: "question" }), {
+      status: 503, json: { error: "btw_context_unavailable" },
+    });
+  }
+  assert.equal(h.queries.length, 0);
+});
+
+test("P1 /btw returns 504 on execution timeout and preserves server_closing during shutdown", { timeout: 5000 }, async (t) => {
+  const h = await harness(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const ask = () => h.post(route("btw"), { question: "question" });
+  const timedOut = ask();
+  while (h.queries.length === 0) await setImmediate();
+  const side = h.queries[0]!;
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await timedOut, { status: 504, json: { error: "btw_timeout" } });
+  assert.equal(side.closed, true);
+
+  const pending = ask();
+  while (h.queries.length < 2) await setImmediate();
+  const closing = h.server.close();
+  assert.deepEqual(await pending, { status: 503, json: { error: "server_closing" } });
+  assert.equal(h.queries[1]!.closed, true);
+  await closing;
 });
 
 test("home workspace shares the cwd whitelist and keeps tracked MCP config out of Git output", async (t) => {

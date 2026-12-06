@@ -9,8 +9,8 @@
 // 匹配，见 05 报告对表第 4 条）。
 
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmodSync } from "node:fs";
-import { lstat, mkdir, realpath, writeFile, type FileHandle } from "node:fs/promises";
+import { chmodSync, constants } from "node:fs";
+import { access, lstat, mkdir, realpath, stat, writeFile, type FileHandle } from "node:fs/promises";
 import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { createServer } from "node:http";
 import type { ListenOptions } from "node:net";
@@ -40,7 +40,7 @@ import {
 import { readStaticExtensions, type StaticExtensionPaths } from "./static-extensions.js";
 import { SubagentRoleError } from "./subagent-roles.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
-import type { ContextReport } from "./run/p1.js";
+import type { ContextReport, SideChatExchange } from "./run/p1.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
 import { approvalLink, NotIdleError, sessionLink, RunRequestError, type ApprovalBridge, type ApprovalEvent, type Notifier, type TurnHandle, type TurnRunner } from "./run/index.js";
 import { parseDeviceRegistration, type PushDevices } from "./run/push-devices.js";
@@ -72,6 +72,8 @@ const MESSAGES_LIMIT_MAX = 500;
 const SUBAGENTS_LIMIT = 100;
 const WS_HEARTBEAT_MS = 30_000;
 const MAX_SIDE_QUESTION_BYTES = 32 * 1024;
+const MAX_SIDE_HISTORY_BYTES = 32 * 1024;
+const MAX_SIDE_HISTORY_EXCHANGES = 20;
 const MAX_COMPACT_INSTRUCTIONS_BYTES = 8 * 1024;
 const MAX_SESSION_TITLE_CHARS = 200;
 
@@ -1070,27 +1072,45 @@ export class DaemonServer {
   async #handleSideChat(req: IncomingMessage, res: ServerResponse, sessionId: string): Promise<void> {
     const body = await this.#readJsonBody(req, res);
     if (body === undefined) return;
-    const { question } = body as Record<string, unknown>;
+    const { question, history: rawHistory } = body as Record<string, unknown>;
     if (typeof question !== "string" || !question.trim() || question.includes("\0") || Buffer.byteLength(question) > MAX_SIDE_QUESTION_BYTES) {
       this.#json(res, 400, { error: "invalid_question" });
       return;
     }
+    const history = parseSideChatHistory(rawHistory);
+    if (!history) {
+      this.#json(res, 400, { error: "invalid_history" });
+      return;
+    }
     const clientMessageId = this.#clientMessageId(res, body);
     if (clientMessageId === false) return;
-    const file = await this.#p1SessionFile(res, sessionId);
-    if (!file) return;
-    const cwd = await readSessionCwd(file);
-    if (this.#rejectClosing(res)) return;
-    if (!isAbsolute(cwd)) { this.#json(res, 503, { error: "btw_unavailable" }); return; }
+    let cwd: string | undefined;
+    try {
+      const file = await this.#p1SessionFile(res, sessionId);
+      if (!file) return;
+      const candidate = await readSessionCwd(file);
+      if (isAbsolute(candidate) && !candidate.includes("\0") && (await stat(candidate)).isDirectory()) {
+        await access(candidate, constants.X_OK);
+        cwd = candidate;
+      }
+    } catch {
+      // The transcript or workspace may have become inaccessible since discovery.
+    }
+    if (res.destroyed || this.#rejectClosing(res)) return;
+    if (cwd === undefined) {
+      this.#json(res, 503, { error: "btw_context_unavailable" });
+      return;
+    }
     const controller = new AbortController();
     const disconnect = (): void => controller.abort();
     res.once("close", disconnect);
     if (res.destroyed) disconnect();
     try {
-      const reply = await this.#options.runner.sideChat(cwd, sessionId, question, clientMessageId, controller.signal);
-      if (res.destroyed) return;
-      if (reply) this.#json(res, 200, { sessionId, question, ...reply });
-      else this.#json(res, 503, { error: "btw_unavailable" });
+      const outcome = await this.#options.runner.sideChat(cwd, sessionId, question, clientMessageId, controller.signal, history);
+      if (res.destroyed || this.#rejectClosing(res)) return;
+      if (outcome.reply) this.#json(res, 200, { sessionId, question, ...outcome.reply });
+      else if (outcome.error === "timeout") this.#json(res, 504, { error: "btw_timeout" });
+      else this.#json(res, 503, { error: outcome.error === "busy" ? "btw_busy" : "btw_unavailable" });
     } finally {
       res.off("close", disconnect);
     }
@@ -2431,6 +2451,23 @@ export class DaemonServer {
       if (match(state.subs)) this.#sendToClient(ws, state, json);
     }
   }
+}
+
+function parseSideChatHistory(value: unknown): SideChatExchange[] | undefined {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > MAX_SIDE_HISTORY_EXCHANGES) return undefined;
+  const history: SideChatExchange[] = [];
+  let bytes = 0;
+  for (const exchange of value as unknown[]) {
+    if (typeof exchange !== "object" || exchange === null || Array.isArray(exchange)) return undefined;
+    const { question, answer } = exchange as Record<string, unknown>;
+    if (typeof question !== "string" || !question || question.includes("\0") ||
+      typeof answer !== "string" || !answer || answer.includes("\0")) return undefined;
+    bytes += Buffer.byteLength(question) + Buffer.byteLength(answer);
+    if (bytes > MAX_SIDE_HISTORY_BYTES) return undefined;
+    history.push({ question, answer });
+  }
+  return history;
 }
 
 function clampInt(raw: string | null, fallback: number, min: number, max: number): number {

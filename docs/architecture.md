@@ -407,9 +407,11 @@ Runner 在生成或工具执行期间接收请求，常规发送在 SDK Query �
 
 #### 旁白对话（`/btw`）
 
-`POST /api/sessions/:id/btw` 接受 `{ question, clientMessageId? }`，question 去空白后须非空，最多 32 KiB UTF-8，禁止 NUL；clientMessageId 若提供须为 UUID，用于关联临时 SDK 输入。成功返回 `200 { sessionId, question, answer, model?, usage? }`，model 和 usage 取 SDK 实际返回。格式错误为 400 `invalid_question` 或 `invalid_client_message_id`，未知会话为 404 `session_not_found`。
+`POST /api/sessions/:id/btw` 接受 `{ question, clientMessageId?, history? }`。question 去空白后须非空，最多 32 KiB UTF-8，禁止 NUL。clientMessageId 若提供须为 UUID，用于关联临时 SDK 输入。history 是最多 20 组 `{ question, answer }` 的数组，每个字段须为无 NUL 的非空字符串，字段合计最多 32 KiB UTF-8。格式错误分别返回 400 `invalid_question`、`invalid_client_message_id` 或 `invalid_history`。成功返回 `200 { sessionId, question, answer, model?, usage? }`，model 和 usage 取 SDK 实际返回。未知会话返回 404 `session_not_found`。
 
-旁白从会话 JSONL 解析 cwd，以独立的 SDK Query 恢复该会话上下文，关闭持久化、文件设置来源、hooks、工具和 MCP 自动加载，并继续由拒绝回调处理工具请求。question 作为普通问题传入。旁白可以与主线 run 并行，返回值仅经本次 HTTP 请求交付。每会话允许 1 个旁白 Query，daemon 最多同时 4 个，等待上限 60 秒，连接断开时关闭 Query。达到并发限制、SDK 失败、超时或无法获取真实 cwd 返回 503 `btw_unavailable`，可带 `message`。SDK 原始错误不向客户端转发。
+旁白从会话 JSONL 解析 cwd，以独立的单轮 SDK Query 恢复该会话上下文。非空 history 作为当前旁白面板的先前问答，仅供回答最新问题时参考。省略 history 或传空数组时沿用原有 prompt。旁白关闭持久化、文件设置来源、hooks、工具、Skills 和 MCP 自动加载，工具请求由回调拒绝。旁白可与主线 run 并行，也可在终端占用期间提问。返回值仅经本次 HTTP 请求交付。
+
+每会话允许 1 个旁白 Query，daemon 最多同时 4 个。连接断开时中止 Query，清理最长等待 5 秒，随后释放槽位。SDK 原始错误留在 daemon 内部。
 
 #### 会话工作区
 
@@ -544,6 +546,7 @@ POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非�
 | --- | --- | --- |
 | 400 | `invalid_session_id`、`ambiguous_scope`、`unknown_cwd` | 会话或命令目录参数非法 |
 | 400 | `invalid_json`、`invalid_client_message_id`、`invalid_run_id`、`invalid_text`、`invalid_instructions` | 请求体缺字段、格式非法或超出字段限制 |
+| 400 | `invalid_question`、`invalid_history` | 旁白问题或历史格式非法，或超出字段限制 |
 | 400 | `command_unavailable` | steer 不接受会重置会话身份的 `/clear`、`/reset`、`/new` |
 | 401 / 404 / 413 | `unauthorized` / `session_not_found` / `payload_too_large` | 鉴权失败、会话未知、请求体超 1 MiB |
 | 409 | `not_idle` | steer 没有可接收的 daemon run，或 compact 遇到会话占用。终端占用时 status 为 `terminal-driving` |
@@ -553,7 +556,11 @@ POST 的非法 UUID、空白 MCP 名称或含控制字符的名称，以及非�
 | 409 | `run_stopping` | 当前 run 已受理停止，拒绝新补充指令 |
 | 409 | `queue_full`、`message_id_conflict` | 队列或回执容量已满，或同一会话的消息 ID 已用于另一种写入 |
 | 500 | `internal` | 未预期的服务器错误 |
-| 503 | `btw_unavailable`、`workspace_unavailable` | 旁白或工作区查询不可用 |
+| 503 | `btw_busy` | 每会话 1 个或 daemon 同时 4 个旁白名额已满 |
+| 503 | `btw_context_unavailable` | 旁白无法读取会话上下文或获取可用的绝对路径 cwd |
+| 503 | `server_closing` | daemon 正在关闭 |
+| 503 | `btw_unavailable`、`workspace_unavailable` | 旁白 SDK 或配置故障，或工作区查询不可用 |
+| 504 | `btw_timeout` | 旁白 SDK 执行达到 60 秒上限 |
 
 ### Auto 执行环境与兼容配置
 

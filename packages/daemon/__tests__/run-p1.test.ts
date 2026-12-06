@@ -359,16 +359,52 @@ test("P1 cancelling a side chat closes its SDK and frees the per-session slot", 
   await setImmediate();
   const query = queries[0]!;
   await query.input();
-  assert.equal(await runner.sideChat(cwd, sessionId, "overflow", undefined, new AbortController().signal), undefined);
+  assert.deepEqual(await runner.sideChat(cwd, sessionId, "overflow", undefined, new AbortController().signal), { error: "busy" });
   controller.abort();
-  assert.equal(await pending, undefined);
+  assert.deepEqual(await pending, { error: "unavailable" });
   assert.equal(query.closed, true);
   assert.equal(runner.activeRunId(sessionId), undefined);
   const next = runner.sideChat(cwd, sessionId, "second", undefined, new AbortController().signal);
   await setImmediate();
   const restarted = queries[1]!;
   restarted.result(randomUUID(), { result: "answer" });
-  assert.equal((await next)?.answer, "answer");
+  assert.deepEqual((await next).reply?.answer, "answer");
+});
+
+test("P1 /btw shares four slots across sessions and holds a timed-out slot through bounded cleanup", { timeout: 4000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { runner, queries } = harness();
+  const ids = [sessionId, otherId, randomUUID(), randomUUID(), randomUUID()];
+  const ask = (id: string) => runner.sideChat(cwd, id, "question", undefined, new AbortController().signal);
+  const active = ids.slice(0, 4).map(ask);
+  await setImmediate();
+  assert.equal(queries.length, 4);
+  assert.deepEqual(await ask(ids[4]!), { error: "busy" });
+
+  const stalled = queries[0]!;
+  let startCleanup!: () => void;
+  const cleaning = new Promise<void>((resolve) => { startCleanup = resolve; });
+  stalled.onReturn = async () => {
+    startCleanup();
+    await new Promise(() => {});
+  };
+  for (const query of queries.slice(1)) query.result(randomUUID(), { result: "answer" });
+  for (const reply of await Promise.all(active.slice(1))) assert.equal(reply.reply?.answer, "answer");
+
+  t.mock.timers.tick(59_999);
+  await setImmediate();
+  assert.equal(stalled.closed, false);
+  t.mock.timers.tick(1);
+  await cleaning;
+  assert.equal(stalled.interrupts, 1);
+  assert.deepEqual(await ask(sessionId), { error: "busy" });
+  t.mock.timers.tick(5_000);
+  assert.deepEqual(await active[0], { error: "timeout" });
+
+  const retry = ask(sessionId);
+  await setImmediate();
+  queries[4]!.result(randomUUID(), { result: "retry answer" });
+  assert.equal((await retry).reply?.answer, "retry answer");
 });
 
 test("plain SDK EOF and cancelling the sole send-now input both end with errors", async () => {
@@ -405,9 +441,9 @@ test("stuck /btw cleanup has its own deadline and frees the slot even after a cl
   stop.abort();
   await entered;
   t.mock.timers.tick(5000);
-  assert.equal(await reply, undefined);
+  assert.deepEqual(await reply, { error: "unavailable" });
   const next = runner.sideChat(cwd, sessionId, "next", undefined, new AbortController().signal);
   await setImmediate();
   queries[1]!.result(randomUUID(), { result: "answer" });
-  assert.equal((await next)?.answer, "answer");
+  assert.equal((await next).reply?.answer, "answer");
 });
