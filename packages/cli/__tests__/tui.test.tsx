@@ -250,7 +250,7 @@ test("配对：地址过多时可翻页，并在同一终端切到完整二维�
   assert.ok(ui.lastFrame()?.includes("fixture-pair-token"));
 });
 
-test("配置页接入 Tailscale：展示完整授权链接，完成后返回首页配对可看到新地址与原令牌", async () => {
+test("配置页接入 Tailscale：展示授权链接，成功后保留结果直到确认返回，配对仍可看到新地址与原令牌", async () => {
   const relay = "https://relay.example.com/d/test";
   const base = "https://mac.example.ts.net:8443";
   const consent = "https://login.example.com/authorize/fixture-consent";
@@ -283,6 +283,14 @@ test("配置页接入 Tailscale：展示完整授权链接，完成后返回首�
   finish!();
   await settle();
   assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /HTTPS Serve/);
+  assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(base));
+  assert.match(ui.lastFrame() ?? "", /❯ 返回/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置|取消接入|正在接入|fixture-pair-token/);
+  await key(ui, "t");
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
   await key(ui, "\x1b");
   await homeChoice(ui, "3");
   const paired = ui.lastFrame() ?? "";
@@ -290,6 +298,29 @@ test("配置页接入 Tailscale：展示完整授权链接，完成后返回首�
   for (const value of [base, relay, "fixture-pair-token"]) assert.ok(paired.replace(/\s/g, "").includes(value));
   assert.equal(calls.restarts, 0);
   assert.equal(calls.closed, 0);
+});
+
+test("Tailscale 直连瞬时成功也保留地址与返回按钮，回车确认后才退出结果页", async () => {
+  const base = "http://100.64.0.1:8788";
+  let attempts = 0;
+  const { deps, calls } = fakeDeps({
+    configureTailscale: async () => { attempts++; return { base, refreshed: true }; },
+  });
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => assert.fail("意外退出")} />, 40, 16);
+  await settle();
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /Tailscale IP 直连/);
+  assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(base));
+  assert.match(ui.lastFrame() ?? "", /❯ 返回/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置|取消接入|正在接入|重试/);
+  await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
+  assert.equal(attempts, 1);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.equal(attempts, 1);
+  assert.equal(calls.restarts, 0);
 });
 
 test("配置页接入 Tailscale：授权失败可重试，保存后通知失败也显示可用地址", async () => {
@@ -362,9 +393,12 @@ test("配置页：方向键和回车接入 Tailscale，失败可回车重试，�
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /请先连接 Tailscale[\s\S]*❯ 重试/);
   await key(ui, "\r");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale[\s\S]*已接入 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /已接入 Tailscale[\s\S]*❯ 返回/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
   assert.equal(attempts, 2);
   assert.equal(calls.restarts, 0);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
   await key(ui, "\x1b");
   await homeChoice(ui, "3");
   assert.match(ui.lastFrame() ?? "", /fixture-pair-token/);
