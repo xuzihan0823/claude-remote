@@ -5,7 +5,8 @@
 #   curl -fsSL …/install.sh | sudo bash -s -- --domain relay.example.com
 #
 # 参数（全部可省略；省略时沿用上次安装的值，首次安装用默认值）：
-#   --domain <域名或 IP>     默认直接用服务器公网 IP（Let's Encrypt IP 证书，无需域名）
+#   --domain <域名或 IP>     首次无参数安装会询问；无域名可回车用探测到的公网 IPv4
+#   --non-interactive        不询问，沿用已有地址或探测公网 IPv4（带参数调用也保持非交互）
 #   --https-port <端口>      默认 443
 #   --cert <fullchain> --key <私钥>   使用已有证书（如 acme.sh DNS 验证签发），不自动申请
 #   --auto-cert              取消之前设置的 --cert/--key，改回自动申请证书
@@ -28,7 +29,13 @@ die() {
   exit 1
 }
 
+trap 'warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
+trap 'warn "安装已终止；修正当前阶段的问题后可重新执行。"; exit 143' TERM
+
 arg_domain="" arg_port="" arg_cert="" arg_key="" arg_version="" arg_image="" auto_cert=0
+# 保持已有带参数的自动化调用不询问；只有首次无参数安装尝试使用控制终端。
+non_interactive=0
+[ $# -eq 0 ] || non_interactive=1
 
 need_value() {
   [ $# -ge 2 ] && [ -n "$2" ] || die "参数 $1 需要一个值"
@@ -43,8 +50,20 @@ while [ $# -gt 0 ]; do
     --auto-cert) auto_cert=1; shift ;;
     --version) need_value "$@"; arg_version=$2; shift 2 ;;
     --image) need_value "$@"; arg_image=$2; shift 2 ;;
+    --non-interactive) non_interactive=1; shift ;;
     -h | --help)
-      sed -n '2,15p' "$0" 2>/dev/null || true
+      cat <<'HELP'
+用法：sudo bash install.sh [参数]（重复执行即升级）
+首次无参数安装只询问访问地址；有域名填域名，无域名回车用展示的公网 IPv4。
+带参数、已有配置或无控制终端时不询问；未指定地址时沿用已有地址或探测公网 IPv4。
+  --domain <域名或 IPv4>  指定访问地址
+  --non-interactive      明确关闭交互，适用于自动化
+  --https-port <端口>     HTTPS 端口，默认 443
+  --cert <fullchain> --key <私钥>  使用已有证书
+  --auto-cert            改回自动申请证书
+  --version <标签>       镜像版本，默认 latest
+  --image <镜像名>       指定镜像来源
+HELP
       exit 0
       ;;
     *) die "未知参数：$1（用 --help 查看用法）" ;;
@@ -53,6 +72,7 @@ done
 
 # ---------- 环境检查 ----------
 
+log "[1/4] 检查访问地址和本地端口"
 [ "$(id -u)" -eq 0 ] || die "需要 root 权限，请用 sudo bash 执行"
 
 case "$(uname -m)" in
@@ -76,6 +96,150 @@ env_get() {
   [ -f "$ENV_FILE" ] || return 0
   sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
 }
+
+# 目录可能已改作共享反代；升级前只读确认归属，不能靠残留 .env 或运行中的 Caddy 推断。
+# 只接受脚本生成的已知模板；保留缩进和内部空白，避免改变挂载路径/指令的含义。
+compose_template_text() {
+  [ -f "$1" ] && [ -r "$1" ] && [ ! -L "$1" ] || return 1
+  sed -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d' -e 's/[[:space:]]*$//' "$1"
+}
+standard_relay_compose() {
+  local actual expected legacy_line
+  actual=$(compose_template_text "$1") || return 1
+  expected=$(cat <<'COMPOSE'
+services:
+  relay:
+    image: ${RELAY_IMAGE:-ghcr.io/xuzihan0823/claude-remote-relay}:${RELAY_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      RELAY_SECRET: ${RELAY_SECRET:?RELAY_SECRET is required}
+      RELAY_HOST: 0.0.0.0
+      RELAY_PORT: "8790"
+    expose:
+      - "8790"
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - relay
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?RELAY_DOMAIN is required}
+      RELAY_TLS_MODE: ${RELAY_TLS_MODE:-acme}
+    ports:
+      - "${RELAY_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+volumes:
+  caddy_data:
+  caddy_config:
+COMPOSE
+)
+  [ "$actual" = "$expected" ] && return 0
+  # relay-v0.1.0 的标准模板尚无 RELAY_TLS_MODE；其余结构相同。
+  legacy_line='      RELAY_TLS_MODE: ${RELAY_TLS_MODE:-acme}'
+  [ "$actual" = "${expected/"$legacy_line"$'\n'/}" ]
+}
+standard_relay_override() {
+  local actual expected legacy cert key
+  actual=$(compose_template_text "$1") || return 1
+  expected=$(cat <<'COMPOSE'
+services:
+  caddy:
+    ports:
+      - "80:80"
+COMPOSE
+)
+  [ "$actual" = "$expected" ] && return 0
+  cert=$(env_get RELAY_CERT_FILE)
+  key=$(env_get RELAY_KEY_FILE)
+  [ -n "$cert" ] && [ -n "$key" ] || return 1
+  expected=$(cat <<COMPOSE
+services:
+  caddy:
+    volumes:
+      - "$cert:/certs/fullchain.pem:ro"
+      - "$key:/certs/privkey.pem:ro"
+COMPOSE
+)
+  [ "$actual" = "$expected" ] && return 0
+  legacy=$(cat <<COMPOSE
+services:
+  caddy:
+    environment:
+      RELAY_TLS: "tls /certs/fullchain.pem /certs/privkey.pem"
+    volumes:
+      - "$cert:/certs/fullchain.pem:ro"
+      - "$key:/certs/privkey.pem:ro"
+COMPOSE
+)
+  [ "$actual" = "$legacy" ]
+}
+
+# Compose 可以通过环境变量或更高优先级文件选到其它配置，不能只检查 docker-compose.yml。
+[ -z "${COMPOSE_FILE:-}" ] || die "检测到自定义 COMPOSE_FILE，已停止；请保留现有配置并单独部署 Relay"
+[ -z "${COMPOSE_ENV_FILES:-}" ] || die "检测到自定义 COMPOSE_ENV_FILES，已停止；请保留现有配置并单独部署 Relay"
+if [ -f "$ENV_FILE" ]; then
+  while IFS= read -r env_line || [ -n "$env_line" ]; do
+    if [[ "$env_line" =~ ^[[:space:]]*(export[[:space:]]+)?(COMPOSE_FILE|COMPOSE_ENV_FILES)([[:space:]]*[:=]|[[:space:]]*$) ]]; then
+      die "检测到已有配置声明 COMPOSE_FILE 或 COMPOSE_ENV_FILES，已停止；请保留现有配置并单独部署 Relay"
+    fi
+  done < "$ENV_FILE"
+fi
+for alternate in compose.yaml compose.yml docker-compose.yaml compose.override.yaml compose.override.yml docker-compose.override.yaml; do
+  if [ -e "$INSTALL_DIR/$alternate" ] || [ -L "$INSTALL_DIR/$alternate" ]; then
+    die "检测到非标准或共享的 Compose 配置，已停止；请保留现有配置并单独部署 Relay"
+  fi
+done
+if [ -e "$INSTALL_DIR/docker-compose.yml" ] || [ -L "$INSTALL_DIR/docker-compose.yml" ]; then
+  standard_relay_compose "$INSTALL_DIR/docker-compose.yml" ||
+    die "检测到非标准或共享的 Compose 配置，已停止；请保留现有配置并单独部署 Relay"
+fi
+if [ -e "$OVERRIDE_FILE" ] || [ -L "$OVERRIDE_FILE" ]; then
+  standard_relay_override "$OVERRIDE_FILE" ||
+    die "检测到非标准或共享的 Compose 配置，已停止；请保留现有配置并单独部署 Relay"
+fi
+
+standard_relay_caddyfile() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%%#*}
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in
+      '' | '{' | '}' | '(tls-acme) {' | '(tls-ip) {' | '(tls-files) {' | \
+      'default_sni {$RELAY_DOMAIN}' | 'tls {' | 'issuer acme {' | 'profile shortlived' | \
+      'disable_tlsalpn_challenge' | 'tls /certs/fullchain.pem /certs/privkey.pem' | \
+      '{$RELAY_DOMAIN} {' | 'import tls-{$RELAY_TLS_MODE:acme}' | '{$RELAY_TLS}' | \
+      'reverse_proxy relay:8790 {' | 'flush_interval -1') ;;
+      *) return 1 ;;
+    esac
+  done < "$1"
+}
+
+if [ -e "$INSTALL_DIR/docker-compose.yml" ]; then
+  command -v docker >/dev/null || die "无法校验已有 Compose 配置：请先恢复 Docker，再重试；已有配置未修改"
+  # 仅为只读解析提供占位值，兼容删除旧密钥后重跑轮换；不会启动容器或写入密钥。
+  existing_services=$(cd "$INSTALL_DIR" && RELAY_SECRET=relay-install-preflight docker compose config --services 2>/dev/null) ||
+    die "无法校验已有 Compose 配置：请检查 Docker Compose 和配置文件；已有配置未修改"
+  has_relay=0 has_caddy=0
+  while IFS= read -r service; do
+    case "$service" in
+      relay) [ "$has_relay" -eq 0 ] || die "检测到非专用 Relay 配置，已停止以保护现有服务"; has_relay=1 ;;
+      caddy) [ "$has_caddy" -eq 0 ] || die "检测到非专用 Relay 配置，已停止以保护现有服务"; has_caddy=1 ;;
+      *) die "检测到非专用 Relay 配置，已停止以保护现有服务；请保留现有反代并单独部署 Relay" ;;
+    esac
+  done <<< "$existing_services"
+  [ "$has_relay" -eq 1 ] && [ "$has_caddy" -eq 1 ] ||
+    die "检测到非专用 Relay 配置，已停止以保护现有服务；请保留现有反代并单独部署 Relay"
+fi
+if [ -e "$INSTALL_DIR/Caddyfile" ]; then
+  [ -f "$INSTALL_DIR/Caddyfile" ] && [ -r "$INSTALL_DIR/Caddyfile" ] && [ ! -L "$INSTALL_DIR/Caddyfile" ] ||
+    die "无法读取已有 Caddy 配置，已停止；请先检查配置文件"
+  standard_relay_caddyfile "$INSTALL_DIR/Caddyfile" ||
+    die "检测到非标准或共享的 Caddy 配置，已停止以保护现有服务；请保留现有反代并单独部署 Relay"
+fi
 
 is_upgrade=0
 [ -f "$ENV_FILE" ] && is_upgrade=1
@@ -114,11 +278,52 @@ case "$https_port" in
 esac
 [ "$https_port" -ge 1 ] && [ "$https_port" -le 65535 ] || die "--https-port 超出范围：$https_port"
 
+is_ipv4() {
+  local octet
+  local -a octets
+  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  IFS=. read -r -a octets <<< "$1"
+  for octet in "${octets[@]}"; do
+    # 避免有前导零的地址被客户端当作八进制或其它地址形式。
+    [[ "$octet" = 0 || "$octet" != 0* ]] || return 1
+    [ "$octet" -le 255 ] || return 1
+  done
+}
+
+normalize_address() {
+  local value=$1
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  case "$value" in
+    https://*) value=${value#https://} ;;
+    http://*) value=${value#http://} ;;
+  esac
+  # 只容忍一个末尾 /；端口、其它路径、查询参数等必须明确拒绝，不能悄悄丢掉。
+  value=${value%/}
+  printf '%s' "$value"
+}
+
+valid_address() {
+  local label
+  local -a labels
+  is_ipv4 "$1" && return 0
+  [[ "$1" =~ ^[0-9.]+$ ]] && return 1
+  [ ${#1} -le 253 ] || return 1
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || return 1
+  [[ "$1" != *..* ]] || return 1
+  IFS=. read -r -a labels <<< "$1"
+  for label in "${labels[@]}"; do
+    [ ${#label} -le 63 ] || return 1
+    [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$ ]] || return 1
+  done
+}
+
+address_error="请输入合法域名或 IPv4；地址不能带端口、路径、空格或空的点号段（端口用 --https-port 指定）"
 detect_public_ip() {
   local url ip
   for url in https://api.ipify.org https://4.ipw.cn https://ifconfig.me/ip; do
     ip=$(curl -fsS4 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]') || continue
-    if [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    if is_ipv4 "$ip"; then
       printf '%s' "$ip"
       return 0
     fi
@@ -126,19 +331,32 @@ detect_public_ip() {
   return 1
 }
 
-is_ipv4() {
-  [[ "$1" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]
-}
-
-if [ -z "$domain" ] && [ -t 0 ]; then
-  read -r -p "relay 域名（留空则直接用服务器公网 IP）：" domain
-fi
 if [ -z "$domain" ]; then
-  [ -z "$cert_file" ] || die "使用 --cert/--key 时必须同时指定 --domain"
-  domain=$(detect_public_ip) || die "探测公网 IP 失败，请用 --domain 指定域名或公网 IP"
-  log "未指定域名，直接使用公网 IP $domain"
+  detected_ip=$(detect_public_ip || true)
+  # stdin 可能是 bash 尚未执行的脚本文本，任何交互读取都只能用独立的控制终端 FD。
+  if [ "$is_upgrade" -eq 0 ] && [ "$non_interactive" -eq 0 ] && { exec 3</dev/tty; } 2>/dev/null; then
+    while :; do
+      if [ -n "$detected_ip" ]; then
+        printf '访问地址 [%s]（有域名填域名，无域名回车；也可手填 IPv4）：' "$detected_ip" >&2
+      else
+        printf '访问地址（公网 IPv4 探测失败，请填域名或 IPv4）：' >&2
+      fi
+      IFS= read -r -u 3 answer || die "未收到完整地址输入，已取消安装；请重新执行，或用 --domain 明确指定地址"
+      domain=$(normalize_address "$answer")
+      domain=${domain:-$detected_ip}
+      valid_address "$domain" && break
+      warn "$address_error"
+    done
+    exec 3<&-
+  else
+    [ -z "$cert_file" ] || die "使用 --cert/--key 时必须同时指定 --domain"
+    domain=$detected_ip
+    [ -n "$domain" ] || die "探测公网 IPv4 失败，请用 --domain 指定域名或 IPv4"
+    log "使用探测到的公网 IPv4 ${domain}（可用 --domain 更正）"
+  fi
 fi
-[[ "$domain" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "域名格式不正确：$domain"
+domain=$(normalize_address "$domain")
+valid_address "$domain" || die "$address_error"
 
 if [ -n "$cert_file" ]; then
   tls_mode=files
@@ -148,16 +366,71 @@ else
   tls_mode=acme
 fi
 
-if [ -z "$secret" ]; then
-  secret=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
-  [ ${#secret} -eq 64 ] || die "生成密钥失败"
+# ---------- 端口预检（安装 Docker 和写文件之前） ----------
+
+port_in_use() {
+  local listeners
+  if command -v ss >/dev/null; then
+    listeners=$(ss -Hltn "sport = :$1" 2>/dev/null) || die "无法检查本地端口 $1，请确认 ss 可用后重试"
+    [ -n "$listeners" ]
+  elif command -v lsof >/dev/null; then
+    if listeners=$(lsof -nP -iTCP:"$1" -sTCP:LISTEN -t 2>&1); then
+      [ -n "$listeners" ]
+    else
+      local status=$?
+      [ "$status" -eq 1 ] && [ -z "$listeners" ] || die "无法检查本地端口 $1，请确认 lsof 可用后重试"
+      return 1
+    fi
+  else
+    die "无法检查本地端口，请先安装 iproute2（ss）或 lsof 后重试"
+  fi
+}
+
+# IP 证书只能走 HTTP-01；域名证书在 443 上可用 TLS-ALPN-01，不需要 80。
+need_http01=0
+[ "$tls_mode" = ip ] && need_http01=1
+[ "$tls_mode" = acme ] && [ "$https_port" != 443 ] && need_http01=1
+if [ "$need_http01" -eq 1 ] && [ "$https_port" -eq 80 ]; then
+  die "自动申请证书需要独立的 80 端口，HTTPS 不能同时使用 80；请用 --https-port 443 或其它端口"
+fi
+printf '请在云厂商安全组和服务器防火墙放行 TCP %s' "$https_port"
+[ "$need_http01" -eq 0 ] || printf ' 和 80（证书签发与续期需要）'
+printf '。这里只检查本地占用，不验证公网可达性。\n'
+[ "$tls_mode" != ip ] || echo "IP 证书约 6 天有效，Caddy 自动续期需要 80 端口持续开放。"
+if ! command -v ss >/dev/null && ! command -v lsof >/dev/null; then
+  die "无法检查本地端口，请先安装 iproute2（ss）或 lsof 后重试"
 fi
 
-# ---------- Docker ----------
+running=""
+if command -v docker >/dev/null && [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
+  running=$(cd "$INSTALL_DIR" && docker compose ps -q caddy 2>/dev/null || true)
+fi
+relay_owns_port() {
+  local bindings binding
+  [ -n "$running" ] || return 1
+  bindings=$(cd "$INSTALL_DIR" && docker compose port caddy "$2" 2>/dev/null) || return 1
+  while IFS= read -r binding; do
+    [ "${binding##*:}" != "$1" ] || return 0
+  done <<< "$bindings"
+  return 1
+}
+# 只豁免运行中 Relay 已绑定的实际端口，修改端口/证书模式后的新增端口仍检查。
+if port_in_use "$https_port" && ! relay_owns_port "$https_port" 443; then
+  die "端口 $https_port 已被占用，请用 --https-port 换一个端口；脚本不会修改现有反代或防火墙"
+fi
+if [ "$need_http01" -eq 1 ] && port_in_use 80 && ! relay_owns_port 80 80; then
+  if [ "$tls_mode" = ip ]; then
+    die "IP 证书签发和续期需要 80 端口，但已被占用；请用 --domain 选择域名，或用 --cert/--key 提供已有证书"
+  fi
+  die "非 443 端口自动申请证书需要 80 端口，但已被占用；请用 --https-port 443，或用 --cert/--key 提供已有证书"
+fi
 
+# ---------- Docker 与配置 ----------
+
+log "[2/4] 准备 Docker 和配置"
 if ! command -v docker >/dev/null; then
-  log "未检测到 Docker，使用 Docker 官方脚本安装（国内服务器较慢时可先自行安装 Docker 再重新执行本脚本）"
-  curl -fsSL https://get.docker.com | sh
+  log "未检测到 Docker，使用 Docker 官方脚本安装"
+  curl -fsSL https://get.docker.com | sh || die "Docker 安装失败，请检查网络或手动安装 Docker 后重试"
 fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 if ! docker compose version >/dev/null 2>&1; then
@@ -169,31 +442,9 @@ if ! docker compose version >/dev/null 2>&1; then
   fi
   docker compose version >/dev/null 2>&1 || die "缺少 docker compose 插件，请手动安装后重试"
 fi
-
-# ---------- 端口预检（升级时端口由本服务自己占用，跳过） ----------
-
-port_in_use() {
-  command -v ss >/dev/null || return 1
-  [ -n "$(ss -Hltn "sport = :$1" 2>/dev/null)" ]
-}
-
-# IP 证书只能走 HTTP-01；域名证书在 443 上可用 TLS-ALPN-01，不需要 80
-need_http01=0
-[ "$tls_mode" = ip ] && need_http01=1
-[ "$tls_mode" = acme ] && [ "$https_port" != 443 ] && need_http01=1
-
-running=""
-if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then
-  running=$(cd "$INSTALL_DIR" && docker compose ps -q caddy 2>/dev/null || true)
-fi
-if [ -z "$running" ]; then
-  port_in_use "$https_port" && die "端口 $https_port 已被占用，请用 --https-port 换一个端口"
-  if [ "$need_http01" -eq 1 ] && port_in_use 80; then
-    if [ "$tls_mode" = ip ]; then
-      die "IP 证书的签发和续期需要占用 80 端口，但 80 已被占用；可以改用自己的域名（--domain），或参考 README 用已有反向代理部署"
-    fi
-    die "非 443 端口自动申请证书需要占用 80 端口，但 80 已被占用；可改用 --https-port 443，或用 --cert/--key 提供已有证书"
-  fi
+if [ -z "$secret" ]; then
+  secret=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
+  [ ${#secret} -eq 64 ] || die "生成密钥失败"
 fi
 
 # ---------- 写入安装目录 ----------
@@ -265,10 +516,9 @@ fi
 # ---------- 启动 ----------
 
 cd "$INSTALL_DIR"
-log "拉取镜像 $image:$version"
-docker compose pull
-log "启动服务"
-docker compose up -d --remove-orphans
+log "[3/4] 拉取镜像并启动服务"
+docker compose pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
+docker compose up -d --remove-orphans || die "服务启动失败，请在 $INSTALL_DIR 执行 docker compose logs --tail 50 caddy relay 检查日志"
 
 if [ "$https_port" = 443 ]; then
   public_url="https://$domain"
@@ -277,9 +527,9 @@ else
 fi
 
 if [ -z "$cert_file" ] && [ "$is_upgrade" -eq 0 ]; then
-  log "等待 relay 就绪（首次安装需要签发证书，最多 ${HEALTH_TIMEOUT_S} 秒）"
+  log "[4/4] 验证本机 HTTPS（首次需要签发证书，最多 ${HEALTH_TIMEOUT_S} 秒）"
 else
-  log "等待 relay 就绪"
+  log "[4/4] 验证本机 HTTPS"
 fi
 healthy=0
 deadline=$((SECONDS + HEALTH_TIMEOUT_S))
@@ -292,28 +542,25 @@ while [ $SECONDS -lt $deadline ]; do
 done
 
 echo
-if [ "$healthy" -eq 1 ]; then
-  if [ "$is_upgrade" -eq 1 ]; then
-    log "升级完成，已接入的 Mac 会自动重连，无需任何操作。"
-  else
-    log "安装完成。"
-  fi
-else
-  if [ "$tls_mode" = ip ]; then
-    warn "relay 在 ${HEALTH_TIMEOUT_S} 秒内没有就绪。常见原因：云厂商安全组没放行 80 端口，IP 证书签发失败。"
-  else
-    warn "relay 在 ${HEALTH_TIMEOUT_S} 秒内没有就绪。常见原因：云厂商安全组没放行端口、域名没解析到本机、证书签发失败。"
-  fi
+if [ "$healthy" -ne 1 ]; then
+  warn "本机 HTTPS 在 ${HEALTH_TIMEOUT_S} 秒内未通过验证，服务器尚未就绪。"
   warn "查看日志：cd $INSTALL_DIR && docker compose logs --tail 50 caddy relay"
+  if [ "$tls_mode" = files ]; then
+    warn "请检查证书是否匹配访问地址、证书链是否完整，以及文件是否可读。"
+  else
+    warn "请检查证书签发日志、所需端口放行情况；使用域名时确认 DNS 指向此服务器。"
+  fi
+  exit 1
 fi
 
+log "服务器端已就绪（本机检查通过）；请在 Mac 上验证公网连接。"
+if [ "$is_upgrade" -eq 1 ]; then
+  echo "升级完成，已有 Mac 会自动重连；地址、端口或密钥有变化时，请在 Mac 更新配置。"
+  echo "需要接入 Mac 时，请在 Mac 终端执行以下命令（包含密钥，请妥善保管）："
+else
+  echo "Mac 尚需接入：请在 Mac 终端执行以下命令（包含密钥，请妥善保管）："
+fi
 echo
-echo "请确认云厂商安全组 / 防火墙已放行 TCP $https_port$([ "$need_http01" -eq 1 ] && echo " 和 80")。"
-[ "$tls_mode" = ip ] && echo "IP 证书有效期约 6 天，Caddy 会自动续期，续期同样需要 80 端口一直对公网开放。"
+printf '    cr relay add %s %s\n' "$public_url" "$secret"
 echo
-echo "在 Mac 上执行下面这条命令接入 relay（密钥只显示在这里，也保存在 $ENV_FILE）："
-echo
-echo "    cr relay add $public_url $secret"
-echo
-
-[ "$healthy" -eq 1 ] || exit 1
+echo "然后在 Mac 上执行 cr relay status，确认连接状态。"

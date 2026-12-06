@@ -1,0 +1,59 @@
+name: relay-checks
+
+on:
+  pull_request:
+    paths:
+      - "deploy/relay/**"
+      - "packages/relay/**"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "package.json"
+      - "tsconfig*.json"
+      - ".github/workflows/relay-checks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.33.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Python stdlib PTY support
+        run: |
+          python3 - <<'PY'
+          import os
+          import pty
+          import termios
+
+          master, slave = pty.openpty()
+          try:
+              assert os.isatty(master) and os.isatty(slave)
+              print("Python stdlib PTY allocation succeeded")
+          finally:
+              os.close(master)
+              os.close(slave)
+          PY
+
+      - name: Test relay
+        run: pnpm --filter @claude-remote/relay test
+
+      - name: Typecheck relay
+        run: pnpm --filter @claude-remote/relay typecheck

@@ -10,43 +10,54 @@ relay 会在服务器上解开 HTTPS，能看到手机请求中的 `BRIDGE_TOKEN
 
 relay 不保存会话数据；手机带的 token 由 Mac 上的 daemon 校验。配对接口（会返回 token 的 `/api/pair-info` 和配对二维码）经 relay 访问一律 403，只能在 Mac 本机打开。
 
-## 一行安装
+## 三步接通
 
-在一台 Linux 服务器（以 Debian / Ubuntu 为主要验证目标，amd64 或 arm64）上执行：
+### 1. 在公网服务器运行安装命令
+
+需要一台 Linux 服务器（主要验证 Debian / Ubuntu，支持 amd64 / arm64）。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
 ```
 
-不需要域名：脚本会直接用服务器的公网 IP，向 Let's Encrypt 申请 IP 地址证书，手机和 Mac 都通过 `https://<公网 IP>` 访问。国内未备案的服务器也能用（备案拦截只针对域名）。
+### 2. 填写访问地址
 
-有自己的域名（已解析到这台服务器）时：
+首次在终端安装时，脚本会显示探测到的公网 IP，并询问访问地址：
+
+- **没有域名**：核对显示的 IP，按回车使用；探测不准时直接填正确的公网 IPv4。
+- **有域名**：填写 `relay.example.com`。先在 DNS 服务商把该域名的 A 记录指向服务器公网 IP。
+
+脚本会提示需要放行的端口：域名默认使用 TCP 443，IP 地址还需要 TCP 80。请在云安全组和服务器防火墙放行；脚本不会代为修改。端口已被 Nginx / Caddy 占用时，参考[复用已有反向代理](#不用-docker-部署)。
+
+之后脚本自动准备 Docker、启动服务并配置 HTTPS，证书自动续期。配置保存在 `/opt/claude-remote-relay/`。
+
+### 3. 复制接入命令到 Mac
+
+服务就绪后，脚本会打印一条完整命令。复制到运行 Claude Remote 的 Mac 上执行，无需手动拼接地址或密钥：
+
+```bash
+cr relay add https://relay.example.com <脚本打印的密钥>
+```
+
+用 `cr relay status` 确认 Mac 已连接。已配对手机重新连接即可同步地址，新手机用 `cr pair` 扫码。
+
+### 自动化与高级用法
+
+已知地址时可以跳过询问，直接指定：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash -s -- --domain relay.example.com
 ```
 
-不想把网上的脚本直接交给 root 执行，可以先下载、看完再执行：
+无控制终端或显式提供参数时，不进入首次安装引导；未指定地址则沿用已有地址，首次安装时探测公网 IP。自动化任务也可用 `--non-interactive` 明确禁用询问。
+
+想先审阅脚本，可以下载后再执行：
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh
-```
-
-```bash
 less install.sh
+sudo bash install.sh
 ```
-
-```bash
-sudo bash install.sh --domain relay.example.com
-```
-
-脚本会按需安装 Docker，在 `/opt/claude-remote-relay/` 写入配置，拉取预构建镜像，启动 relay 与 Caddy（自动 HTTPS），生成接入密钥，最后打印一条命令，复制到 Mac 上执行即可：
-
-```bash
-cr relay add https://relay.example.com <密钥>
-```
-
-之后让已配对的手机完整连接一次（冷启动或点“重新连接”），即可同步 relay 地址，无需重新扫码。新手机用 `cr pair` 扫码。
 
 ### 多个 relay 同时在线
 
@@ -70,7 +81,8 @@ cr relay remove --all                 # 删除全部配置，含设备私钥
 
 | 参数 | 说明 |
 |---|---|
-| `--domain <域名或 IP>` | 不传时直接用服务器公网 IP；探测不准时可以手动指定 IP |
+| `--domain <域名或 IP>` | 直接指定访问地址，跳过询问 |
+| `--non-interactive` | 不询问；沿用已有地址，首次安装时探测公网 IP |
 | `--https-port <端口>` | 默认 443 |
 | `--cert <fullchain> --key <私钥>` | 使用已有证书，不自动申请 |
 | `--auto-cert` | 取消之前的 `--cert/--key`，改回自动申请 |
@@ -81,13 +93,19 @@ cr relay remove --all                 # 删除全部配置，含设备私钥
 
 ### 端口与安全组
 
-云厂商的安全组（或 `ufw` 等防火墙）需要放行 HTTPS 端口（默认 TCP 443）。使用 IP 证书，或者 HTTPS 端口不是 443 且自动申请证书时，还需要放行 TCP 80 用于证书验证，并且 80 端口不能被其它程序占用。
+云厂商的安全组（或 `ufw` 等防火墙）需要放行 HTTPS 端口（默认 TCP 443）。使用 IP 证书，或者 HTTPS 端口不是 443 且自动申请证书时，还需要放行 TCP 80 用于证书验证，并且 80 端口不能被其它程序占用。这两种自动证书模式不能把 HTTPS 端口也设为 80。
+
+安装前会用 `ss` 或 `lsof` 检查本地端口。缺少检查工具时，先安装 `iproute2`（提供 `ss`）或 `lsof`，再重跑安装命令。
 
 ## 升级
 
 重复执行安装命令即可。脚本会保留密钥和证书，拉取新镜像后重启；已接入的 Mac 会自动重连，手机上不需要任何操作。
 
+如果原安装目录已改为共享反向代理，或 Caddy 还转发其他服务，脚本会停止，避免覆盖现有配置。此时应复用已有代理手动部署 Relay，不能靠换一个端口绕过目录保护。
+
 ## 卸载
+
+以下整套卸载命令仅适用于 Relay 独占的部署。若其他服务共用 Caddy、证书卷或 Docker 网络，应保留共享资源，只移除 Relay 容器和对应转发配置。
 
 ```bash
 cd /opt/claude-remote-relay && sudo docker compose down -v
@@ -101,7 +119,7 @@ sudo rm -rf /opt/claude-remote-relay
 
 ## 关于 IP 证书
 
-不传 `--domain` 时，脚本直接用公网 IP，Caddy 向 Let's Encrypt 申请短期 IP 证书。和域名证书相比有两点不同：
+选择公网 IP 作为访问地址时，Caddy 向 Let's Encrypt 申请短期 IP 证书。和域名证书相比有两点不同：
 
 - 有效期约 6 天，Caddy 会提前自动续期。服务器连续几天连不上 Let's Encrypt，证书就会过期，手机和 Mac 会连不上，恢复网络后 Caddy 会自动补签。
 - 只能用 HTTP 方式验证，所以 80 端口要一直对公网开放，签发和每次续期都要用到。

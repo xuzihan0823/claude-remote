@@ -56,7 +56,9 @@ Tailscale 会自动处理直连和 DERP 中继，手机使用同一个 HTTPS 地
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
 ```
 
-脚本会自动安装 Docker、拉取镜像、启动 Relay 与 Caddy（支持直接用公网 IP 申请 HTTPS 证书），并在最后的接入命令中列出 HTTPS 地址和密钥。在主机的 `cr` 首页选择「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」，分别输入这两项并按回车。密钥以星号显示，保存后页面会显示连接结果。
+首次在终端安装时，只需填写访问地址：有域名就填域名（先解析到服务器），没有域名就核对显示的公网 IP 并回车。按提示放行安全组与防火墙端口后，脚本会自动安装依赖、启动 Relay 并配置 HTTPS。
+
+服务就绪后，把脚本打印的完整 `cr relay add …` 命令复制到 Claude Code 主机执行，再用 `cr relay status` 确认连接。也可以在 `cr` 的「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」中分别填写地址和密钥。
 
 - 支持同时接入多台自有 Relay 容灾；配置热加载生效，无需重启正在进行的会话。
 - 已配对手机完整连接一次（或热加载同步后）会自动获取新 Relay 地址，无需重新扫码。
