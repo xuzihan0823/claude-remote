@@ -1,0 +1,687 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test as nodeTest, type TestContext } from "node:test";
+
+const test = process.platform === "win32" ? nodeTest.skip : nodeTest;
+const TEST_SECRET = "a".repeat(64);
+
+const source = readFileSync(fileURLToPath(new URL("../../../deploy/relay/install.sh", import.meta.url)), "utf8");
+const standardCaddy = readFileSync(fileURLToPath(new URL("../../../deploy/relay/Caddyfile", import.meta.url)), "utf8");
+const standardCompose = readFileSync(fileURLToPath(new URL("../../../deploy/relay/docker-compose.yml", import.meta.url)), "utf8");
+const python = ["python3", "python"].map((candidate) => spawnSync(candidate, ["-c", "import pty, termios, sys; print(sys.executable)"], { encoding: "utf8" })).find((result) => result.status === 0)?.stdout.trim();
+const ptyAvailable = !!python && spawnSync(python, ["-c", "import os, pty; m, s = pty.openpty(); os.close(m); os.close(s)"], { encoding: "utf8" }).status === 0;
+const ptySkip = !ptyAvailable && "Python stdlib pty or OS pseudoterminal unavailable";
+const ptyRunner = String.raw`
+import errno, fcntl, json, os, pty, select, signal, subprocess, sys, termios, threading, time
+script, args, answers = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
+master, slave = pty.openpty()
+def setup():
+    os.setsid()
+    fcntl.ioctl(1, termios.TIOCSCTTY, 0)
+proc = subprocess.Popen(['/bin/bash', '-s', '--'] + args, stdin=subprocess.PIPE, stdout=slave, stderr=slave, preexec_fn=setup)
+os.close(slave)
+def feed_script():
+    try:
+        proc.stdin.write(open(script, 'rb').read() + b'\nprintf "PIPE_SCRIPT_FINISHED\\n"\n')
+        proc.stdin.close()
+    except BrokenPipeError:
+        pass
+thread = threading.Thread(target=feed_script, daemon=True)
+thread.start()
+output = b''
+sent = 0
+timed_out = False
+deadline = time.monotonic() + 8
+try:
+    while True:
+        if time.monotonic() > deadline:
+            timed_out = True
+            break
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            output += chunk
+            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode())
+            if prompts > sent and sent < len(answers):
+                os.write(master, answers[sent].encode())
+                sent += 1
+        elif proc.poll() is not None:
+            break
+finally:
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    proc.wait()
+    os.close(master)
+    thread.join(timeout=1)
+print(json.dumps({'status': proc.returncode, 'output': output.decode(errors='replace'), 'sent': sent, 'timedOut': timed_out}))
+`;
+
+interface RunResult {
+  status: number | null;
+  output: string;
+  sent?: number;
+  timedOut?: boolean;
+}
+
+function fixture(t: TestContext, options: { docker?: boolean; tty?: string; realTty?: boolean; portTool?: "ss" | "lsof" | "none" } = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "relay-install-test-")));
+  const bin = join(root, "bin");
+  const installDir = join(root, "installation");
+  const script = join(root, "install.sh");
+  const calls = join(root, "calls");
+  t.after(() => {
+    // Verify the exact resolved fixture path before recursive deletion.
+    assert.equal(realpathSync(root), root);
+    assert.equal(dirname(root), realpathSync(tmpdir()));
+    assert.ok(root.split("/").at(-1)?.startsWith("relay-install-test-"));
+    rmSync(root, { recursive: true, force: true });
+  });
+  mkdirSync(bin);
+  const composeTemplate = join(root, "standard-compose.yml");
+  const caddyTemplate = join(root, "standard-Caddyfile");
+  writeFileSync(composeTemplate, standardCompose);
+  writeFileSync(caddyTemplate, standardCaddy);
+  // Use a private PATH: no host Docker, package manager or daemon can be reached.
+  for (const command of ["sed", "tr", "tail", "mkdir", "mktemp", "cp", "chmod", "mv", "rm", "cat", "dirname", "sleep", "sh"]) {
+    const found = spawnSync("/bin/bash", ["-c", `command -v ${command}`], { encoding: "utf8" }).stdout.trim();
+    assert.ok(found, `missing test prerequisite: ${command}`);
+    symlinkSync(found, join(bin, command));
+  }
+  const mock = (name: string, body: string) => {
+    const path = join(bin, name);
+    assert.ok(!existsSync(path) || lstatSync(path).isFile(), "mock must never overwrite a symlink");
+    writeFileSync(path, `#!/bin/bash\nprintf '%s\\n' '${name}' \"$*\" >> \"$TEST_CALLS\"\n${body}\n`);
+    chmodSync(path, 0o755);
+  };
+  mock("id", "echo 0");
+  mock("uname", "echo x86_64");
+  mock("systemctl", "exit 0");
+  mock("od", `printf '%s' '${TEST_SECRET}'`);
+  mock("realpath", '[ -f "$1" ] && printf "%s\\n" "$1"');
+  if (options.portTool === undefined || options.portTool === "ss") {
+    mock("ss", 'case "$*" in *":${TEST_BUSY_PORT:-none}") echo LISTEN ;; esac');
+  } else if (options.portTool === "lsof") {
+    mock("lsof", "exit 1");
+  }
+  mock("curl", String.raw`
+case "$*" in
+  *api.ipify.org* | *4.ipw.cn* | *ifconfig.me/ip*)
+    [ "@@{TEST_IP_FAIL:-0}" = 0 ] || exit 1
+    printf '%s' "@@{TEST_IP:-203.0.113.10}" ;;
+  *get.docker.com*) exit 92 ;;
+  */healthz*) [ "@@{TEST_HEALTH_FAIL:-0}" = 0 ] ;;
+  *)
+    template=""
+    case "$*" in
+      */docker-compose.yml*) template=$TEST_COMPOSE_TEMPLATE ;;
+      */Caddyfile*) template=$TEST_CADDY_TEMPLATE ;;
+    esac
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = -o ] && [ -n "$template" ]; then cp "$template" "$2"; exit 0; fi
+      shift
+    done
+    exit 93 ;;
+esac`.replaceAll("@@", "$"));
+  if (options.docker !== false) {
+    mock("docker", String.raw`
+case "$*" in
+  'compose config --services')
+    [ "@@{TEST_CONFIG_FAIL:-0}" = 0 ] || exit 1
+    printf '%s\n' "@@{TEST_SERVICES-relay
+caddy}" ;;
+  'compose ps -q caddy') [ "@@{TEST_RUNNING:-0}" = 1 ] && echo fixture-container; exit 0 ;;
+  'compose port caddy 443') [ "@@{TEST_RUNNING:-0}" = 1 ] && echo "0.0.0.0:@@{TEST_OLD_PORT:-443}"; exit 0 ;;
+  'compose port caddy 80') [ "@@{TEST_OLD_HTTP:-0}" = 1 ] && echo '0.0.0.0:80'; exit 0 ;;
+  'compose pull') [ "@@{TEST_PULL_FAIL:-0}" = 0 ] ;;
+  'compose up -d --remove-orphans') [ "@@{TEST_UP_FAIL:-0}" = 0 ] ;;
+  *) exit 0 ;;
+esac`.replaceAll("@@", "$"));
+  }
+  // The production script keeps its fixed /opt location; only this temporary copy is redirected.
+  assert.equal(source.split("INSTALL_DIR=/opt/claude-remote-relay").length, 2);
+  let isolatedSource = source.replace("INSTALL_DIR=/opt/claude-remote-relay", `INSTALL_DIR='${installDir}'`).replace("HEALTH_TIMEOUT_S=180", "HEALTH_TIMEOUT_S=1");
+  assert.ok(!isolatedSource.includes("INSTALL_DIR=/opt/"));
+  if (!options.realTty) {
+    // A nonexistent fixture path guarantees no accidental reads from the developer's terminal.
+    const ttyInput = join(root, "tty-input");
+    if (options.tty !== undefined) writeFileSync(ttyInput, options.tty);
+    isolatedSource = isolatedSource.replaceAll("/dev/tty", ttyInput);
+  }
+  writeFileSync(script, isolatedSource);
+  const env = { PATH: bin, TEST_CALLS: calls, TEST_COMPOSE_TEMPLATE: composeTemplate, TEST_CADDY_TEMPLATE: caddyTemplate, LANG: "C.UTF-8", LC_ALL: "C.UTF-8" };
+  return {
+    root, installDir, script, env, mock,
+    seed(config: Record<string, string> = {}) {
+      mkdirSync(installDir);
+      writeFileSync(join(installDir, ".env"), Object.entries({
+        RELAY_SECRET: "b".repeat(64), RELAY_DOMAIN: "relay.example.com", RELAY_HTTPS_PORT: "443",
+        RELAY_TLS_MODE: "acme", RELAY_VERSION: "latest", RELAY_CERT_FILE: "", RELAY_KEY_FILE: "", ...config,
+      }).map(([key, value]) => `${key}=${value}\n`).join(""));
+      writeFileSync(join(installDir, "docker-compose.yml"), standardCompose);
+      writeFileSync(join(installDir, "Caddyfile"), standardCaddy);
+    },
+    config: () => readFileSync(join(installDir, ".env"), "utf8"),
+    calls: () => existsSync(calls) ? readFileSync(calls, "utf8") : "",
+    run(args: string[] = [], extraEnv: Record<string, string> = {}): RunResult {
+      const result = spawnSync("/bin/bash", [script, ...args], {
+        cwd: root, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 8000,
+      });
+      assert.ifError(result.error);
+      return { status: result.status, output: result.stdout + result.stderr };
+    },
+    stdinPipe(args: string[] = [], extraEnv: Record<string, string> = {}): RunResult {
+      const result = spawnSync("/bin/bash", ["-s", "--", ...args], {
+        cwd: root, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 8000,
+        input: readFileSync(script, "utf8") + '\nprintf "PIPE_SCRIPT_FINISHED\\n"\n',
+      });
+      assert.ifError(result.error);
+      return { status: result.status, output: result.stdout + result.stderr };
+    },
+    pipe(answers: string[], args: string[] = [], extraEnv: Record<string, string> = {}): RunResult {
+      assert.ok(python);
+      const result = spawnSync(python, ["-c", ptyRunner, script, JSON.stringify(args), JSON.stringify(answers)], {
+        cwd: root, env: { ...env, ...extraEnv }, encoding: "utf8", timeout: 12000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      return JSON.parse(result.stdout) as RunResult;
+    },
+  };
+}
+
+test("pipe 脚本使用独立输入 FD 询问地址，不消费后续脚本文本", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n" });
+  const result = f.stdinPipe();
+  assert.match(f.config(), /^RELAY_DOMAIN=relay\.example\.com$/m);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+test("真实 pipe 安装从控制终端询问地址，保留管道中的后续脚本", { skip: ptySkip }, (t) => {
+  const f = fixture(t, { realTty: true });
+  const result = f.pipe(["relay.example.com\n"]);
+  assert.equal(result.status, 0, result.output);
+  assert.equal(result.sent, 1, "pipe installation must prompt through /dev/tty");
+  assert.match(f.config(), /^RELAY_DOMAIN=relay\.example\.com$/m);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+test("回车使用已展示的探测 IPv4，手填地址可规范化 HTTPS URL", (t) => {
+  const ip = fixture(t, { tty: "\n" });
+  const first = ip.stdinPipe();
+  assert.equal(first.status, 0, first.output);
+  assert.match(first.output, /访问地址 \[203\.0\.113\.10\]/);
+  assert.match(ip.config(), /^RELAY_DOMAIN=203\.0\.113\.10$/m);
+  assert.match(ip.config(), /^RELAY_TLS_MODE=ip$/m);
+  const domain = fixture(t, { tty: "  https://relay.example.com/  \n" });
+  const second = domain.stdinPipe();
+  assert.equal(second.status, 0, second.output);
+  assert.match(domain.config(), /^RELAY_DOMAIN=relay\.example\.com$/m);
+  assert.match(domain.config(), /^RELAY_TLS_MODE=acme$/m);
+});
+
+test("探测失败仍可交互填写地址，非法输入重试后允许手动更正 IPv4", (t) => {
+  const f = fixture(t, { tty: "bad..example.com\nhttps://relay.example.com:8443/\n203.0.113.20\n" });
+  const result = f.stdinPipe([], { TEST_IP_FAIL: "1" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /探测失败/);
+  assert.equal(result.output.match(/请输入合法域名或 IPv4/g)?.length, 2);
+  assert.match(f.config(), /^RELAY_DOMAIN=203\.0\.113\.20$/m);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+test("终端 EOF 或不完整输入取消安装，不默默采用探测 IP", (t) => {
+  for (const tty of ["", "relay.example.com"]) {
+    const f = fixture(t, { tty });
+    const result = f.stdinPipe();
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /已取消安装/);
+    assert.ok(!existsSync(f.installDir));
+    assert.doesNotMatch(f.calls(), /systemctl|compose|RAW_BASE|get\.docker/);
+    assert.doesNotMatch(result.output, /cr relay add/);
+  }
+});
+
+for (const [name, answer] of [["Ctrl-D", "\u0004"], ["Ctrl-C", "\u0003"]] as const) {
+  test(`真实 pipe 的控制终端 ${name} 取消安装`, { skip: ptySkip }, (t) => {
+    const f = fixture(t, { realTty: true });
+    const result = f.pipe([answer]);
+    assert.equal(result.sent, 1, result.output);
+    assert.equal(result.timedOut, false, result.output);
+    assert.notEqual(result.status, 0, result.output);
+    assert.ok(!existsSync(f.installDir));
+    assert.doesNotMatch(result.output, /cr relay add/);
+  });
+}
+
+test("无控制终端的 pipe 安装保留公网 IPv4 自动默认值", (t) => {
+  const f = fixture(t);
+  const result = f.stdinPipe();
+  assert.equal(result.status, 0, result.output);
+  assert.doesNotMatch(result.output, /访问地址 \[/);
+  assert.match(f.config(), /^RELAY_DOMAIN=203\.0\.113\.10$/m);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+test("--domain 显式指定地址不探测、不读取终端", (t) => {
+  const f = fixture(t, { tty: "ignored.example.com\n" });
+  const result = f.stdinPipe(["--domain", " https://relay.example.com/ "], { TEST_IP_FAIL: "1" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.config(), /^RELAY_DOMAIN=relay\.example\.com$/m);
+  assert.doesNotMatch(f.calls(), /api\.ipify|4\.ipw|ifconfig/);
+  assert.doesNotMatch(result.output, /访问地址 \[/);
+});
+
+test("--non-interactive 及既有 flags 调用即使有终端也不询问", (t) => {
+  for (const args of [["--non-interactive"], ["--https-port", "8443"], ["--version", "fixture"]]) {
+    const f = fixture(t, { tty: "ignored.example.com\n" });
+    const result = f.stdinPipe(args);
+    assert.equal(result.status, 0, result.output);
+    assert.match(f.config(), /^RELAY_DOMAIN=203\.0\.113\.10$/m);
+    assert.doesNotMatch(result.output, /访问地址 \[/);
+    if (args[0] === "--https-port") {
+      assert.match(f.config(), /^RELAY_HTTPS_PORT=8443$/m);
+      assert.match(readFileSync(join(f.installDir, "docker-compose.override.yml"), "utf8"), /80:80/);
+    }
+  }
+});
+
+test("无终端且 IP 探测失败时明确报错，不写文件", (t) => {
+  const f = fixture(t);
+  const result = f.stdinPipe([], { TEST_IP_FAIL: "1" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /--domain/);
+  assert.ok(!existsSync(f.installDir));
+});
+
+test("地址拒绝非法 IP、点号、空白、端口和路径，不静默截断", (t) => {
+  const f = fixture(t);
+  const addresses = [
+    "999.1.2.3", "203.0.113.256", "01.2.3.4", "1.2.3", "1.2.3.4.5", ".example.com", "example.com.",
+    "bad..example.com", "bad-.example.com", "-bad.example.com", "bad_name.example.com", "bad name.example.com",
+    "https://relay.example.com:8443/", "https://relay.example.com/path", "https://relay.example.com//",
+    "https://relay.example.com/?a=1", "https://user@relay.example.com/", "relay.example.com#x", "a".repeat(64) + ".example.com",
+  ];
+  for (const address of addresses) {
+    const result = f.run(["--domain", address]);
+    assert.notEqual(result.status, 0, address);
+    assert.match(result.output, /请输入合法域名或 IPv4/, address);
+    assert.ok(!existsSync(f.installDir), address);
+  }
+  const invalidProbe = f.run([], { TEST_IP: "999.1.2.3" });
+  assert.notEqual(invalidProbe.status, 0);
+  assert.ok(!existsSync(f.installDir));
+});
+
+test("files 模式保留已有证书并只检查 HTTPS 端口", (t) => {
+  const f = fixture(t);
+  const cert = join(f.root, "fixture-fullchain.pem");
+  const key = join(f.root, "fixture-key.pem");
+  writeFileSync(cert, "fixture certificate");
+  writeFileSync(key, "fixture key");
+  const result = f.run(["--domain", "relay.example.com", "--https-port", "8443", "--cert", cert, "--key", key], { TEST_BUSY_PORT: "80" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.config(), /^RELAY_TLS_MODE=files$/m);
+  assert.ok(f.config().includes(`RELAY_CERT_FILE=${cert}\n`));
+  assert.match(readFileSync(join(f.installDir, "docker-compose.override.yml"), "utf8"), /fullchain\.pem:ro/);
+  assert.doesNotMatch(f.calls(), /sport = :80\n/);
+  assert.match(result.output, /cr relay add https:\/\/relay\.example\.com:8443/);
+});
+
+test("本地 HTTPS 端口冲突在 Docker 安装和写配置前早停", (t) => {
+  const f = fixture(t, { docker: false });
+  const result = f.run(["--domain", "relay.example.com"], { TEST_BUSY_PORT: "443" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /端口 443 已被占用/);
+  assert.ok(!existsSync(f.installDir));
+  assert.doesNotMatch(f.calls(), /get\.docker|systemctl/);
+  assert.doesNotMatch(result.output, /cr relay add/);
+});
+
+test("IP 证书所需 80 端口冲突也在 Docker 安装前早停", (t) => {
+  const f = fixture(t, { docker: false });
+  const result = f.run(["--non-interactive"], { TEST_BUSY_PORT: "80" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /80 端口.*已被占用/);
+  assert.ok(!existsSync(f.installDir));
+  assert.doesNotMatch(f.calls(), /get\.docker|systemctl/);
+});
+
+test("Docker 未安装时先提示所需端口，不假称公网已验证", (t) => {
+  const f = fixture(t, { docker: false });
+  const result = f.run(["--domain", "relay.example.com"]);
+  assert.notEqual(result.status, 0); // Mock download deliberately fails; no Docker installation occurs.
+  assert.ok(result.output.indexOf("放行 TCP 443") < result.output.indexOf("未检测到 Docker"));
+  assert.match(result.output, /不验证公网可达性/);
+  assert.match(result.output, /Docker 安装失败/);
+  assert.doesNotMatch(result.output, /command not found|cr relay add/);
+  assert.ok(!existsSync(f.installDir));
+});
+
+test("已有配置升级不询问，保留 secret、地址和旧参数", (t) => {
+  const f = fixture(t, { tty: "ignored.example.com\n" });
+  const retained = "b".repeat(64);
+  f.seed({ RELAY_VERSION: "fixture-old" });
+  const result = f.stdinPipe();
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.config(), new RegExp(`^RELAY_SECRET=${retained}$`, "m"));
+  assert.match(f.config(), /^RELAY_DOMAIN=relay\.example\.com$/m);
+  assert.match(f.config(), /^RELAY_VERSION=fixture-old$/m);
+  assert.doesNotMatch(result.output, /访问地址 \[/);
+  assert.doesNotMatch(f.calls(), /api\.ipify|4\.ipw|ifconfig/);
+  assert.ok(result.output.includes(`cr relay add https://relay.example.com ${retained}`));
+});
+
+test("升级仅豁免原 Relay 真实绑定的 HTTPS 端口", (t) => {
+  const f = fixture(t);
+  f.seed();
+  const result = f.run([], { TEST_RUNNING: "1", TEST_BUSY_PORT: "443" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.calls(), /compose port caddy 443/);
+  assert.match(f.config(), /^RELAY_SECRET=b{64}$/m);
+});
+
+test("升级改端口时仍检查新端口冲突，失败不暴露已有 secret", (t) => {
+  const f = fixture(t);
+  f.seed();
+  const before = f.config();
+  const result = f.run(["--https-port", "8443"], { TEST_RUNNING: "1", TEST_BUSY_PORT: "8443" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /端口 8443 已被占用/);
+  assert.equal(f.config(), before);
+  assert.doesNotMatch(f.calls(), /systemctl|compose pull/);
+  assert.doesNotMatch(result.output, /b{64}|cr relay add/);
+});
+
+test("升级新增 HTTP-01 时不豁免其它服务占用的 80 端口", (t) => {
+  const f = fixture(t);
+  f.seed();
+  const before = f.config();
+  const result = f.run(["--https-port", "8443"], { TEST_RUNNING: "1", TEST_BUSY_PORT: "80" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /80 端口.*已被占用/);
+  assert.equal(f.config(), before);
+  assert.doesNotMatch(result.output, /b{64}|cr relay add/);
+});
+
+test("有旧配置但没有 Docker 时明确拒绝升级，不安装或写入", (t) => {
+  const f = fixture(t, { docker: false });
+  f.seed();
+  const before = f.config();
+  const result = f.run([], { TEST_BUSY_PORT: "443" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /无法校验已有 Compose 配置.*恢复 Docker/);
+  assert.doesNotMatch(result.output, /command not found|b{64}|cr relay add/);
+  assert.doesNotMatch(f.calls(), /get\.docker|systemctl|\nmkdir\n|\nmv\n/);
+  assert.equal(f.config(), before);
+});
+
+test("拉镜像、启动或健康检查失败只给当前阶段指引，不输出 secret 和接入命令", (t) => {
+  for (const extraEnv of [{ TEST_PULL_FAIL: "1" }, { TEST_UP_FAIL: "1" }, { TEST_HEALTH_FAIL: "1" }]) {
+    const f = fixture(t);
+    const result = f.run(["--domain", "relay.example.com"], extraEnv);
+    assert.notEqual(result.status, 0);
+    assert.doesNotMatch(result.output, /a{64}|cr relay add|服务器端已就绪|Mac 尚需接入/);
+    assert.match(result.output, /失败|尚未就绪/);
+  }
+});
+
+test("首次健康失败后重跑恢复成功仍给接入命令，且保留原 secret", (t) => {
+  const f = fixture(t);
+  const failure = f.run(["--domain", "relay.example.com"], { TEST_HEALTH_FAIL: "1" });
+  assert.notEqual(failure.status, 0);
+  assert.doesNotMatch(failure.output, /a{64}|cr relay add/);
+  const before = f.config();
+  const success = f.run();
+  assert.equal(success.status, 0, success.output);
+  assert.equal(f.config(), before);
+  assert.ok(success.output.includes(`cr relay add https://relay.example.com ${TEST_SECRET}`));
+});
+
+test("已有配置删除 secret 后轮换成功会输出新接入命令", (t) => {
+  const f = fixture(t);
+  f.seed({ RELAY_SECRET: "" });
+  const result = f.run();
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.config(), /^RELAY_SECRET=a{64}$/m);
+  assert.ok(result.output.includes(`cr relay add https://relay.example.com ${TEST_SECRET}`));
+});
+
+test("成功只确认服务器本机检查通过，并清晰提示在 Mac 接入与检查连接", (t) => {
+  const f = fixture(t);
+  const result = f.run(["--domain", "relay.example.com", "--image", "example.com/fixture-relay", "--version", "fixture"]);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /服务器端已就绪（本机检查通过）/);
+  assert.match(result.output, /Mac 尚需接入.*Mac 终端/);
+  assert.match(result.output, /Mac 上执行 cr relay status/);
+  assert.match(f.config(), /^RELAY_IMAGE=example\.com\/fixture-relay$/m);
+  assert.match(f.config(), /^RELAY_VERSION=fixture$/m);
+  assert.ok(result.output.indexOf("[4/4]") < result.output.indexOf("cr relay add"));
+  assert.match(f.calls(), /--connect-to relay\.example\.com:443:127\.0\.0\.1:443/);
+});
+
+test("ss/lsof 缺失或执行异常不能当作端口空闲", (t) => {
+  const missing = fixture(t, { portTool: "none" });
+  const noTool = missing.run(["--domain", "relay.example.com"]);
+  assert.notEqual(noTool.status, 0);
+  assert.match(noTool.output, /先安装 iproute2/);
+  assert.ok(!existsSync(missing.installDir));
+  for (const [tool, body] of [["ss", "exit 2"], ["lsof", "exit 2"], ["lsof", "echo 'fixture diagnostic' >&2; exit 1"]] as const) {
+    const f = fixture(t, { portTool: tool });
+    f.mock(tool, body);
+    const result = f.run(["--domain", "relay.example.com"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /无法检查本地端口/);
+    assert.doesNotMatch(f.calls(), /systemctl|compose pull/);
+    assert.ok(!existsSync(f.installDir));
+  }
+});
+
+test("lsof 正常无匹配为端口空闲，有监听则早停", (t) => {
+  const free = fixture(t, { portTool: "lsof" });
+  const success = free.run(["--domain", "relay.example.com"]);
+  assert.equal(success.status, 0, success.output);
+  const busy = fixture(t, { portTool: "lsof" });
+  busy.mock("lsof", "echo 123; exit 0");
+  const failure = busy.run(["--domain", "relay.example.com"]);
+  assert.notEqual(failure.status, 0);
+  assert.match(failure.output, /端口 443 已被占用/);
+  assert.ok(!existsSync(busy.installDir));
+});
+
+test("自动签证书的 HTTPS 不能和 HTTP-01 共用 80 端口", (t) => {
+  const f = fixture(t, { docker: false });
+  const result = f.run(["--domain", "relay.example.com", "--https-port", "80"]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /HTTPS 不能同时使用 80/);
+  assert.doesNotMatch(f.calls(), /get\.docker|systemctl/);
+  assert.ok(!existsSync(f.installDir));
+});
+
+test("files 配置升级继续使用已有证书，--auto-cert 可恢复自动申请", (t) => {
+  const f = fixture(t);
+  const cert = join(f.root, "fixture-fullchain.pem");
+  const key = join(f.root, "fixture-key.pem");
+  writeFileSync(cert, "fixture certificate");
+  writeFileSync(key, "fixture key");
+  f.seed({ RELAY_CERT_FILE: cert, RELAY_KEY_FILE: key, RELAY_TLS_MODE: "files", RELAY_HTTPS_PORT: "80" });
+  const upgraded = f.run();
+  assert.equal(upgraded.status, 0, upgraded.output);
+  assert.match(f.config(), /^RELAY_TLS_MODE=files$/m);
+  const automatic = f.run(["--auto-cert", "--https-port", "443"]);
+  assert.equal(automatic.status, 0, automatic.output);
+  assert.match(f.config(), /^RELAY_TLS_MODE=acme$/m);
+  assert.match(f.config(), /^RELAY_CERT_FILE=$/m);
+  assert.ok(!existsSync(join(f.installDir, "docker-compose.override.yml")));
+  assert.match(f.config(), /^RELAY_SECRET=b{64}$/m);
+});
+
+test("共享目录保护：caddy-only 或额外服务在变更端口时也不能被覆盖", (t) => {
+  for (const services of ["caddy", "caddy\nrelay\nother-service", "relay", ""]) {
+    const f = fixture(t);
+    f.seed({ RELAY_SECRET: "" });
+    const compose = join(f.installDir, "docker-compose.yml");
+    const caddy = join(f.installDir, "Caddyfile");
+    const before = [f.config(), readFileSync(compose, "utf8"), readFileSync(caddy, "utf8")];
+    const result = f.run(["--non-interactive", "--domain", "relay.example.com", "--https-port", "8443"], { TEST_SERVICES: services, TEST_RUNNING: "1" });
+    assert.notEqual(result.status, 0, `unexpected services: ${JSON.stringify(services)}`);
+    assert.match(result.output, /非专用 Relay 配置|共享.*配置/);
+    assert.deepEqual([f.config(), readFileSync(compose, "utf8"), readFileSync(caddy, "utf8")], before);
+    assert.doesNotMatch(f.calls(), /get\.docker|systemctl|compose pull|compose up|\nmkdir\n|\nmv\n/);
+    assert.doesNotMatch(result.output, /a{64}|cr relay add/);
+  }
+});
+
+test("共享目录保护：额外 site import、站点和自定义路由必须早停", (t) => {
+  for (const custom of [
+    "\nimport /etc/caddy/sites/*.caddy\n",
+    "\nother.example.com {\n  reverse_proxy other:8080\n}\n",
+    "\nhandle_path /shared/* {\n  reverse_proxy other:8080\n}\n",
+  ]) {
+    const f = fixture(t);
+    f.seed();
+    const path = join(f.installDir, "Caddyfile");
+    writeFileSync(path, standardCaddy + custom);
+    const before = [f.config(), readFileSync(path, "utf8")];
+    const result = f.run(["--https-port", "8443"], { TEST_RUNNING: "1" });
+    assert.notEqual(result.status, 0, custom);
+    assert.match(result.output, /Caddy.*配置.*停止|Caddy.*配置.*拒绝/);
+    assert.deepEqual([f.config(), readFileSync(path, "utf8")], before);
+    assert.doesNotMatch(f.calls(), /systemctl|compose pull|compose up|\nmkdir\n|\nmv\n/);
+    assert.doesNotMatch(result.output, /b{64}|cr relay add/);
+  }
+});
+
+test("共享目录保护：已有 compose 校验失败时不安装 Docker 或覆盖配置", (t) => {
+  const f = fixture(t);
+  f.seed();
+  const before = f.config();
+  const result = f.run(["--https-port", "8443"], { TEST_CONFIG_FAIL: "1" });
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /无法校验已有 Compose 配置/);
+  assert.equal(f.config(), before);
+  assert.doesNotMatch(f.calls(), /systemctl|compose pull|compose up|get\.docker/);
+  assert.doesNotMatch(result.output, /b{64}|cr relay add/);
+});
+
+test("共享目录保护：已停止的标准 Relay 及旧 TLS 模板仍可升级", (t) => {
+  for (const caddy of [standardCaddy, '{$RELAY_DOMAIN} {\n  {$RELAY_TLS}\n  reverse_proxy relay:8790 {\n    flush_interval -1\n  }\n}\n']) {
+    const f = fixture(t);
+    f.seed();
+    writeFileSync(join(f.installDir, "Caddyfile"), caddy);
+    if (caddy !== standardCaddy) {
+      writeFileSync(join(f.installDir, "docker-compose.yml"), standardCompose.replace("      RELAY_TLS_MODE: ${RELAY_TLS_MODE:-acme}\n", ""));
+    }
+    const result = f.run(["--non-interactive"], { TEST_RUNNING: "0", TEST_SERVICES: "caddy\nrelay" });
+    assert.equal(result.status, 0, result.output);
+    assert.match(f.calls(), /compose config --services/);
+    assert.ok(f.calls().indexOf("compose config --services") < f.calls().indexOf("systemctl"));
+    assert.match(f.config(), /^RELAY_SECRET=b{64}$/m);
+  }
+});
+
+test("实际 Compose 模板保护：相同服务名下的外部挂载和自定义指令也拒绝覆盖", (t) => {
+  const variants = [
+    standardCompose.replace("./Caddyfile:/etc/caddy/Caddyfile:ro", "/etc/example-proxy/Caddyfile:/etc/caddy/Caddyfile:ro"),
+    standardCompose.replace("    image: caddy:2", '    image: caddy:2\n    command: ["caddy", "run", "--config", "/config/other.json"]'),
+    standardCompose.replace("    image: caddy:2", '    image: caddy:2\n    entrypoint: ["custom-caddy"]'),
+    standardCompose.replace("      RELAY_DOMAIN:", "      EXTRA_CONFIG: /config/other.json\n      RELAY_DOMAIN:"),
+    "include:\n  - other-compose.yml\n" + standardCompose,
+  ];
+  for (const compose of variants) {
+    const f = fixture(t);
+    f.seed();
+    const path = join(f.installDir, "docker-compose.yml");
+    writeFileSync(path, compose);
+    const before = [f.config(), readFileSync(path, "utf8"), readFileSync(join(f.installDir, "Caddyfile"), "utf8")];
+    const result = f.run(["--https-port", "8443"]);
+    assert.notEqual(result.status, 0, "custom actual template must be rejected despite standard mocked service names");
+    assert.match(result.output, /Compose 配置.*停止/);
+    assert.deepEqual([f.config(), readFileSync(path, "utf8"), readFileSync(join(f.installDir, "Caddyfile"), "utf8")], before);
+    assert.doesNotMatch(f.calls(), /systemctl|compose pull|compose up|\nmkdir\n|\nmv\n/);
+  }
+});
+
+test("实际 Compose 模板保护：未知 override 挂载、命令和环境配置必须早停", (t) => {
+  for (const custom of [
+    '    volumes:\n      - "/etc/example-proxy/Caddyfile:/etc/caddy/Caddyfile:ro"\n',
+    '    command: ["caddy", "run", "--config", "/config/other.json"]\n',
+    '    environment:\n      EXTRA_CONFIG: /config/other.json\n',
+  ]) {
+    const f = fixture(t);
+    f.seed();
+    const path = join(f.installDir, "docker-compose.override.yml");
+    writeFileSync(path, "services:\n  caddy:\n" + custom);
+    const before = [f.config(), readFileSync(path, "utf8"), readFileSync(join(f.installDir, "docker-compose.yml"), "utf8")];
+    const result = f.run(["--https-port", "8443"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /Compose 配置.*停止/);
+    assert.deepEqual([f.config(), readFileSync(path, "utf8"), readFileSync(join(f.installDir, "docker-compose.yml"), "utf8")], before);
+    assert.doesNotMatch(f.calls(), /systemctl|compose pull|compose up|\nmkdir\n|\nmv\n/);
+  }
+});
+
+test("实际 Compose 模板保护：进程和 dotenv 的 COMPOSE_FILE 不能切换实际配置", (t) => {
+  for (const setting of ["process", "env-files-process", "COMPOSE_FILE=other-compose.yml\n", " export COMPOSE_FILE = other-compose.yml\n", "COMPOSE_ENV_FILES=other.env\n"]) {
+    const f = fixture(t);
+    f.seed();
+    if (setting !== "process" && setting !== "env-files-process") writeFileSync(join(f.installDir, ".env"), f.config() + setting);
+    const before = f.config();
+    const selectedEnv: Record<string, string> = setting === "process" ? { COMPOSE_FILE: "other-compose.yml" } : setting === "env-files-process" ? { COMPOSE_ENV_FILES: "other.env" } : {};
+    const result = f.run(["--https-port", "8443"], selectedEnv);
+    assert.notEqual(result.status, 0);
+    assert.match(result.output, /COMPOSE_(FILE|ENV_FILES).*停止/);
+    assert.equal(f.config(), before);
+    assert.doesNotMatch(f.calls(), /compose config|systemctl|compose pull|compose up|\nmkdir\n|\nmv\n/);
+  }
+  const alternate = fixture(t);
+  alternate.seed();
+  const path = join(alternate.installDir, "compose.yaml");
+  writeFileSync(path, "services:\n  caddy:\n    image: caddy:2\n");
+  const before = alternate.config();
+  const result = alternate.run(["--https-port", "8443"]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.output, /Compose 配置.*停止/);
+  assert.equal(alternate.config(), before);
+  assert.equal(readFileSync(path, "utf8"), "services:\n  caddy:\n    image: caddy:2\n");
+});
+
+test("实际 Compose 模板保护：标准端口和当前/历史证书 override 保持可升级", (t) => {
+  const port = fixture(t);
+  port.seed({ RELAY_HTTPS_PORT: "8443" });
+  writeFileSync(join(port.installDir, "docker-compose.override.yml"), 'services:\n  caddy:\n    ports:\n      - "80:80"\n');
+  const portResult = port.run();
+  assert.equal(portResult.status, 0, portResult.output);
+  assert.match(port.config(), /^RELAY_HTTPS_PORT=8443$/m);
+  for (const legacy of [false, true]) {
+    const f = fixture(t);
+    const cert = join(f.root, "fixture-fullchain.pem");
+    const key = join(f.root, "fixture-key.pem");
+    writeFileSync(cert, "fixture certificate");
+    writeFileSync(key, "fixture key");
+    f.seed({ RELAY_CERT_FILE: cert, RELAY_KEY_FILE: key, RELAY_TLS_MODE: "files" });
+    if (legacy) {
+      writeFileSync(join(f.installDir, "docker-compose.yml"), standardCompose.replace("      RELAY_TLS_MODE: ${RELAY_TLS_MODE:-acme}\n", ""));
+      writeFileSync(join(f.installDir, "Caddyfile"), '{$RELAY_DOMAIN} {\n  {$RELAY_TLS}\n  reverse_proxy relay:8790 {\n    flush_interval -1\n  }\n}\n');
+    }
+    const environment = legacy ? '    environment:\n      RELAY_TLS: "tls /certs/fullchain.pem /certs/privkey.pem"\n' : "";
+    writeFileSync(join(f.installDir, "docker-compose.override.yml"), `services:\n  caddy:\n${environment}    volumes:\n      - "${cert}:/certs/fullchain.pem:ro"\n      - "${key}:/certs/privkey.pem:ro"\n`);
+    const result = f.run();
+    assert.equal(result.status, 0, result.output);
+    assert.match(f.config(), /^RELAY_TLS_MODE=files$/m);
+    assert.match(f.config(), /^RELAY_SECRET=b{64}$/m);
+  }
+});
