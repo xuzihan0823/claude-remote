@@ -43,7 +43,11 @@ class Unsupported(Exception):
 
 
 class Failure(Exception):
-    pass
+    """A trusted safe message, plus private command stderr for injected runners."""
+
+    def __init__(self, message: str, *, diagnostic: str | None = None):
+        super().__init__(message)
+        self.diagnostic = diagnostic
 
 
 class Cancelled(BaseException):
@@ -70,10 +74,11 @@ class Runner:
         except OSError as error:
             raise Failure("所需本机命令不可用") from error
         try:
-            stdout, _stderr = process.communicate(input_text, timeout=timeout)
+            stdout, stderr = process.communicate(input_text, timeout=timeout)
             if process.returncode:
-                # Caddy/Docker diagnostics can contain environment values. Never echo them.
-                raise Failure("本机命令执行失败（诊断内容未输出，以保护配置与密钥）")
+                # Keep stderr private for diagnostic Runner subclasses; never retain
+                # stdout, echo raw diagnostics, or place them in the exception message.
+                raise Failure("本机命令执行失败（诊断内容未输出，以保护配置与密钥）", diagnostic=stderr)
             return stdout
         except BaseException:
             # A CLI parent may already have exited while children still hold pipes.
@@ -934,6 +939,10 @@ class AutoProxy:
                 self.say("自动接入失败；回滚未完全成功：" + "；".join(failures) + "。")
             else:
                 self.say(f"自动接入{'已取消' if signum else '失败'}（阶段：{self.stage}）；本次变更已恢复，原有资源保留。")
+            if isinstance(error, (Unsupported, Failure)):
+                # These exception messages are static, trusted reasons from this
+                # module. Arbitrary exception text and diagnostic stderr stay private.
+                self.say(f"失败原因：{error}。")
             if self.backup is not None:
                 self.say(f"私有备份保留于：{self.backup}")
             return 128 + signum if signum else 1

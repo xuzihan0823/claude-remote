@@ -35,6 +35,8 @@ interface Result {
   ttyWritten: string | null;
   ttyError: string | null;
   ttyFdClosed: boolean | null;
+  runnerDiagnostic: string | null;
+  runnerFailureMessage: string | null;
 }
 
 function run(t: TestContext, options: Record<string, unknown> = {}): Result {
@@ -296,6 +298,26 @@ for (const stage of ["pull", "create", "start", "validate", "reload", "backend_h
   });
 }
 
+test("auto-proxy: command stderr is retained privately without stdout or secret disclosure", (t) => {
+  const result = run(t, { runner_failure: "pull" });
+  assert.deepEqual(result.statuses, [1], result.output);
+  restored(result);
+  assert.equal(result.runnerDiagnostic, `private-value-must-not-leak\nRELAY_SECRET=${"f".repeat(64)}`);
+  assert.ok(result.runnerFailureMessage);
+  assert.match(result.runnerFailureMessage, /本机命令执行失败/);
+  assert.doesNotMatch(result.runnerDiagnostic ?? "", /stdout-must-not-be-retained/);
+  assert.doesNotMatch(result.runnerFailureMessage, /private-value-must-not-leak|f{64}|stdout-must-not-be-retained/);
+  assert.match(result.output, /失败原因：本机命令执行失败/);
+  assert.doesNotMatch(result.output + result.terminal, /private-value-must-not-leak|f{64}|stdout-must-not-be-retained/);
+});
+
+test("auto-proxy: arbitrary exception text stays private during rollback", (t) => {
+  const result = run(t, { unknown_failure: "pull" });
+  assert.deepEqual(result.statuses, [1]);
+  restored(result);
+  assert.doesNotMatch(result.output, /失败原因：|private-value-must-not-leak/);
+});
+
 test("auto-proxy: changed root HEAD response triggers rollback", (t) => {
   const result = run(t, { head_changed: true });
   assert.deepEqual(result.statuses, [1]);
@@ -391,6 +413,7 @@ test("auto-proxy: business edits during image pull abort deployment without over
   const result = run(t, { mutate_pull: true });
   assert.deepEqual(result.statuses, [1], result.output);
   assert.match(file(result, "legacy/sites/business.caddy"), /# external change during pull/);
+  assert.match(result.output, /失败原因：部署期间源配置发生变化/);
   assert.equal(result.files["legacy/Caddyfile"], result.original_sources["legacy/Caddyfile"]);
   assert.equal(result.backendExists, false);
   assert.ok(!("backend/relay.env" in result.files));

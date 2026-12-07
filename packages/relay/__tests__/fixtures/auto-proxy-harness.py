@@ -102,6 +102,8 @@ class FakeRunner(module.Runner):
             self.networks[NETWORK_ID]["Name"] = "bridge"
         self.backend = None
         self.failures = {}
+        self.captured_diagnostic = None
+        self.failure_message = None
         self.original_head = options.get("head_status", "200")
         self.head_count = 0
         if options.get("reuse"):
@@ -132,8 +134,18 @@ class FakeRunner(module.Runner):
             signal.raise_signal(signal.SIGTERM)
         if options.get("keyboard") == stage and count == 0:
             raise KeyboardInterrupt()
+        if options.get("unknown_failure") == stage and count == 0:
+            raise RuntimeError("private-value-must-not-leak")
+        if options.get("runner_failure") == stage and count == 0:
+            script = "import sys; sys.stdout.write('stdout-must-not-be-retained'); sys.stderr.write('private-value-must-not-leak\\nRELAY_SECRET=' + 'f' * 64); sys.exit(19)"
+            try:
+                module.Runner().run([sys.executable, "-c", script])
+            except module.Failure as error:
+                self.captured_diagnostic = error.diagnostic
+                self.failure_message = str(error)
+                raise
         if options.get("fail") == stage and (count == 0 or options.get("rollback_fail")):
-            raise module.Failure("private-value-must-not-leak")
+            raise module.Failure("模拟本机命令执行失败", diagnostic="private-value-must-not-leak")
 
     def run(self, argv, timeout=30, input_text=None):
         calls.append(argv)
@@ -338,4 +350,5 @@ print(json.dumps({"statuses": statuses, "output": output.getvalue(), "terminal":
                   "backendNetworks": list(runner.backend["NetworkSettings"]["Networks"]) if runner.backend else [],
                   "firstSecretFile": first_secret, "firstBackendId": first_id,
                   "backupExists": backup_root.exists(), "runnerTimedOut": runner_timed_out, "markerExists": marker_exists,
-                  "ttyRead": tty_read, "ttyWritten": tty_written, "ttyError": tty_error, "ttyFdClosed": tty_fd_closed}))
+                  "ttyRead": tty_read, "ttyWritten": tty_written, "ttyError": tty_error, "ttyFdClosed": tty_fd_closed,
+                  "runnerDiagnostic": runner.captured_diagnostic, "runnerFailureMessage": runner.failure_message}))

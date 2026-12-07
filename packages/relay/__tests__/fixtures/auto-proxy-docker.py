@@ -137,9 +137,28 @@ def scenario(helper, mode, identity):
                     argv = [argv[0], "--cacert", ca, *argv[1:]]
                 try:
                     return super().run(argv, timeout=timeout, input_text=input_text)
-                except module.Failure:
+                except module.Failure as error:
                     if argv[:2] == ["docker", "exec"] and "validate" in argv:
                         self.failed_validations += 1
+                    # CI-only stderr diagnostics: never dump stdout, full argv, metadata, or env.
+                    command = argv[:2] if argv[0] == "docker" else argv[:1]
+                    if command in (["docker", "container"], ["docker", "network"], ["docker", "context"]):
+                        command += argv[2:3]
+                    elif command == ["docker", "exec"] and argv[3:4] == ["caddy"]:
+                        command += argv[3:5]
+                    diagnostic = str(getattr(error, "diagnostic", "") or "<stderr unavailable>")
+                    if "inspect" in command or "config" in command or "env" in command:
+                        diagnostic = "<metadata/environment command stderr omitted>"
+                    else:
+                        diagnostic = diagnostic.replace(str(root), "<fixture-root>")
+                        diagnostic = re.sub(r"-----BEGIN [^-]+-----.*?-----END [^-]+-----", "<redacted-pem>", diagnostic, flags=re.S)
+                        diagnostic = re.sub(r"(?i)(authorization\s*:\s*bearer\s+)\S+", r"\1<redacted>", diagnostic)
+                        diagnostic = re.sub(r"(?i)((?:RELAY_[A-Z_]+|secret|token|password|api[_-]?key)\s*[:=]\s*)[^\s,;]+", r"\1<redacted>", diagnostic)
+                        diagnostic = re.sub(r"(https?://)[^/\s@]+@", r"\1<redacted>@", diagnostic)
+                        diagnostic = re.sub(r"\b[a-fA-F0-9]{32,}\b", "<redacted-hex>", diagnostic)
+                        diagnostic = re.sub(r"[A-Za-z0-9_-]{43,}", "<redacted-token>", diagnostic)
+                        diagnostic = re.sub(r"[\x00-\x1f\x7f]+", " ", diagnostic)
+                    print("CI_RUNNER_FAILURE " + " ".join(command) + ": " + diagnostic[:1200], file=sys.stderr, flush=True)
                     raise
 
         def request(path, head=False):
