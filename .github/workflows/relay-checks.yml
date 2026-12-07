@@ -57,3 +57,36 @@ jobs:
 
       - name: Typecheck relay
         run: pnpm --filter @claude-remote/relay typecheck
+
+  auto-proxy-docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.33.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Prepare isolated Docker integration images
+        run: |
+          docker info >/dev/null
+          docker pull caddy:2
+          docker pull ghcr.io/xuzihan0823/claude-remote-relay:0.1.1
+
+      - name: Test real Caddy routing, repeat reuse, and validation rollback
+        env:
+          RELAY_DOCKER_INTEGRATION: "1"
+        run: |
+          pnpm exec tsx --test --test-timeout=240000 \
+            packages/relay/__tests__/auto-proxy-docker.test.ts

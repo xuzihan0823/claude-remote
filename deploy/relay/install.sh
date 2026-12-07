@@ -30,8 +30,65 @@ die() {
   exit 1
 }
 
-trap 'warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
-trap 'warn "安装已终止；修正当前阶段的问题后可重新执行。"; exit 143' TERM
+# 只清理本次 mktemp 创建并核验过的 helper；本地 helper 永远不删除。
+auto_proxy_tmp=""
+auto_proxy_running=0
+valid_auto_proxy_tmp() {
+  [[ "$1" =~ ^/tmp/claude-remote-auto-proxy\.[[:alnum:]]{6,}$ ]] &&
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ]
+}
+cleanup_auto_proxy() {
+  if [ -n "$auto_proxy_tmp" ] && valid_auto_proxy_tmp "$auto_proxy_tmp"; then
+    rm -f -- "$auto_proxy_tmp"
+  fi
+  auto_proxy_tmp=""
+}
+trap cleanup_auto_proxy EXIT
+trap 'cleanup_auto_proxy; warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
+trap 'cleanup_auto_proxy; if [ "$auto_proxy_running" -eq 1 ]; then warn "自动接入已中断，请检查上方回滚结果与备份路径。"; else warn "安装已终止；修正当前阶段的问题后可重新执行。"; fi; exit 143' TERM
+
+run_auto_proxy() {
+  local helper="" local_dir="" status
+  local -a helper_command
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "自动接入需要 Python 3.9 或更新版本；可选择 2 查看手动步骤"
+    return 2
+  fi
+  if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' </dev/null 3<&- >/dev/null 2>&1; then
+    warn "Python 3 不可用或版本低于 3.9；可选择 2 查看手动步骤"
+    return 2
+  fi
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    local_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+  fi
+  if [ -n "$local_dir" ] && [ -f "$local_dir/auto-proxy.py" ]; then
+    helper="$local_dir/auto-proxy.py"
+  else
+    auto_proxy_tmp=$(umask 077; mktemp /tmp/claude-remote-auto-proxy.XXXXXX) || {
+      warn "无法创建自动接入工具的私有临时文件；可选择 2 查看手动步骤"
+      return 2
+    }
+    if ! valid_auto_proxy_tmp "$auto_proxy_tmp"; then
+      warn "自动接入工具的临时路径不安全，已停止；可选择 2 查看手动步骤"
+      auto_proxy_tmp=""
+      return 2
+    fi
+    if ! curl -fsSL "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- || [ ! -s "$auto_proxy_tmp" ]; then
+      cleanup_auto_proxy
+      warn "下载自动接入工具失败；可选择 2 查看手动步骤"
+      return 2
+    fi
+    helper=$auto_proxy_tmp
+  fi
+  helper_command=(python3 "$helper" --legacy-dir "$INSTALL_DIR")
+  # helper 自行打开 /dev/tty 确认；不得继承 curl 管道或父菜单的输入 FD。
+  status=0
+  auto_proxy_running=1
+  "${helper_command[@]}" </dev/null 3<&- || status=$?
+  auto_proxy_running=0
+  cleanup_auto_proxy
+  return "$status"
+}
 
 # 指南只打印命令；使用带引号的 heredoc，不能展开/执行其中的密钥生成或部署命令。
 proxy_guide() {
@@ -122,24 +179,34 @@ GUIDE
 }
 
 existing_deployment() {
-  local location=$1 reason=$2 choice
+  local location=$1 reason=$2 choice status
   warn "$reason"
   printf '检测位置：%s\n当前配置无法确认属于可直接覆盖的标准 Relay 专用部署。\n它可能仍为其他服务提供代理，覆盖会影响这些服务；已有配置未修改。\n' "$location" >&2
   # stdin 可能仍包含 curl 管道中的脚本文本，只能从独立控制终端 FD 读取。
   if [ "$non_interactive" -eq 0 ] && { exec 3</dev/tty; } 2>/dev/null; then
-    trap 'exec 3<&-; warn "已取消，保留现有服务和配置。"; exit 130' INT
-    printf '\n1) 查看复用现有代理的接入步骤（推荐）\n2) 查看全新独占部署步骤\n0) 退出，保留现有服务\n' >&2
+    trap 'cleanup_auto_proxy; exec 3<&-; if [ "$auto_proxy_running" -eq 1 ]; then warn "自动接入已中断，请检查上方回滚结果与备份路径。"; else warn "已取消，保留现有服务和配置。"; fi; exit 130' INT
     while :; do
+      printf '\n1) 自动接入已有 Caddy（推荐）\n2) 查看手动接入步骤\n3) 查看全新独占部署步骤\n0) 退出，保留现有服务\n' >&2
       printf '请选择操作 [0]：' >&2
       if ! IFS= read -r -u 3 choice; then
         exec 3<&-
         die "未收到完整选项，已取消；保留现有服务和配置"
       fi
       case "$choice" in
-        1) exec 3<&-; proxy_guide; exit 0 ;;
-        2) exec 3<&-; exclusive_guide; exit 0 ;;
+        1)
+          status=0
+          run_auto_proxy || status=$?
+          case "$status" in
+            0 | 3) exec 3<&-; exit 0 ;;
+            2) continue ;;
+            130 | 143) exec 3<&-; exit "$status" ;;
+            *) exec 3<&-; exit 1 ;;
+          esac
+          ;;
+        2) exec 3<&-; proxy_guide; exit 0 ;;
+        3) exec 3<&-; exclusive_guide; exit 0 ;;
         0 | '') exec 3<&-; printf '已退出，保留现有服务和配置。\n'; exit 0 ;;
-        *) warn "请输入 1、2 或 0；回车默认退出" ;;
+        *) warn "请输入 1、2、3 或 0；回车默认退出" ;;
       esac
     done
   fi
@@ -174,7 +241,7 @@ while [ $# -gt 0 ]; do
     -h | --help)
       cat <<'HELP'
 用法：sudo bash install.sh [参数]（重复执行即升级）
-首次无参数安装询问访问地址；检测到非标准/共享配置时只提供查看指南或退出的菜单。
+首次无参数安装询问访问地址；检测到非标准/共享配置时可自动接入已有 Caddy、查看指南或退出。
 带参数、标准升级或无控制终端时不询问；未指定地址时沿用已有地址或探测公网 IPv4。
   --domain <域名或 IPv4>  指定访问地址
   --non-interactive      明确关闭交互，适用于自动化
