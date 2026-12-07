@@ -451,3 +451,45 @@ test("closing during a filesystem poll suppresses late transcript events", async
   await poll;
   assert.deepEqual(events, { message: [], resync: [], write: [], error: [] });
 });
+
+test("增量追加合成 No response requested. 占位符时不推送消息但保持主链连续", async () => {
+  const { projectsDir, file, sessionId } = await makeProject(baseLines);
+  const watcher = makeWatcher(projectsDir);
+  try {
+    const events = collect(watcher);
+    await watcher.watch(sessionId);
+
+    const placeholder = JSON.stringify({
+      type: "assistant",
+      uuid: "syn-1",
+      parentUuid: "a1",
+      isSidechain: false,
+      isApiErrorMessage: false,
+      message: {
+        id: "synthetic-id",
+        type: "message",
+        role: "assistant",
+        model: "<synthetic>",
+        stop_reason: "stop_sequence",
+        stop_sequence: "",
+        content: [{ type: "text", text: "No response requested." }],
+      },
+    });
+    await appendFile(file, `${placeholder}\n`);
+    await watcher.pollNow();
+    assert.equal(events.message.length, 0);
+    assert.equal(events.resync.length, 0);
+
+    // 后续续聊指向占位符 uuid，应平滑衔接、不触发 chain-mismatch
+    await appendFile(file, `${userLine("u2", "syn-1", "继续对话")}\n`);
+    await watcher.pollNow();
+    assert.equal(events.resync.length, 0);
+    assert.equal(events.message.length, 1);
+    assert.deepEqual(
+      [events.message[0]?.message.seq, events.message[0]?.message.uuid, events.message[0]?.message.text],
+      [4, "u2", "继续对话"],
+    );
+  } finally {
+    watcher.close();
+  }
+});

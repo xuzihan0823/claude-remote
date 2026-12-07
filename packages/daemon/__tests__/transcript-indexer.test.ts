@@ -182,3 +182,39 @@ test("latest oversized media line supplies preview and pure media can title a se
   assert.equal(renamed?.title, "图片记录");
   assert.equal(renamed?.lastPreview, "[图片]");
 });
+
+test("lastPreview skips trailing synthetic 'No response requested.' placeholder but keeps API error messages", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cr-index-synthetic-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "project");
+  await mkdir(project);
+  const placeholder = {
+    type: "assistant",
+    uuid: "syn-1",
+    parentUuid: "a1",
+    isSidechain: false,
+    isApiErrorMessage: false,
+    message: {
+      id: "synthetic-id",
+      type: "message",
+      role: "assistant",
+      model: "<synthetic>",
+      stop_reason: "stop_sequence",
+      stop_sequence: "",
+      content: [{ type: "text", text: "No response requested." }],
+    },
+  };
+  await writeFile(join(project, "placeholder.jsonl"), [
+    JSON.stringify({ type: "user", uuid: "u1", cwd: "/project", message: { role: "user", content: "提问" } }),
+    JSON.stringify({ type: "assistant", uuid: "a1", parentUuid: "u1", message: { role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text: "真正的回答" }] } }),
+    JSON.stringify(placeholder),
+  ].join("\n") + "\n");
+  await writeFile(join(project, "ratelimit.jsonl"), [
+    JSON.stringify({ type: "user", uuid: "u1", cwd: "/project", message: { role: "user", content: "限流测试" } }),
+    JSON.stringify({ ...placeholder, uuid: "syn-err", isApiErrorMessage: true, error: "rate_limit" }),
+  ].join("\n") + "\n");
+
+  const byId = new Map((await listSessions(root)).map((s) => [s.sessionId, s]));
+  assert.equal(byId.get("placeholder")?.lastPreview, "真正的回答");
+  assert.equal(byId.get("ratelimit")?.lastPreview, "No response requested.");
+});

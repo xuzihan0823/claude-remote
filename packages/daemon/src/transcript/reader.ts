@@ -35,6 +35,37 @@ export function isCustomTitleType(type: unknown): boolean {
   return type === "custom-title" || type === "customTitle";
 }
 
+/**
+ * Claude Code CLI 恢复历史时若尾部是中断后的 user 记录，会自动补入并落盘一条合成
+ * assistant 占位消息（model="<synthetic>"、stop_reason="stop_sequence"、
+ * isApiErrorMessage=false、单块文本 "No response requested."）。
+ * 严格匹配结构字段，避免误隐藏真实模型同文回复或 isApiErrorMessage=true 的限流错误。
+ */
+export function isSyntheticNoResponsePlaceholder(o: Record<string, unknown>): boolean {
+  if (
+    o.type !== "assistant" ||
+    o.isApiErrorMessage !== false ||
+    o.error !== undefined ||
+    typeof o.local_command_source === "string"
+  ) {
+    return false;
+  }
+  const message = isRecord(o.message) ? o.message : undefined;
+  if (
+    message === undefined ||
+    message.role !== "assistant" ||
+    message.model !== "<synthetic>" ||
+    message.stop_reason !== "stop_sequence" ||
+    message.stop_sequence !== "" ||
+    !Array.isArray(message.content) ||
+    message.content.length !== 1
+  ) {
+    return false;
+  }
+  const [block] = message.content;
+  return isRecord(block) && block.type === "text" && block.text === "No response requested.";
+}
+
 /** CLI 注入的包裹标签：剥掉后剩余才算真实用户文本。 */
 const WRAPPER_TAGS = [
   "local-command-caveat",
@@ -227,6 +258,7 @@ function parseTranscriptRecord(o: Record<string, unknown>, seq: number, allowSid
       const output = localCommandOutput(o.local_command_source);
       return output.length ? [outputMessage(base, 0, output)] : [];
     }
+    if (isSyntheticNoResponsePlaceholder(o)) return [];
     const messages = assistantMessages(base, message.content);
     if (typeof message.id === "string" && message.id !== "") {
       for (const item of messages) item.apiMessageId = message.id;
@@ -272,6 +304,7 @@ interface LineEntry {
   type: string | null;
   sidechain: boolean;
   meta: boolean;
+  hidden: boolean;
   hasMessage: boolean;
   special?: ReturnType<typeof specialSubtype>;
   bad: boolean;
@@ -289,6 +322,7 @@ function indexLine(
     type: null,
     sidechain: false,
     meta: false,
+    hidden: false,
     hasMessage: false,
     bad: false,
   };
@@ -312,6 +346,7 @@ function indexLine(
   if (typeof o.type === "string") entry.type = o.type;
   entry.sidechain = o.isSidechain === true;
   entry.meta = o.isMeta === true;
+  entry.hidden = isSyntheticNoResponsePlaceholder(o);
   entry.hasMessage = isRecord(o.message);
   entry.special = specialSubtype(o);
   return entry;
@@ -385,7 +420,7 @@ async function visitSubagentMessages(
     const messages = parseTranscriptRecord(row, seq, true);
     const messageModel = isRecord(row.message) ? row.message.model : undefined;
     const modelValue = messageModel ?? row.model;
-    if (row.type === "assistant" && row.isMeta !== true && typeof modelValue === "string" && modelValue !== "") {
+    if (row.type === "assistant" && row.isMeta !== true && !isSyntheticNoResponsePlaceholder(row) && typeof modelValue === "string" && modelValue !== "") {
       model = modelValue;
     }
     if (messages.length > 0) visit(messages, seq);
@@ -483,7 +518,7 @@ function isRenderableChainLine(entry: LineEntry, chain: Set<number>): boolean {
   if (entry.special === "compact_boundary" && entry.uuid !== null) return true;
   if (!chain.has(entry.seq)) return false;
   if (entry.special === "command_output" && entry.uuid !== null) return true;
-  if (entry.meta) return false;
+  if (entry.meta || entry.hidden) return false;
   if (entry.type === "user" || entry.type === "assistant") return true;
   return entry.type !== null && !KNOWN_META_TYPES.has(entry.type) && entry.hasMessage;
 }

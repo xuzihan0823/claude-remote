@@ -358,3 +358,119 @@ test("historical descriptors validate base64, source format, URL and size", () =
     assert.equal(descriptor("document", { type: "url", url: unsafe })?.url, undefined);
   }
 });
+
+function syntheticNoResponseRow(uuid: string, parentUuid: string | null, overrides: Record<string, unknown> = {}) {
+  return {
+    type: "assistant",
+    uuid,
+    parentUuid,
+    isSidechain: false,
+    isApiErrorMessage: false,
+    message: {
+      id: "synthetic-id",
+      type: "message",
+      role: "assistant",
+      model: "<synthetic>",
+      stop_reason: "stop_sequence",
+      stop_sequence: "",
+      content: [{ type: "text", text: "No response requested." }],
+    },
+    ...overrides,
+  };
+}
+
+test("synthetic 'No response requested.' placeholder is hidden without hiding API errors or real replies", () => {
+  const placeholder = syntheticNoResponseRow("syn-1", "u-stop");
+  assert.deepEqual(parseTranscriptLine(JSON.stringify(placeholder), 1), []);
+
+  // Same text + <synthetic> but isApiErrorMessage: true (e.g. rate-limit fallback) must stay visible
+  const rateLimit = syntheticNoResponseRow("syn-err", "u-stop", { isApiErrorMessage: true, error: "rate_limit" });
+  assert.equal(parseTranscriptLine(JSON.stringify(rateLimit), 2)[0]?.text, "No response requested.");
+
+  // Missing isApiErrorMessage or unexpected error field fails closed (stays visible)
+  const missingFlag = { ...placeholder };
+  delete (missingFlag as { isApiErrorMessage?: boolean }).isApiErrorMessage;
+  assert.equal(parseTranscriptLine(JSON.stringify(missingFlag), 3)[0]?.text, "No response requested.");
+  assert.equal(parseTranscriptLine(JSON.stringify(syntheticNoResponseRow("syn-e", "u-stop", { error: "unknown" })), 4)[0]?.text, "No response requested.");
+
+  // Real model replying the exact same text must stay visible
+  const realReply = syntheticNoResponseRow("real-1", "u-stop", {
+    message: { ...placeholder.message, model: "claude-sonnet-4-6" },
+  });
+  assert.equal(parseTranscriptLine(JSON.stringify(realReply), 5)[0]?.text, "No response requested.");
+
+  // Multi-block, different stop_reason, or local_command_source must stay visible
+  const multiBlock = syntheticNoResponseRow("multi-1", "u-stop", {
+    message: { ...placeholder.message, content: [{ type: "text", text: "No response requested." }, { type: "text", text: "extra" }] },
+  });
+  assert.equal(parseTranscriptLine(JSON.stringify(multiBlock), 6).length, 2);
+  const diffStop = syntheticNoResponseRow("stop-1", "u-stop", {
+    message: { ...placeholder.message, stop_reason: "end_turn" },
+  });
+  assert.equal(parseTranscriptLine(JSON.stringify(diffStop), 7)[0]?.text, "No response requested.");
+  const localCmd = syntheticNoResponseRow("cmd-1", "u-stop", {
+    local_command_source: "<local-command-stdout>ok</local-command-stdout>",
+  });
+  assert.equal(parseTranscriptLine(JSON.stringify(localCmd), 8)[0]?.kind, "command_output");
+});
+
+test("paging skips synthetic 'No response requested.' placeholders while keeping main-chain links", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cr-synthetic-paging-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "session.jsonl");
+  const rows = [
+    { type: "user", uuid: "u1", parentUuid: null, message: { role: "user", content: "第一问" } },
+    { type: "user", uuid: "u-stop", parentUuid: "u1", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } },
+    syntheticNoResponseRow("syn-1", "u-stop"),
+    { type: "user", uuid: "u2", parentUuid: "syn-1", message: { role: "user", content: "第二问" } },
+    { type: "assistant", uuid: "a2", parentUuid: "u2", message: { role: "assistant", model: "claude-sonnet-4-6", content: [{ type: "text", text: "第二答" }] } },
+    { type: "user", uuid: "u-stop-2", parentUuid: "a2", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] } },
+    syntheticNoResponseRow("syn-2", "u-stop-2"),
+  ];
+  await writeFile(file, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+
+  // Trailing synthetic placeholder must neither return an empty page nor consume limit
+  const tail1 = await readTail(file, 1);
+  assert.deepEqual(tail1.messages.map((m) => m.seq), [6]);
+  assert.equal(tail1.firstSeq, 6);
+  assert.equal(tail1.hasMore, true);
+
+  // Middle synthetic placeholder must neither appear nor consume limit, and chain must traverse through syn-1
+  const mid = await readBefore(file, 6, 3);
+  assert.deepEqual(mid.messages.map((m) => m.seq), [2, 4, 5]);
+  assert.equal(mid.firstSeq, 2);
+  assert.equal(mid.hasMore, true);
+
+  const head = await readBefore(file, 2, 10);
+  assert.deepEqual(head.messages.map((m) => m.seq), [1]);
+  assert.equal(head.hasMore, false);
+
+  // Full tail never includes synthetic text
+  const all = await readTail(file, 100);
+  assert.deepEqual(all.messages.map((m) => m.seq), [1, 2, 4, 5, 6]);
+  assert.equal(all.messages.some((m) => m.text === "No response requested."), false);
+});
+
+test("subagent summary and messages ignore synthetic 'No response requested.' placeholder and preserve model", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cr-subagent-synthetic-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, "agent-syn.jsonl");
+  const rows = [
+    { type: "user", uuid: "d1", parentUuid: null, isSidechain: true, message: { role: "user", content: "task" } },
+    { type: "assistant", uuid: "a1", parentUuid: "d1", isSidechain: true, message: { role: "assistant", model: "claude-haiku-fixture", content: [{ type: "text", text: "working" }] } },
+    syntheticNoResponseRow("syn-sub", "a1", { isSidechain: true }),
+  ];
+  await writeFile(file, `${rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
+  const handle = await open(file, "r");
+  try {
+    assert.deepEqual(await readSubagentSummary(handle), {
+      firstPrompt: "task", messageCount: 2, toolUseCount: 0, model: "claude-haiku-fixture",
+    });
+    const page = await readSubagentMessages(handle, undefined, 10);
+    assert.equal(page.total, 2);
+    assert.equal(page.model, "claude-haiku-fixture");
+    assert.deepEqual(page.messages.map((m) => m.text), ["task", "working"]);
+  } finally {
+    await handle.close();
+  }
+});

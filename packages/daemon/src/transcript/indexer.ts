@@ -8,7 +8,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-import { isCustomTitleType, stripWrapperTags } from "./reader.js";
+import { isCustomTitleType, isSyntheticNoResponsePlaceholder, stripWrapperTags } from "./reader.js";
 import type { SessionSummary } from "./types.js";
 
 const TITLE_MAX_CHARS = 60;
@@ -140,6 +140,7 @@ function linePreview(line: Buffer): string {
   let o: unknown;
   try { o = JSON.parse(line.toString("utf8")); } catch { return ""; }
   if (!isRecord(o) || o.isSidechain === true || o.isMeta === true || (o.type !== "user" && o.type !== "assistant")) return "";
+  if (isSyntheticNoResponsePlaceholder(o)) return "";
   return toSingleLineTruncated(previewText(o), PREVIEW_MAX_CHARS);
 }
 
