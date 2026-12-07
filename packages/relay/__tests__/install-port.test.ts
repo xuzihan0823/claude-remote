@@ -3,6 +3,10 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { assertGuideReadOnly, assertProxyGuide, fixture, ptySkip, sharedFixture, sharedSnapshot, test, type RunResult } from "./fixtures/install-fixture.js";
 
+const conflictContainer = "1".repeat(64);
+const dockerPortList = "ps --no-trunc --format {{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}";
+const localDockerContext = "'context inspect --format {{.Endpoints.docker.Host}}') printf '%s\\n' 'unix:///var/run/docker.sock' ;;";
+
 test("端口重选：pipe 独立 FD 首次 443 忙后接受推荐继续安装", (t) => {
   const f = fixture(t, { tty: "\n" });
   const result = f.stdinPipe([], { TEST_BUSY_PORT: "443" });
@@ -228,3 +232,185 @@ for (const [answer, expected] of [["9443\n", 0], ["bad\n", 0], ["0\n", 0], ["g\n
     }
   });
 }
+
+test("端口冲突解决：检测到外部 Docker Caddy 占 80/443，选 a 直接自动接入并传入域名", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "a\n" });
+  const helper = f.helper();
+  f.mock("docker", String.raw`
+case "$*" in
+  ${localDockerContext}
+  '${dockerPortList}')
+    printf '${conflictContainer}|web-caddy|caddy:2|0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\n' ;;
+  *) exit 0 ;;
+esac`);
+  const result = f.run([], { TEST_BUSY_PORTS: "443 80" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /Docker 容器 web-caddy（镜像 caddy:2）/);
+  assert.match(result.output, /a 自动接入已有 Caddy/);
+  assert.match(result.output, /HELPER_PLAN_AND_PROGRESS/);
+  assert.deepEqual(readFileSync(f.helperArgs, "utf8").trimEnd().split("\n"), [
+    helper, "--legacy-dir", f.installDir, "--mode", "auto", "--domain", "relay.example.com",
+  ]);
+  assert.ok(!existsSync(f.installDir));
+});
+
+test("端口冲突解决：IPv4 用户遇已有 Caddy 选 a 时可即时补填接入域名", (t) => {
+  const f = fixture(t, { tty: "\n", portTty: "a\nrelay.example.com\n" });
+  const helper = f.helper();
+  f.mock("docker", String.raw`
+case "$*" in
+  ${localDockerContext}
+  '${dockerPortList}')
+    printf '${conflictContainer}|web-caddy|caddy:2|0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\n' ;;
+  *) exit 0 ;;
+esac`);
+  const result = f.run([], { TEST_BUSY_PORTS: "443 80" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /请输入接入域名/);
+  assert.deepEqual(readFileSync(f.helperArgs, "utf8").trimEnd().split("\n"), [
+    helper, "--legacy-dir", f.installDir, "--mode", "auto", "--domain", "relay.example.com",
+  ]);
+});
+
+test("端口冲突解决：选 s 确认停止占用 80/443 的冲突 Docker 容器后直接完成安装", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "s\ny\n" });
+  const stopped = join(f.root, "stopped");
+  f.mock("ss", 'if [ -f "$TEST_STOPPED" ]; then exit 0; fi\ncase "$*" in *:443|*:80) echo "LISTEN 0 4096 0.0.0.0:443 0.0.0.0:* users:((\\"docker-proxy\\",pid=999,fd=4))" ;; esac');
+  f.mock("docker", String.raw`
+case "$*" in
+  ${localDockerContext}
+  '${dockerPortList}')
+    [ -f "$TEST_STOPPED" ] || printf '${conflictContainer}|web-caddy|caddy:2|0.0.0.0:80->80/tcp, 0.0.0.0:442-443->442-443/tcp\n' ;;
+  'stop ${conflictContainer}') printf x > "$TEST_STOPPED"; exit 0 ;;
+  *) exit 0 ;;
+esac`);
+  const result = f.stdinPipe([], { TEST_STOPPED: stopped });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /确认停止以上服务并释放端口/);
+  assert.match(result.output, /冲突服务已停止，所需端口已释放，继续安装/);
+  assert.ok(f.calls().includes(`update --restart=no ${conflictContainer}\n`));
+  assert.ok(f.calls().includes(`stop ${conflictContainer}\n`));
+  assert.match(f.config(), /^RELAY_DOMAIN=relay\.example\.com$/m);
+  assert.match(f.config(), /^RELAY_HTTPS_PORT=443$/m);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+test("端口冲突解决：选 s 拒绝二次确认保留现有容器且零变更", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "s\nn\n0\n" });
+  f.mock("docker", String.raw`
+case "$*" in
+  ${localDockerContext}
+  '${dockerPortList}')
+    printf '${conflictContainer}|web-caddy|caddy:2|0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\n' ;;
+  *) exit 0 ;;
+esac`);
+  const result = f.stdinPipe([], { TEST_BUSY_PORTS: "443 80" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /已取消停止操作，保留现有服务/);
+  assert.doesNotMatch(f.calls(), /stop [a-f0-9]+|update --restart=no/);
+  assertPortCancelled(f, result);
+});
+
+test("端口冲突解决：默认域名走 HTTPS 443 时保留只占 TCP 80 的容器", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "s\ny\n" });
+  const httpContainer = "2".repeat(64);
+  f.mock("ss", 'case "$*" in *:80) echo LISTEN ;; *:443) if [ ! -f "$TEST_STOPPED" ]; then echo LISTEN; fi ;; esac');
+  f.mock("docker", [
+    "case \"$*\" in",
+    "  " + localDockerContext,
+    "  '" + dockerPortList + "')",
+    "    printf '%s|http|example/http|0.0.0.0:80->80/tcp\\n' \"$TEST_HTTP_ID\"",
+    "    if [ ! -f \"$TEST_STOPPED\" ]; then printf '%s|https|example/https|0.0.0.0:443->443/tcp\\n' \"$TEST_HTTPS_ID\"; fi ;;",
+    "  'stop '\"$TEST_HTTPS_ID\") printf x > \"$TEST_STOPPED\" ;;",
+    "  *) exit 0 ;;",
+    "esac",
+  ].join("\n"));
+  const result = f.stdinPipe([], {
+    TEST_STOPPED: join(f.root, "stopped"),
+    TEST_HTTP_ID: httpContainer,
+    TEST_HTTPS_ID: conflictContainer,
+  });
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.config(), /^RELAY_HTTPS_PORT=443$/m);
+  assert.ok(f.calls().includes("stop " + conflictContainer + "\n"));
+  assert.ok(!f.calls().includes("stop " + httpContainer + "\n"));
+  assert.ok(!f.calls().includes("update --restart=no " + httpContainer + "\n"));
+});
+
+test("端口冲突解决：UDP 容器和远程 Docker 容器均不能作为本机 TCP 停止目标", (t) => {
+  for (const [transport, endpoint] of [["udp", "unix:///var/run/docker.sock"], ["tcp", "ssh://example.com"]] as const) {
+    const f = fixture(t, { tty: "relay.example.com\n", portTty: "s\ny\n0\n" });
+    f.mock("docker", [
+      "case \"$*\" in",
+      "  'context inspect --format {{.Endpoints.docker.Host}}') printf '%s\\n' \"$TEST_DOCKER_ENDPOINT\" ;;",
+      `  '${dockerPortList}')`,
+      "    printf '%s|other|example/other|0.0.0.0:443->8443/%s\\n' \"$TEST_CONTAINER_ID\" \"$TEST_TRANSPORT\" ;;",
+      "  *) exit 0 ;;",
+      "esac",
+    ].join("\n"));
+    const result = f.stdinPipe([], { TEST_BUSY_PORTS: "443", TEST_CONTAINER_ID: conflictContainer, TEST_TRANSPORT: transport, TEST_DOCKER_ENDPOINT: endpoint });
+    assert.equal(result.status, 0, result.output);
+    assert.doesNotMatch(result.output, /Docker 容器 other|确认停止以上服务/);
+    assert.doesNotMatch(f.calls(), /^(update|stop) /m);
+    assertPortCancelled(f, result);
+  }
+});
+
+test("端口冲突解决：检测到宿主机 caddy 进程占 443，显示占用详情并提供自动接入", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "a\n" });
+  const helper = f.helper();
+  f.mock("ss", 'case "$*" in *:443|*:80) echo \'LISTEN 0 4096 *:443 *:* users:(("caddy",pid=4321,fd=7))\' ;; esac');
+  const result = f.run([]);
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /TCP 443：.*caddy/);
+  assert.match(result.output, /a 自动接入已有 Caddy/);
+  assert.deepEqual(readFileSync(f.helperArgs, "utf8").trimEnd().split("\n"), [
+    helper, "--legacy-dir", f.installDir, "--mode", "auto", "--domain", "relay.example.com",
+  ]);
+});
+
+test("端口冲突解决：确认后端口换了占用方时不停止任何容器", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "s\ny\n0\n" });
+  f.mock("docker", [
+    "case \"$*\" in",
+    "  " + localDockerContext,
+    "  '" + dockerPortList + "')",
+    "    [ \"$DOCKER_HOST\" = unix:///var/run/docker.sock ] || exit 91",
+    "    if [ -f \"$TEST_LISTED\" ]; then",
+    "      printf '%s|replacement|example/other|0.0.0.0:443->8443/tcp\\n' \"$TEST_NEW_ID\"",
+    "    else",
+    "      printf '%s|original|example/other|0.0.0.0:443->8443/tcp\\n' \"$TEST_ORIGINAL_ID\"",
+    "      printf x > \"$TEST_LISTED\"",
+    "    fi ;;",
+    "  *) exit 0 ;;",
+    "esac",
+  ].join("\n"));
+  const result = f.stdinPipe([], {
+    TEST_BUSY_PORTS: "443",
+    TEST_LISTED: join(f.root, "listed"),
+    TEST_ORIGINAL_ID: conflictContainer,
+    TEST_NEW_ID: "2".repeat(64),
+  });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /确认期间端口占用方已变化，未停止服务/);
+  assert.match(result.output, /Docker 容器 replacement/);
+  assert.doesNotMatch(f.calls(), /^(update|stop) /m);
+  assertPortCancelled(f, result);
+});
+
+test("端口冲突解决：非交互模式仍 fail closed，只输出占用详情不停止任何服务", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "s\ny\n" });
+  f.mock("docker", String.raw`
+case "$*" in
+  ${localDockerContext}
+  '${dockerPortList}')
+    printf '${conflictContainer}|web-caddy|caddy:2|0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\n' ;;
+  *) exit 0 ;;
+esac`);
+  const result = f.stdinPipe(["--domain", "relay.example.com"], { TEST_BUSY_PORTS: "443 80" });
+  assert.notEqual(result.status, 0, result.output);
+  assert.match(result.output, /Docker 容器 web-caddy（镜像 caddy:2）/);
+  assert.match(result.output, /端口 443 已被占用/);
+  assert.doesNotMatch(f.calls(), /stop [a-f0-9]+|systemctl/);
+  assertPortCancelled(f, result);
+});

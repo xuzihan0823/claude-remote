@@ -105,6 +105,19 @@ def capture_diagnostic(phase):
         snapshot['childrenError'] = error.errno
     diagnostics.append(snapshot)
 deadline = time.monotonic() + 8
+
+def wait_for_terminal_read():
+    # Bash prints the prompt before it enters read. Send SIGINT once the shell
+    # starts reading the control TTY, so the test exercises cancellation of read.
+    if not sys.platform.startswith('linux') or output.rstrip().endswith(b'HELPER_CONFIRM [y/N]:'):
+        return
+    ready_deadline = min(deadline, time.monotonic() + 0.5)
+    while time.monotonic() < ready_deadline and proc.poll() is None:
+        state = process_state(proc.pid)
+        if state.get('syscall', {}).get('readFd') == 3 or 'syscallError' in state:
+            return
+        time.sleep(0.005)
+
 try:
     while True:
         if time.monotonic() > deadline:
@@ -121,12 +134,17 @@ try:
             if not chunk:
                 break
             output += chunk
-            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode()) + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
+            prompts = (output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode())
+                       + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode())
+                       + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
+                       + output.count('确认停止以上服务'.encode()) + output.count('请输入接入域名'.encode())
+                       + output.count('是否现在安装并启动 Docker'.encode()))
             if prompts > sent and sent < len(answers):
                 if answers[sent] == '<SIGTERM>':
                     os.killpg(proc.pid, signal.SIGTERM)
                 else:
                     if chr(3) in answers[sent]:
+                        wait_for_terminal_read()
                         capture_diagnostic('before-ctrl-c')
                     os.write(master, answers[sent].encode())
                 sent += 1
@@ -266,6 +284,7 @@ case "$*" in
     printf '%s\n' "@@{TEST_SERVICES-relay
 caddy}" ;;
   'compose ps -q caddy') [ "@@{TEST_RUNNING:-0}" = 1 ] && echo fixture-container; exit 0 ;;
+  'context inspect --format {{.Endpoints.docker.Host}}') printf '%s\n' 'unix:///var/run/docker.sock' ;;
   'compose port caddy 443') [ "@@{TEST_RUNNING:-0}" = 1 ] && echo "0.0.0.0:@@{TEST_OLD_PORT:-443}"; exit 0 ;;
   'compose port caddy 80') [ "@@{TEST_OLD_HTTP:-0}" = 1 ] && echo '0.0.0.0:80'; exit 0 ;;
   'compose pull') [ "@@{TEST_PULL_FAIL:-0}" = 0 ] ;;

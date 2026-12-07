@@ -24,6 +24,9 @@ test("回车使用已展示的探测 IPv4，手填地址可规范化 HTTPS URL",
   const ip = fixture(t, { tty: "\n" });
   const first = ip.stdinPipe();
   assert.equal(first.status, 0, first.output);
+  assert.match(first.output, /域名示例：relay\.example\.com/);
+  assert.match(first.output, /A 记录指向 203\.0\.113\.10/);
+  assert.match(first.output, /IPv4 示例：203\.0\.113\.10/);
   assert.match(first.output, /访问地址 \[203\.0\.113\.10\]/);
   assert.match(ip.config(), /^RELAY_DOMAIN=203\.0\.113\.10$/m);
   assert.match(ip.config(), /^RELAY_TLS_MODE=ip$/m);
@@ -39,6 +42,8 @@ test("探测失败仍可交互填写地址，非法输入重试后允许手动�
   const result = f.stdinPipe([], { TEST_IP_FAIL: "1" });
   assert.equal(result.status, 0, result.output);
   assert.match(result.output, /探测失败/);
+  assert.match(result.output, /域名示例：relay\.example\.com/);
+  assert.match(result.output, /IPv4 示例：203\.0\.113\.10/);
   assert.equal(result.output.match(/请输入合法域名或 IPv4/g)?.length, 2);
   assert.match(f.config(), /^RELAY_DOMAIN=203\.0\.113\.20$/m);
   assert.match(result.output, /PIPE_SCRIPT_FINISHED/);

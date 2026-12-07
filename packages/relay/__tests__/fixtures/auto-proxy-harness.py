@@ -37,6 +37,17 @@ if options.get("root_text") is not None:
     root_text = options["root_text"]
 root_file.write_text(root_text)
 root_file.chmod(0o600)
+host_etc = root / "host-etc-caddy"
+host_etc.mkdir(mode=0o755)
+host_caddyfile = host_etc / "Caddyfile"
+host_caddy_text = options.get("host_caddy_text", "app.example.com {\n    reverse_proxy 127.0.0.1:3000\n}\n")
+host_caddyfile.write_text(host_caddy_text)
+host_caddyfile.chmod(0o644)
+if options.get("restricted_group"):
+    group = 12345 if os.geteuid() == 0 else next(group for group in os.getgroups() if group != os.getegid())
+    os.chown(host_caddyfile, -1, group)
+    host_caddyfile.chmod(0o640)
+original_host_caddy_group = host_caddyfile.stat().st_gid
 business_file = sites / "business.caddy"
 business_text = options.get("business", "handle / {\n reverse_proxy app:8080\n}\nhandle /app* {\n reverse_proxy app:8080\n}\nhandle_path /files* {\n reverse_proxy files:8080\n}\n")
 business_file.write_text(business_text)
@@ -93,6 +104,18 @@ class FakeRunner(module.Runner):
             self.caddy["Config"]["Env"] = []
         if options.get("bad_ports"):
             self.caddy["NetworkSettings"]["Ports"]["443/tcp"][1]["HostPort"] = "8443"
+        if options.get("external_docker_caddy"):
+            self.caddy["Name"] = "/web-caddy"
+            self.caddy["Config"]["Labels"] = {"com.docker.compose.service": "caddy", "com.docker.compose.project.working_dir": "/srv/web"}
+            self.caddy["Config"]["Image"] = "caddy:2"
+            self.caddy["Config"]["Env"] = []
+            if options.get("dir_mount"):
+                self.caddy["Mounts"] = [{"Type": "bind", "Source": str(legacy), "Destination": "/etc/caddy"}]
+            else:
+                self.caddy["Mounts"] = [{"Type": "bind", "Source": str(root_file), "Destination": module.CADDYFILE}]
+            if options.get("host_net"):
+                self.caddy["HostConfig"] = {"NetworkMode": "host"}
+                self.caddy["NetworkSettings"] = {"Networks": {"host": {"NetworkID": "h" * 64}}, "Ports": {}}
         self.networks = {NETWORK_ID: network()}
         if options.get("ambiguous_network"):
             self.caddy["NetworkSettings"]["Networks"]["other"] = {"NetworkID": SECOND_NETWORK_ID}
@@ -167,8 +190,25 @@ class FakeRunner(module.Runner):
             return json.dumps({"ok": True, "version": "0.1.1"})
         if argv[:3] == ["docker", "context", "inspect"]:
             return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///var/run/docker.sock"}}}])
+        if argv[:2] == ["systemctl", "is-active"]:
+            if options.get("host_caddy_active"):
+                return "active\n"
+            raise module.Failure("inactive")
+        if argv[:2] == ["systemctl", "reload"]:
+            self.fail("reload")
+            return ""
+        if argv[0] == "/fake/caddy":
+            verb = argv[1]
+            if verb == "adapt":
+                existing_hosts = options.get("host_adapted_hosts", ["app.example.com"])
+                routes = [{"match": [{"host": [h]}], "handle": []} for h in existing_hosts]
+                return json.dumps({"apps": {"http": {"servers": {"srv0": {"listen": [":443"], "routes": routes}}}}})
+            self.fail(verb)
+            return ""
         if argv[:2] == ["docker", "ps"]:
-            return "" if options.get("no_candidate") else CADDY_ID + ("\n" + "a" * 64 if options.get("multiple_candidates") else "")
+            if options.get("no_candidate") or options.get("host_caddy_active"):
+                return ""
+            return CADDY_ID + ("\n" + "a" * 64 if options.get("multiple_candidates") else "")
         if argv[:3] == ["docker", "container", "ls"]:
             return self.backend["Id"] if self.backend else ""
         if argv[:3] == ["docker", "container", "inspect"]:
@@ -187,6 +227,10 @@ class FakeRunner(module.Runner):
         if argv[:2] == ["docker", "exec"]:
             verb = argv[4]
             if verb == "adapt":
+                if options.get("external_docker_caddy"):
+                    existing_hosts = options.get("docker_adapted_hosts", ["app.example.com"])
+                    routes = [{"match": [{"host": [h]}], "handle": []} for h in existing_hosts]
+                    return json.dumps({"apps": {"http": {"servers": {"srv0": {"listen": [":443"], "routes": routes}}}}})
                 routes = [{"match": [{"host": ["example.com"]}], "handle": []}]
                 if options.get("adapted_conflict"):
                     routes[0]["handle"] = [{"match": [{"path": ["/agent*"]}]}]
@@ -218,13 +262,17 @@ class FakeRunner(module.Runner):
         if argv[:2] == ["docker", "create"]:
             secret = dict(line.split("=", 1) for line in (backend_dir / "relay.env").read_text().splitlines())["RELAY_SECRET"]
             labels = {}
+            has_network = False
             for index, word in enumerate(argv):
                 if word == "--label":
                     key, value = argv[index + 1].split("=", 1)
                     labels[key] = value
-            self.backend = container_backend(secret, labels)
+                if word == "--network":
+                    has_network = True
+            self.backend = container_backend(secret, labels, connected=has_network)
             self.backend["State"]["Running"] = False
-            self.networks[NETWORK_ID]["Containers"][BACKEND_ID] = {"Name": module.BACKEND}
+            if has_network:
+                self.networks[NETWORK_ID]["Containers"][BACKEND_ID] = {"Name": module.BACKEND}
             self.fail("create")
             return BACKEND_ID
         if argv[:2] == ["docker", "start"]:
@@ -284,12 +332,16 @@ class Terminal:
 runner = FakeRunner()
 terminal = Terminal(runner)
 output = io.StringIO()
-original_sources = {str(path.relative_to(root)): path.read_text() for path in [root_file, business_file]}
+original_sources = {str(path.relative_to(root)): path.read_text() for path in [root_file, business_file, host_caddyfile]}
 
 
 def create_engine():
     return module.AutoProxy(legacy, runner=runner, backend_dir=backend_dir, backup_root=backup_root,
-                            safety_root=root, tty_factory=lambda: terminal, output=output, health_timeout=0)
+                            safety_root=root, tty_factory=lambda: terminal, output=output, health_timeout=0,
+                            mode=options.get("mode", "legacy"),
+                            requested_domain=options.get("requested_domain"),
+                            host_caddyfile=host_caddyfile,
+                            caddy_bin="/fake/caddy" if options.get("host_caddy_active") else None)
 
 
 status = create_engine().execute()
@@ -357,6 +409,7 @@ for path in root.rglob("*"):
 
 print(json.dumps({"statuses": statuses, "output": output.getvalue(), "terminal": terminal.output,
                   "calls": calls, "files": files, "permissions": permissions, "original_sources": original_sources,
+                  "hostCaddyGroup": host_caddyfile.stat().st_gid, "originalHostCaddyGroup": original_host_caddy_group,
                   "backendExists": runner.backend is not None,
                   "backendId": runner.backend["Id"] if runner.backend else None,
                   "backendNetworks": list(runner.backend["NetworkSettings"]["Networks"]) if runner.backend else [],
