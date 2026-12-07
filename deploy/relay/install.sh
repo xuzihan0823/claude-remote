@@ -47,6 +47,27 @@ trap 'cleanup_auto_proxy; exec 3<&-' EXIT
 trap 'cleanup_auto_proxy; exec 3<&-; warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
 trap 'cleanup_auto_proxy; exec 3<&-; if [ "$auto_proxy_running" -eq 1 ]; then warn "自动接入已中断，请检查上方回滚结果与备份路径。"; else warn "安装已终止；修正当前阶段的问题后可重新执行。"; fi; exit 143' TERM
 
+# 显式代理或绕过规则（包括空值）都由调用者决定，不自动换路由。
+can_retry_helper_via_local_proxy() {
+  local name config_file
+  for name in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY; do
+    if declare -p "$name" >/dev/null 2>&1; then
+      return 1
+    fi
+  done
+  # curl 默认配置也可能指定代理或 CA；保留配置且不读取、打印其内容。
+  for name in CURL_HOME XDG_CONFIG_HOME HOME; do
+    if declare -p "$name" >/dev/null 2>&1 && [ -n "${!name}" ]; then
+      case "$name" in
+        XDG_CONFIG_HOME) config_file="${!name}/curlrc" ;;
+        *) config_file="${!name}/.curlrc" ;;
+      esac
+      [ ! -e "$config_file" ] && [ ! -L "$config_file" ] || return 1
+    fi
+  done
+  return 0
+}
+
 run_auto_proxy() {
   local helper="" local_dir="" status
   local -a helper_command
@@ -73,7 +94,23 @@ run_auto_proxy() {
       auto_proxy_tmp=""
       return 2
     fi
-    if ! curl -fsSL "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- || [ ! -s "$auto_proxy_tmp" ]; then
+    log "正在下载自动接入工具（连接上限 5 秒，每次下载上限 20 秒；最多尝试 2 次）"
+    status=0
+    # 不输出 curl 的原始错误，避免代理地址或凭据进入安装日志。
+    curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- 2>/dev/null || status=$?
+    case "$status" in
+      5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)
+        if can_retry_helper_via_local_proxy && valid_auto_proxy_tmp "$auto_proxy_tmp"; then
+          # 再次核验归属与非软链后丢弃首请求的部分内容，不执行残缺 helper。
+          if : > "$auto_proxy_tmp"; then
+            warn "下载遇到网络错误（curl ${status}）；仅本次下载通过 http://127.0.0.1:7890 重试（上限 20 秒）"
+            status=0
+            curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 --proxy http://127.0.0.1:7890 "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- 2>/dev/null || status=$?
+          fi
+        fi
+        ;;
+    esac
+    if [ "$status" -ne 0 ] || ! valid_auto_proxy_tmp "$auto_proxy_tmp" || [ ! -s "$auto_proxy_tmp" ]; then
       cleanup_auto_proxy
       warn "下载自动接入工具失败；可选择 2 查看手动步骤"
       return 2
