@@ -28,6 +28,25 @@ export interface PushProof {
   signature: string;
 }
 
+export const CLOCK_SKEW_MS = 60_000;
+
+export type LiveActivityPushEvent = { sessionId: string; startedAt: number; locale: string } & (
+  | { event: "update"; state: "waiting_approval" | "waiting_question"; interactionId: string;
+    expiresAt: number; countdownFrom: number; pendingCount: number }
+  | { event: "update"; state: "running"; staleAt: number }
+  | { event: "end"; state: "done" | "error"; detail: "" | "ended" | "aborted" | "approval_expired";
+    endedAt: number; dismissAfterSeconds: number }
+);
+
+export interface LiveActivityPushProof {
+  credential: string;
+  activityToken: string;
+  event: LiveActivityPushEvent;
+  timestamp: number;
+  nonce: string;
+  signature: string;
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -43,6 +62,14 @@ export function isUuid(value: unknown): value is string {
 
 export function isApnsToken(value: unknown): value is string {
   return typeof value === "string" && /^(?:[a-f0-9]{2}){16,128}$/.test(value);
+}
+
+export function isLiveActivityToken(value: unknown): value is string {
+  return typeof value === "string" && /^(?:[a-f0-9]{2}){16,256}$/.test(value);
+}
+
+export function isLiveActivityLocale(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z]{2}(?:-[A-Za-z]{4})?$/.test(value);
 }
 
 function readDevice(value: Record<string, unknown>): PushDevice | undefined {
@@ -113,6 +140,52 @@ export function pushSigningInput({ credential, timestamp, nonce, event }: Omit<P
   return JSON.stringify([
     "claude-remote/push/v1", credential, timestamp, nonce, event.kind, event.sessionId, event.locale,
     "interactionId" in event ? event.interactionId : null, "expiresAt" in event ? event.expiresAt : null,
+  ]);
+}
+
+function isNonnegativeInteger(value: unknown, maximum = Number.MAX_SAFE_INTEGER): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= maximum;
+}
+
+export function parseLiveActivityPushEvent(value: unknown): LiveActivityPushEvent | undefined {
+  if (!isRecord(value)) return;
+  const { event, state, sessionId, startedAt, locale = "zh" } = value;
+  if (!isUuid(sessionId) || !isNonnegativeInteger(startedAt) || !isLiveActivityLocale(locale)) return;
+  const count = Object.keys(value).length - (Object.hasOwn(value, "locale") ? 1 : 0);
+  const common = { sessionId, startedAt, locale };
+  if (event === "update" && (state === "waiting_approval" || state === "waiting_question")) {
+    const { interactionId, expiresAt, countdownFrom, pendingCount } = value;
+    if (count === 8 && isOpaqueKey(interactionId) && isTimestamp(expiresAt) &&
+        isNonnegativeInteger(countdownFrom) && isNonnegativeInteger(pendingCount, 99)) {
+      return { ...common, event, state, interactionId, expiresAt, countdownFrom, pendingCount };
+    }
+  } else if (event === "update" && state === "running" && count === 5 && isTimestamp(value.staleAt)) {
+    return { ...common, event, state, staleAt: value.staleAt };
+  } else if (event === "end" && (state === "done" || state === "error")) {
+    const { detail, endedAt, dismissAfterSeconds } = value;
+    if (count === 7 && (detail === "" || detail === "ended" || detail === "aborted" || detail === "approval_expired") &&
+        isNonnegativeInteger(endedAt) && isNonnegativeInteger(dismissAfterSeconds, 60)) {
+      return { ...common, event, state, detail, endedAt, dismissAfterSeconds };
+    }
+  }
+}
+
+export function parseLiveActivityPushProof(value: unknown): LiveActivityPushProof | undefined {
+  if (!isRecord(value) || Object.keys(value).length !== 6) return;
+  const { credential, activityToken, timestamp, nonce, signature } = value;
+  const event = parseLiveActivityPushEvent(value.event);
+  if (event && isCredential(credential) && isLiveActivityToken(activityToken) && isTimestamp(timestamp) &&
+      isOpaqueKey(nonce) && isOpaqueKey(signature, 64)) {
+    return { credential, activityToken, event, timestamp, nonce, signature };
+  }
+}
+
+export function liveActivitySigningInput({ credential, activityToken, timestamp, nonce, event }: Omit<LiveActivityPushProof, "signature">): string {
+  const fields = "interactionId" in event ? [event.interactionId, event.expiresAt, event.countdownFrom, event.pendingCount]
+    : event.event === "end" ? [event.detail, event.endedAt, event.dismissAfterSeconds] : [event.staleAt];
+  return JSON.stringify([
+    "claude-remote/live-activity/v1", credential, activityToken, timestamp, nonce,
+    event.event, event.state, event.sessionId, event.startedAt, event.locale, ...fields,
   ]);
 }
 

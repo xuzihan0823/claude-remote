@@ -3,7 +3,7 @@ import type { KeyObject } from "node:crypto";
 import { connect, constants } from "node:http2";
 import type { ClientHttp2Session, OutgoingHttpHeaders } from "node:http2";
 import { isRecord, pushUrl } from "./protocol.ts";
-import type { PushDevice, PushEnvironment, PushEvent } from "./protocol.ts";
+import type { LiveActivityPushEvent, PushDevice, PushEnvironment, PushEvent } from "./protocol.ts";
 
 const APNS_ORIGINS: Record<PushEnvironment, string> = {
   sandbox: "https://api.sandbox.push.apple.com",
@@ -26,7 +26,7 @@ export interface ApnsConfig {
 }
 
 export interface ApnsMessage {
-  type: "background" | "alert";
+  type: "background" | "alert" | "liveactivity";
   priority: 5 | 10;
   expiration: number;
   collapseId?: string;
@@ -112,7 +112,7 @@ export function createApnsClient(config: ApnsConfig, options: {
         ":method": "POST",
         ":path": `/3/device/${device.token}`,
         authorization: `bearer ${providerToken(key)}`,
-        "apns-topic": config.topic,
+        "apns-topic": message.type === "liveactivity" ? `${config.topic}.push-type.liveactivity` : config.topic,
         "apns-push-type": message.type,
         "apns-priority": message.priority,
         "apns-expiration": message.expiration,
@@ -228,5 +228,30 @@ export function eventMessage(event: PushEvent, now: number): ApnsMessage | undef
       ...(interaction ? { interactionId: event.interactionId } : {}),
       url: pushUrl(event),
     },
+  };
+}
+
+export function liveActivityMessage(event: LiveActivityPushEvent, now: number, timestampMs?: number): ApnsMessage | undefined {
+  const waiting = "interactionId" in event;
+  if (waiting && (event.expiresAt <= now || event.expiresAt > now + MAX_INTERACTION_TTL_MS)) return;
+  const timestamp = Math.floor((timestampMs ?? now) / 1000);
+  const staleAt = waiting ? event.expiresAt : event.event === "update" ? event.staleAt : 0;
+  const contentState = {
+    state: event.state, locale: event.locale, stage: "", title: "", toolName: "", thinking: "", response: "",
+    detail: event.event === "end" ? event.detail : "",
+    deepLink: waiting ? `claude-remote://approval/${event.interactionId}?session=${event.sessionId}`
+      : `claude-remote://session/${event.sessionId}`,
+    startedAt: event.startedAt, endedAt: event.event === "end" ? event.endedAt : 0,
+    expiresAt: waiting ? event.expiresAt : 0, countdownFrom: waiting ? event.countdownFrom : 0,
+    pendingCount: waiting ? event.pendingCount : 0, staleAt,
+  };
+  return {
+    type: "liveactivity", priority: waiting ? 10 : 5,
+    expiration: Math.floor((waiting ? event.expiresAt : now + 10 * 60_000) / 1000),
+    payload: { aps: {
+      timestamp, event: event.event, "content-state": contentState,
+      ...(event.event === "end" ? { "dismissal-date": timestamp + event.dismissAfterSeconds }
+        : { "stale-date": Math.floor(staleAt / 1000) }),
+    } },
   };
 }

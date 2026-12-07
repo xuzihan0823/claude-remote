@@ -37,6 +37,7 @@ import {
   type AgentDefinition,
 } from "@claude-remote/agent-bridge";
 import { isKnownModel, type ModelCatalog } from "../model-config.js";
+import { isUuid as isTranscriptSessionId } from "../session-files.js";
 import {
   assertNoGlobalRoleConflict, canonicalRoleCwd, globalModelOverridesRoles, observeRoles, parseCliVersion,
   parseRoleOverrides, projectRoles, rebuildRoleModels, scanSubagentRoles, SubagentRoleError,
@@ -107,6 +108,7 @@ export interface StartTurnOptions {
 
 export interface TurnHandle {
   runId: string;
+  startedAt: number;
   /** 单消费者事件流：started → worker* → done|error 后结束。 */
   events: AsyncIterable<RunEvent>;
   /** 永不 reject；不 await 也安全。 */
@@ -196,6 +198,7 @@ interface RunQuery {
 
 interface ActiveRun {
   runId: string;
+  startedAt: number;
   cwd: string;
   query: RunQuery;
   tasks: RunTasks;
@@ -371,6 +374,7 @@ export class TurnRunner {
       if (this.#compactions.size >= MAX_RECEIPTS) throw new RunRequestError("queue_full");
     }
     const runId = randomUUID();
+    const startedAt = Date.now();
     const currentInputId = options.compact?.clientMessageId ?? options.clientMessageId;
     this.#gate.beginRun(sessionId);
     const controller = new AbortController();
@@ -388,7 +392,7 @@ export class TurnRunner {
       forceStop = () => resolve(FORCE_STOPPED);
     });
     const queue = new EventQueue<RunEvent>();
-    const run: ActiveRun = { sessionId, runId, cwd, query, options: runOptions, queue, initialInputId: currentInputId, currentInputId, pending: [], replays: [],
+    const run: ActiveRun = { sessionId, runId, startedAt, cwd, query, options: runOptions, queue, initialInputId: currentInputId, currentInputId, pending: [], replays: [],
       controller, aborted: false, forceStop, forceTimer: undefined,
       requestedPermissionMode: permissionMode ?? "default", diagnostics: [], taskStops: new Map(),
       tasks: new RunTasks(runId, (task) => queue.push({ type: "task", sessionId, runId, task })) };
@@ -401,7 +405,7 @@ export class TurnRunner {
       this.#setCompaction(run, { runId, clientMessageId: options.compact.clientMessageId, state: "compacting" });
     }
     const completion = this.#consume(run, forceStopped, options.compact ? text : undefined);
-    return { runId, events: queue, completion };
+    return { runId, startedAt, events: queue, completion };
   }
 
   #openRunQuery(
@@ -492,6 +496,18 @@ export class TurnRunner {
   /** Return the active daemon run for a session, if any. */
   activeRunId(sessionId: string): string | undefined {
     return this.#sessionRuns.get(sessionRunKey(sessionId));
+  }
+
+  activeRunForLiveActivity(sessionId?: string): { sessionId: string; startedAt: number } | undefined {
+    if (sessionId !== undefined) {
+      const run = this.#findRun(sessionId);
+      if (run) return { sessionId: run.sessionId, startedAt: run.startedAt };
+      return;
+    }
+    // Map order is launch order. A later launch wins without relying on streaming traffic or wall-clock ties.
+    let latest: ActiveRun | undefined;
+    for (const run of this.#runs.values()) if (isTranscriptSessionId(run.sessionId)) latest = run;
+    if (latest) return { sessionId: latest.sessionId, startedAt: latest.startedAt };
   }
 
   activeState(sessionId: string): { activeRunId: string; requestedPermissionMode: string; effectivePermissionMode?: string } | undefined {

@@ -13,6 +13,12 @@ APNs 是 Apple 把通知送到 iPhone 锁屏的服务。推送是提示，不是
 
 MCP 用户交互（`onElicitation`）通过当前会话的 WebSocket 订阅交付，无可用订阅时取消。
 
+## 灵动岛远程更新（ActivityKit）
+
+支持 ActivityKit 推送的 iOS 客户端可经直连或自建 Relay，使用 Bearer 鉴权的 `POST /api/push/live-activity` 登记 `{ deviceId, activityId, token, environment, locale? }`。`locale` 默认 `zh`。Daemon 在内存中为每个安装保留一个活动，最多 32 个，登记有效期为 9 小时。`DELETE /api/push/live-activity?deviceId=<INSTALLATION_UUID>&activityId=<ACTIVITY_ID>` 仅注销匹配的活动，省略 `activityId` 时注销该安装的活动。注销普通设备也会清除对应活动。
+
+Daemon 在审批或提问创建、决议以及运行结束时更新已登记的灵动岛。活动 token 和设备推送凭证的登记顺序可以互换，条件满足时会补发当前待决状态。发送需要同一安装且 APNs 环境一致的有效设备推送凭证。Daemon 使用独立签名域请求 `POST /v1/live-activity`，网关从 App Bundle ID 派生 `<BUNDLE_ID>.push-type.liveactivity`。载荷只含状态、时序、语言、会话及交互标识和固定深链。Apple 确认活动 token 失效时，Daemon 只注销对应活动。
+
 ## 发布者部署清单
 
 1. 在 Apple Developer 为 iOS App 的显式 App ID 启用 **Push Notifications** 和 **Time Sensitive Notifications**，更新并重新签名开发和分发描述文件。记下 Team ID、Key ID 和 App 的 Bundle ID（APNs 的 `topic`）。在 Keys 创建启用 APNs 的 Sandbox `.p8`，下载后只存网关机器的受限目录；先联调 Sandbox，发 TestFlight 前再配 Production。按 [Apple 文档](https://developer.apple.com/documentation/usernotifications/establishing-a-token-based-connection-to-apns)，新 Team/Topic Key 区分环境；只有已有且获准两环境的旧 Team Key 可用同一把。能限制到当前 App 的 topic 就限制到当前 App。

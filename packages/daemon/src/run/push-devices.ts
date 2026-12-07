@@ -2,8 +2,8 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, si
 import { link, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import {
-  isRecord, parsePushDevice, parseRegistrationCredential, pushSigningInput,
-  type PushDevice, type PushEvent, type PushProof,
+  isRecord, liveActivitySigningInput, parsePushDevice, parseRegistrationCredential, pushSigningInput,
+  type LiveActivityPushEvent, type LiveActivityPushProof, type PushDevice, type PushEvent, type PushProof,
 } from "@claude-remote/push-gateway/protocol";
 
 const MAX_DEVICES = 32;
@@ -98,6 +98,12 @@ export class PushDevices {
   proof(device: Registration, event: PushEvent, timestamp: number): PushProof {
     const unsigned = { credential: device.credential, event, timestamp, nonce: randomBytes(18).toString("base64url") };
     const signature = sign(null, Buffer.from(pushSigningInput(unsigned)), this.#privateKey).toString("base64url");
+    return { ...unsigned, signature };
+  }
+
+  liveActivityProof(device: Registration, activityToken: string, event: LiveActivityPushEvent, timestamp: number): LiveActivityPushProof {
+    const unsigned = { credential: device.credential, activityToken, event, timestamp, nonce: randomBytes(18).toString("base64url") };
+    const signature = sign(null, Buffer.from(liveActivitySigningInput(unsigned)), this.#privateKey).toString("base64url");
     return { ...unsigned, signature };
   }
 

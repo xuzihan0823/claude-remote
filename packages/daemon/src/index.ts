@@ -20,7 +20,7 @@ import { probeClaudeCliVersion } from "./cli-version.js";
 import { ConfigError, loadConfig, loadRelaySettings, relayBase, type RelaySettings } from "./config.js";
 import { pairPayload, readTailscaleServeUrl } from "./pair.js";
 import { RelayManager } from "./relay/manager.js";
-import { ApprovalBridge, TurnRunner, createNotifier, type ActivityGate, type ApprovalEvent } from "./run/index.js";
+import { ApprovalBridge, LiveActivityPush, TurnRunner, createNotifier, type ActivityGate } from "./run/index.js";
 import { createApnsNotifier } from "./run/apns-notifier.js";
 import { PushDevices } from "./run/push-devices.js";
 import { DaemonServer } from "./server.js";
@@ -93,7 +93,7 @@ async function main(): Promise<void> {
   let server: DaemonServer;
   const approvals = new ApprovalBridge({
     manager,
-    onEvent: (event: ApprovalEvent) => server.handleApprovalEvent(event),
+    onEvent: (event, timing) => server.handleApprovalEvent(event, timing),
   });
   const runner = new TurnRunner({
     gate,
@@ -112,6 +112,7 @@ async function main(): Promise<void> {
     ...(config.notifyLocale === undefined ? {} : { locale: config.notifyLocale }),
     ...(pushDevices && config.pushGatewayUrl ? { apns: createApnsNotifier(pushDevices, config.pushGatewayUrl) } : {}),
   });
+  const liveActivityPush = pushDevices && config.pushGatewayUrl ? new LiveActivityPush(pushDevices, config.pushGatewayUrl) : undefined;
 
   let claudeCliVersion = "unknown";
   probeClaudeCliVersion((version) => {
@@ -128,6 +129,7 @@ async function main(): Promise<void> {
     approvals,
     notifier,
     ...(pushDevices === undefined ? {} : { pushDevices }),
+    ...(liveActivityPush === undefined ? {} : { liveActivityPush }),
     version: pkg.version,
     claudeCliVersion: () => claudeCliVersion,
     isCliAlive: async (sessionId) => (await readLiveCliSessions(cliSessionsDir)).has(sessionId),

@@ -2,15 +2,14 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { isIP } from "node:net";
-import { APNS_CONCURRENCY, challengeMessage, eventMessage } from "./apns.ts";
+import { APNS_CONCURRENCY, challengeMessage, eventMessage, liveActivityMessage } from "./apns.ts";
 import type { ApnsMessage, ApnsResult, ApnsSend } from "./apns.ts";
-import { importHostKey, issueCredential, verifyCredential, verifyProof } from "./auth.ts";
+import { importHostKey, issueCredential, verifyCredential, verifyLiveActivityProof, verifyProof } from "./auth.ts";
 import { ExpiringStore, RateLimiter } from "./limits.ts";
-import { isOpaqueKey, isRecord, parsePushBinding, parsePushProof } from "./protocol.ts";
+import { CLOCK_SKEW_MS, isOpaqueKey, isRecord, parseLiveActivityPushProof, parsePushBinding, parsePushProof } from "./protocol.ts";
 import type { PushBinding, PushDevice } from "./protocol.ts";
 
 const CHALLENGE_TTL_MS = 90_000;
-const CLOCK_SKEW_MS = 60_000;
 const MAX_BODY_BYTES = 4096;
 
 const defaults = {
@@ -102,13 +101,13 @@ export function createGateway(options: {
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const route = req.url;
-    if (req.method !== "POST" || (route !== "/v1/challenges" && route !== "/v1/credentials" && route !== "/v1/push")) {
+    const push = route === "/v1/push" || route === "/v1/live-activity";
+    if (req.method !== "POST" || (!push && route !== "/v1/challenges" && route !== "/v1/credentials")) {
       return respond(req, res, error(404, "not_found"));
     }
     if (active >= limits.requestConcurrency) return respond(req, res, unavailable);
     const source = sourceAddress(req, options.trustProxy === true);
     if (!source) return respond(req, res, invalidRequest);
-    const push = route === "/v1/push";
     const scope = push ? "push" : "register";
     if (!intakeRates.take(now(), [scope, push ? limits.pushIntakeGlobal : limits.preauthGlobal],
       [`${scope}:${source}`, push ? limits.pushIntakeSource : limits.preauthSource])) return respond(req, res, limited);
@@ -119,7 +118,7 @@ export function createGateway(options: {
       if (body.status !== 200) return respond(req, res, body.status === 413 ? error(413, "invalid_request") : invalidRequest);
       if (res.destroyed) return;
       const result = route === "/v1/challenges" ? await challenge(body.value)
-        : route === "/v1/credentials" ? redeem(body.value) : await notify(body.value);
+        : route === "/v1/credentials" ? redeem(body.value) : await notify(body.value, route === "/v1/live-activity");
       respond(req, res, result);
     } catch {
       respond(req, res, unavailable);
@@ -141,7 +140,8 @@ export function createGateway(options: {
     if (result.status === 200) return success({ ok: true });
     if ((result.status === 410 && result.reason === "Unregistered")
         || (result.status === 400 && result.reason === "BadDeviceToken")) {
-      return { status: 410, body: { error: "invalid_device", apnsStatus: result.status, reason: result.reason } };
+      const code = message.type === "liveactivity" ? "invalid_activity" : "invalid_device";
+      return { status: 410, body: { error: code, apnsStatus: result.status, reason: result.reason } };
     }
     return error(502, "push_unavailable");
   }
@@ -179,26 +179,35 @@ export function createGateway(options: {
     return success(issueCredential(options.credentialSecret, pending.binding, time));
   }
 
-  async function notify(body: unknown): Promise<Reply> {
-    const proof = parsePushProof(body);
+  async function notify(body: unknown, liveActivity: boolean): Promise<Reply> {
+    const proof = liveActivity ? parseLiveActivityPushProof(body) : parsePushProof(body);
     if (!proof) return invalidRequest;
     const time = now();
     const lease = verifyCredential(options.credentialSecret, proof.credential, time);
     if (!lease) return error(401, "invalid_credential");
     if (Math.abs(time - proof.timestamp) > CLOCK_SKEW_MS) return unauthorized;
     const key = importHostKey(lease.hostKey);
-    if (!key || !verifyProof(key, proof)) return unauthorized;
-    const message = eventMessage(proof.event, time);
+    if (!key) return unauthorized;
+    let target: PushDevice = lease;
+    let message: ApnsMessage | undefined;
+    if ("activityToken" in proof) {
+      if (!verifyLiveActivityProof(key, proof)) return unauthorized;
+      target = { deviceId: lease.deviceId, token: proof.activityToken, environment: lease.environment };
+      message = liveActivityMessage(proof.event, time, proof.timestamp);
+    } else {
+      if (!verifyProof(key, proof)) return unauthorized;
+      message = eventMessage(proof.event, time);
+    }
     if (!message) return invalidRequest;
     const host = fingerprint(lease.hostKey);
     const replayKey = `${host}:${proof.nonce}`;
     if (replays.get(replayKey, time)) return unauthorized;
     if (sending >= limits.apnsConcurrency) return unavailable;
     if (!pushRates.take(time, ["global", limits.pushGlobal], [`host:${host}`, limits.pushPerHost],
-      ...deviceBuckets("push", lease, limits.pushPerDevice))) return limited;
+      ...deviceBuckets("push", target, limits.pushPerDevice, liveActivity ? "activity" : "token"))) return limited;
     // Keep the nonce even when delivery fails: an ambiguous upstream result might already have sent the push.
     if (!replays.set(replayKey, true, proof.timestamp + CLOCK_SKEW_MS + 1)) return unavailable;
-    return dispatch(lease, message);
+    return dispatch(target, message);
   }
 
   return server;
@@ -208,9 +217,9 @@ function fingerprint(value: string): string {
   return createHash("sha256").update(value).digest("base64url");
 }
 
-function deviceBuckets(scope: string, device: PushDevice, maximum: number): [string, number][] {
+function deviceBuckets(scope: string, device: PushDevice, maximum: number, tokenScope = "token"): [string, number][] {
   return [[`${scope}:id:${fingerprint(device.deviceId.toLowerCase())}`, maximum],
-    [`${scope}:token:${fingerprint(device.token)}`, maximum]];
+    [`${scope}:${tokenScope}:${fingerprint(device.token)}`, maximum]];
 }
 
 function sourceAddress(req: IncomingMessage, trustProxy: boolean): string | undefined {

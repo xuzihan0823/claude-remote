@@ -1,7 +1,7 @@
 import { createHmac, createPublicKey, timingSafeEqual, verify } from "node:crypto";
 import type { KeyObject } from "node:crypto";
-import { isOpaqueKey, parseRegistrationCredential, pushSigningInput } from "./protocol.ts";
-import type { PushBinding, PushLease, PushProof } from "./protocol.ts";
+import { isOpaqueKey, liveActivitySigningInput, parseRegistrationCredential, pushSigningInput } from "./protocol.ts";
+import type { LiveActivityPushProof, PushBinding, PushLease, PushProof } from "./protocol.ts";
 
 const LEASE_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -37,4 +37,8 @@ export function verifyCredential(secret: Buffer, credential: string, now: number
 
 export function verifyProof(key: KeyObject, proof: PushProof): boolean {
   return verify(null, Buffer.from(pushSigningInput(proof)), key, Buffer.from(proof.signature, "base64url"));
+}
+
+export function verifyLiveActivityProof(key: KeyObject, proof: LiveActivityPushProof): boolean {
+  return verify(null, Buffer.from(liveActivitySigningInput(proof)), key, Buffer.from(proof.signature, "base64url"));
 }

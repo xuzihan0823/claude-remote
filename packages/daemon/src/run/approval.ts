@@ -41,6 +41,13 @@ export interface ApprovalCard extends PermissionMetadata {
   questions?: QuestionItem[];
 }
 
+export interface ApprovalTiming {
+  sessionId: string;
+  createdAt: number;
+}
+
+export type PendingActivityInteraction = ApprovalTiming & Pick<ApprovalCard, "interactionId" | "kind" | "expiresAt">;
+
 type ElicitationCard = Elicitation & {
   interactionId: string;
   sessionId: string;
@@ -66,7 +73,7 @@ export type DecideOutcome =
 export interface ApprovalBridgeOptions {
   manager: InteractionManager;
   /** 返回 true 表示已把 elicitation 交付给订阅者。 */
-  onEvent?: (event: ApprovalEvent) => boolean | void;
+  onEvent?: (event: ApprovalEvent, timing?: ApprovalTiming) => boolean | void;
 }
 
 const DECISION_FIELDS = { allow_once: ["applySuggestionIds"], deny: ["message"], answer: ["answers"], elicitation: ["action", "content"] };
@@ -120,7 +127,7 @@ function parseDecision(raw: unknown): Decision {
 
 export class ApprovalBridge implements PermissionBroker, ElicitationBroker {
   readonly #manager: InteractionManager;
-  readonly #pending = new Map<string, { card: ApprovalCard; controller: AbortController; signal: AbortSignal }>();
+  readonly #pending = new Map<string, { card: ApprovalCard; createdAt: number; controller: AbortController; signal: AbortSignal }>();
   readonly #onEvent: ApprovalBridgeOptions["onEvent"];
   readonly #elicitations = new Map<string, { card: ElicitationCard; controller: AbortController; signal: AbortSignal }>();
 
@@ -260,9 +267,19 @@ export class ApprovalBridge implements PermissionBroker, ElicitationBroker {
 
   /** 当前待决审批卡片，按创建先后。 */
   pending(): ApprovalCard[] {
-    const now = Date.now();
-    return [...this.#pending.values()].flatMap(({ card, signal }) =>
-      !signal.aborted && card.expiresAt > now ? [card] : []);
+    return Array.from(this.#pendingApprovals(Date.now()), ({ card }) => card);
+  }
+
+  pendingForLiveActivity(now: number): PendingActivityInteraction[] {
+    return Array.from(this.#pendingApprovals(now), ({ card, createdAt }) => ({
+      sessionId: card.sessionId, interactionId: card.interactionId, kind: card.kind, expiresAt: card.expiresAt, createdAt,
+    }));
+  }
+
+  *#pendingApprovals(now: number) {
+    for (const pending of this.#pending.values()) {
+      if (!pending.signal.aborted && pending.card.expiresAt > now) yield pending;
+    }
   }
 
   async #waitForDecision(record: InteractionRecord<Approval | Question>, signal: AbortSignal): Promise<InteractionDecision> {
@@ -273,7 +290,7 @@ export class ApprovalBridge implements PermissionBroker, ElicitationBroker {
       const waiting = this.#manager.awaitDecision(interactionId, combined);
       if (!combined.aborted) {
         const card = this.#card(record);
-        this.#pending.set(interactionId, { card, controller, signal: combined });
+        this.#pending.set(interactionId, { card, createdAt: record.createdAt, controller, signal: combined });
         this.#emit({ type: "approval", interaction: card });
       }
       const decision = await waiting;
@@ -311,13 +328,15 @@ export class ApprovalBridge implements PermissionBroker, ElicitationBroker {
   }
 
   #emitResolved(interactionId: string, status: ResolvedStatus): void {
-    if (!this.#pending.delete(interactionId)) return;
-    this.#emit({ type: "approval.resolved", interactionId, status });
+    const pending = this.#pending.get(interactionId);
+    if (!pending) return;
+    this.#pending.delete(interactionId);
+    this.#emit({ type: "approval.resolved", interactionId, status }, { sessionId: pending.card.sessionId, createdAt: pending.createdAt });
   }
 
-  #emit(event: ApprovalEvent): void {
+  #emit(event: ApprovalEvent, timing?: ApprovalTiming): void {
     try {
-      this.#onEvent?.(event);
+      this.#onEvent?.(event, timing);
     } catch (error) {
       console.warn("approval event listener failed:", error instanceof Error ? error.message : error);
     }

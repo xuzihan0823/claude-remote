@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import { APNS_CONCURRENCY, challengeMessage, createApnsClient, eventMessage } from "../src/apns.ts";
+import { APNS_CONCURRENCY, challengeMessage, createApnsClient, eventMessage, liveActivityMessage } from "../src/apns.ts";
 import type { ApnsConfig } from "../src/apns.ts";
 import { loadConfig } from "../src/config.ts";
 
@@ -79,6 +79,24 @@ function verifyJwt(bearer: string | undefined, publicKey: KeyObject, kid: string
   assert.equal(bytes.length, 64);
   assert(verify("sha256", Buffer.from(`${header}.${claims}`), { key: publicKey, dsaEncoding: "ieee-p1363" }, bytes));
 }
+
+test("APNs sends a 160-byte Live Activity token to the topic derived from the configured bundle", async t => {
+  const { privateKey } = p256();
+  const apns = await fakeApns(t, { sandbox: { teamId, keyId, privateKey } });
+  const token = "ab".repeat(160);
+  const update = liveActivityMessage({ event: "update", state: "running", sessionId: randomUUID(),
+    startedAt: time, staleAt: time + 90_000, locale: "en" }, time);
+  assert(update);
+  assert.deepEqual(await apns.send({ ...sandbox, token }, update), { status: 200 });
+  assert.deepEqual(await apns.send(sandbox, message), { status: 200 });
+  assert.equal(apns.requests[0]?.headers[":path"], `/3/device/${token}`);
+  assert.equal(apns.requests[0]?.headers["apns-topic"], `${topic}.push-type.liveactivity`);
+  assert.equal(apns.requests[0]?.headers["apns-push-type"], "liveactivity");
+  assert.equal(apns.requests[0]?.headers["apns-priority"], "5");
+  assert.equal(apns.requests[0]?.headers["apns-expiration"], String(update.expiration));
+  assert.deepEqual(apns.requests[0]?.payload, update.payload);
+  assert.equal(apns.requests[1]?.headers["apns-topic"], topic);
+});
 
 test("APNs transport uses fixed origins and one cached ES256 token per key across reused connections", async t => {
   const { privateKey, publicKey } = p256();

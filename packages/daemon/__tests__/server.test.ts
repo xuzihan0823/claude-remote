@@ -3,13 +3,13 @@
 
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, mkdir, appendFile, readFile, writeFile, rm, stat, symlink, truncate, utimes } from "node:fs/promises";
 import { request } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { test, after } from "node:test";
+import { test, after, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { WebSocket } from "ws";
@@ -17,13 +17,16 @@ import { WebSocket } from "ws";
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
 import { createPermissionAdapter, type QueryFactory } from "@claude-remote/agent-bridge";
 import { NONCE_LENGTH, type E2eeReady } from "@claude-remote/relay/e2ee";
+import { parseLiveActivityPushProof, type LiveActivityPushProof } from "@claude-remote/push-gateway/protocol";
 
+import { issueCredential } from "../../push-gateway/src/auth.ts";
 import { ConfigError, loadConfig, resolveAdminSocketPath, type DaemonConfig } from "../src/config.js";
 import { generateE2eeKeyPair } from "../src/e2ee-session.js";
 import { readModelCatalog } from "../src/model-config.js";
 import { pairPayload } from "../src/pair.js";
 import type { SessionOperations } from "../src/session-operations.js";
-import { ApprovalBridge, TurnRunner, type ActivityGate, type ApprovalCard, type Notifier } from "../src/run/index.js";
+import { ApprovalBridge, LiveActivityPush, TurnRunner, type ActivityGate, type ApprovalCard, type Notifier } from "../src/run/index.js";
+import { PushDevices } from "../src/run/push-devices.js";
 import { DaemonServer, type RelayStatus } from "../src/server.js";
 import { resolveSessionFile } from "../src/session-files.js";
 import type { SubagentRoleCatalog } from "../src/subagent-roles.js";
@@ -151,6 +154,7 @@ async function startHarness(
   tailscaleServeUrl?: () => string | undefined,
   sessionOperations?: SessionOperations,
   e2eePrivateKeyB64?: string,
+  liveActivityFetch?: typeof fetch,
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "claude-remote-it-"));
   const settingsPath = join(root, "settings.json");
@@ -192,7 +196,7 @@ async function startHarness(
     endRun: (id) => tracker.endRun(id),
   };
   let server: DaemonServer;
-  const bridge = new ApprovalBridge({ manager, onEvent: (event) => server.handleApprovalEvent(event) });
+  const bridge = new ApprovalBridge({ manager, onEvent: (event, timing) => server.handleApprovalEvent(event, timing) });
   const sdk = fakeSdk();
   const runner = new TurnRunner({
     gate, permissions: bridge, elicitation: bridge, queryFactory: sdk.factory,
@@ -203,6 +207,7 @@ async function startHarness(
     notifications.push({ title, body });
   };
 
+  const pushDevices = liveActivityFetch && await PushDevices.open(join(root, "push-devices.json"));
   server = new DaemonServer({
     config, watcher, tracker, runner, approvals: bridge, notifier,
     version: "0.1.0-test", claudeCliVersion: () => sdk.cliVersion ?? "9.9.9-test",
@@ -213,6 +218,9 @@ async function startHarness(
     ...(reloadRelays === undefined ? {} : { reloadRelays }),
     ...(tailscaleServeUrl === undefined ? {} : { tailscaleServeUrl }),
     ...(sessionOperations === undefined ? {} : { sessionOperations }),
+    ...(pushDevices && liveActivityFetch ? {
+      pushDevices, liveActivityPush: new LiveActivityPush(pushDevices, "https://push.example.com", liveActivityFetch),
+    } : {}),
   });
   await server.listen();
   const { port } = server.address();
@@ -236,6 +244,43 @@ async function startHarness(
 
 function authed(init: RequestInit = {}): RequestInit {
   return { ...init, headers: { ...(init.headers ?? {}), Authorization: `Bearer ${TOKEN}` } };
+}
+
+async function startPushHarness(t: TestContext) {
+  const requests: LiveActivityPushProof[] = [];
+  const h = await startHarness(undefined, {}, undefined, undefined, undefined, undefined, async (_url, init) => {
+    const proof = parseLiveActivityPushProof(JSON.parse(String(init?.body)));
+    assert(proof);
+    requests.push(proof);
+    return Response.json({ ok: true });
+  });
+  t.after(() => h.dispose());
+  const post = (path: string, body: unknown) => fetch(`${h.base}${path}`, authed({
+    method: "POST", body: JSON.stringify(body), headers: { "Content-Type": "application/json" },
+  }));
+  const activityUrl = "/api/push/live-activity";
+  const activity = { deviceId: randomUUID(), activityId: "island", token: "ab".repeat(160), environment: "sandbox" } as const;
+  const device = { deviceId: activity.deviceId, token: "cd".repeat(32), environment: activity.environment } as const;
+  const secret = randomBytes(32);
+  const registerDevice = async (environment: "sandbox" | "production" = device.environment) => {
+    const target = { ...device, environment };
+    const status = await post("/api/push/devices", target);
+    assert.equal(status.status, 200);
+    const { hostKey } = await status.json() as { hostKey: string };
+    const { credential } = issueCredential(secret, { ...target, hostKey }, Date.now());
+    assert.equal((await post("/api/push/devices", { ...target, credential })).status, 200);
+  };
+  const waitForPush = async (index: number) => {
+    for (let attempt = 0; !requests[index] && attempt < 200; attempt++) await delay(5);
+    const proof = requests[index];
+    assert(proof, `expected push ${index}, got ${requests.length}`);
+    return proof;
+  };
+  const requestApproval = (requestId: string) => h.bridge.request({
+    requestId, sessionKey: SESSION_ID, userId: "web", kind: "approval",
+    toolName: "Bash", input: { command: "private command" }, prompt: "private prompt",
+  }, new AbortController().signal);
+  return { ...h, requests, post, activity, activityUrl, registerDevice, waitForPush, requestApproval };
 }
 
 /** 收集 WS 帧；waitFor 轮询等待谓词命中。 */
@@ -314,6 +359,146 @@ class FrameSink {
 
 const harness = await startHarness();
 after(() => harness.dispose());
+
+test("Live Activity POST and DELETE require Bearer auth and validate the registration contract", async t => {
+  const h = await startPushHarness(t);
+  const url = `${h.base}${h.activityUrl}`;
+  const remove = `?deviceId=${h.activity.deviceId}&activityId=${h.activity.activityId}`;
+  assert.equal((await fetch(url, { method: "POST", body: JSON.stringify(h.activity) })).status, 401);
+  assert.equal((await fetch(`${url}${remove}`, { method: "DELETE" })).status, 401);
+  assert.equal((await fetch(`${harness.base}${h.activityUrl}`, authed({ method: "POST", body: JSON.stringify(h.activity) }))).status, 404);
+  const cors = await fetch(url, { method: "OPTIONS" });
+  assert.equal(cors.status, 204);
+  assert.equal(cors.headers.get("access-control-allow-methods"), "POST,DELETE,OPTIONS");
+  const malformed = await fetch(url, authed({ method: "POST", body: "{" }));
+  assert.equal(malformed.status, 400);
+  assert.deepEqual(await malformed.json(), { error: "invalid_live_activity" });
+  for (const body of [{ ...h.activity, deviceId: "bad" }, { ...h.activity, activityId: "" },
+    { ...h.activity, activityId: "x".repeat(129) }, { ...h.activity, token: "Ab".repeat(160) },
+    { ...h.activity, environment: "dev" }, { ...h.activity, locale: "en-US" }, { ...h.activity, topic: "com.example.app" }]) {
+    const res = await h.post(h.activityUrl, body);
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "invalid_live_activity" });
+  }
+  for (const invalid of ["", "?deviceId=invalid", `?deviceId=${h.activity.deviceId}&activityId=`]) {
+    const res = await fetch(`${url}${invalid}`, authed({ method: "DELETE" }));
+    assert.equal(res.status, 400);
+    assert.deepEqual(await res.json(), { error: "invalid_live_activity" });
+  }
+  for (let i = 0; i < 32; i++) {
+    const res = await h.post(h.activityUrl, i === 0 ? h.activity : { ...h.activity, deviceId: randomUUID() });
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { ok: true, registered: true });
+  }
+  const full = await h.post(h.activityUrl, { ...h.activity, deviceId: randomUUID() });
+  assert.equal(full.status, 409);
+  assert.deepEqual(await full.json(), { error: "activity_limit" });
+  const replacement = await h.post(h.activityUrl, { ...h.activity, activityId: "current" });
+  assert.equal(replacement.status, 200);
+  assert.equal((await fetch(`${url}${remove}`, authed({ method: "DELETE" }))).status, 200);
+  assert.equal((await h.post(h.activityUrl, { ...h.activity, deviceId: randomUUID() })).status, 409);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    assert.equal((await fetch(`${url}?deviceId=${h.activity.deviceId}`, authed({ method: "DELETE" }))).status, 200);
+  }
+  assert.equal((await h.post(h.activityUrl, { ...h.activity, deviceId: randomUUID() })).status, 200);
+});
+
+test("Live Activity remote transitions follow approval, running and end without sending stream chunks", async t => {
+  const h = await startPushHarness(t);
+  await h.registerDevice();
+  assert.equal((await h.post(h.activityUrl, { ...h.activity, locale: "zh-Hant" })).status, 200);
+  const started = await h.post(`/api/sessions/${SESSION_ID}/messages`, { text: "private run text" });
+  assert.equal(started.status, 202);
+  await delay(25);
+  assert.equal(h.requests.length, 0);
+  const pending = h.requestApproval("live-activity-waiting");
+  const first = await h.waitForPush(0);
+  assert("interactionId" in first.event);
+  assert.equal(first.event.state, "waiting_approval");
+  assert.equal(first.event.locale, "zh-Hant");
+  assert.equal(first.event.pendingCount, 0);
+  assert.equal(first.event.expiresAt - first.event.countdownFrom, 300_000);
+  assert(first.event.startedAt <= first.event.countdownFrom);
+  assert.doesNotMatch(JSON.stringify(first.event), /Bash|private|toolName|title|prompt/);
+  assert.equal((await h.post(`/api/interactions/${first.event.interactionId}/decision`, { type: "allow_once" })).status, 200);
+  assert.deepEqual(await pending, { type: "allow_once" });
+  const second = await h.waitForPush(1);
+  assert.equal(second.event.state, "running");
+  assert.equal(second.event.startedAt, first.event.startedAt);
+  h.sdk.finish();
+  const third = await h.waitForPush(2);
+  assert(third.event.event === "end");
+  assert.equal(third.event.state, "done");
+  assert.equal(third.event.detail, "");
+  assert.equal(third.event.dismissAfterSeconds, 15);
+  assert.equal(third.event.startedAt, first.event.startedAt);
+  assert(second.timestamp > first.timestamp && third.timestamp > second.timestamp);
+});
+
+test("Live Activity catches up when a pending approval precedes either registration and forgets unregistered devices", async t => {
+  const h = await startPushHarness(t);
+  const first = h.requestApproval("live-activity-token-late");
+  assert.equal((await h.post(h.activityUrl, h.activity)).status, 200);
+  await h.registerDevice("production");
+  assert.equal(h.requests.length, 0);
+  await h.registerDevice();
+  const initial = await h.waitForPush(0);
+  assert("interactionId" in initial.event);
+  assert.equal(initial.event.state, "waiting_approval");
+  assert.equal(initial.event.locale, "zh");
+  const second = h.requestApproval("live-activity-two-approvals");
+  const multiple = await h.waitForPush(1);
+  assert("interactionId" in multiple.event);
+  assert.equal(multiple.event.interactionId, initial.event.interactionId);
+  assert.equal(multiple.event.pendingCount, 1);
+  assert.deepEqual(h.bridge.decide(initial.event.interactionId, { type: "deny" }), { status: "denied" });
+  assert.equal((await first).type, "deny");
+  const next = await h.waitForPush(2);
+  assert("interactionId" in next.event);
+  assert.notEqual(next.event.interactionId, initial.event.interactionId);
+  assert.equal(next.event.pendingCount, 0);
+  const id = h.activity.deviceId;
+  assert.equal((await fetch(`${h.base}/api/push/devices?deviceId=${id}`, authed({ method: "DELETE" }))).status, 200);
+  await h.registerDevice();
+  assert.equal(h.requests.length, 3);
+  assert.equal((await h.post(h.activityUrl, h.activity)).status, 200);
+  const caughtUp = await h.waitForPush(3);
+  assert("interactionId" in caughtUp.event);
+  assert.equal(caughtUp.event.interactionId, next.event.interactionId);
+  assert.deepEqual(h.bridge.decide(next.event.interactionId, { type: "deny" }), { status: "denied" });
+  assert.equal((await second).type, "deny");
+});
+
+test("expired approval stays fail-closed and sends approval_expired when no run or interaction remains", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const h = await startPushHarness(t);
+  await h.registerDevice();
+  assert.equal((await h.post(h.activityUrl, h.activity)).status, 200);
+  const pending = h.requestApproval("live-activity-expires");
+  const waiting = (await h.waitForPush(0)).event;
+  assert("interactionId" in waiting);
+  now = waiting.expiresAt;
+  assert.equal((await h.post(`/api/interactions/${waiting.interactionId}/decision`, { type: "allow_once" })).status, 409);
+  assert.equal((await pending).type, "deny");
+  const terminal = (await h.waitForPush(1)).event;
+  assert(terminal.event === "end");
+  assert.equal(terminal.state, "error");
+  assert.equal(terminal.detail, "approval_expired");
+  assert.equal(terminal.endedAt, waiting.expiresAt);
+});
+
+test("an aborted run ends the Live Activity with the fixed aborted detail", async t => {
+  const h = await startPushHarness(t);
+  await h.registerDevice();
+  assert.equal((await h.post(h.activityUrl, h.activity)).status, 200);
+  assert.equal((await h.post(`/api/sessions/${SESSION_ID}/messages`, { text: "private run text" })).status, 202);
+  assert.equal((await h.post(`/api/sessions/${SESSION_ID}/abort`, {})).status, 200);
+  const { event } = await h.waitForPush(0);
+  assert(event.event === "end");
+  assert.equal(event.state, "error");
+  assert.equal(event.detail, "aborted");
+});
 
 test("WS E2EE: encrypts heartbeats, subscription state, approval, and elicitation", async (t) => {
   const keys = generateE2eeKeyPair();

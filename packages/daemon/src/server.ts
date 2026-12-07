@@ -42,7 +42,11 @@ import { SubagentRoleError } from "./subagent-roles.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
 import type { ContextReport, SideChatExchange } from "./run/p1.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
-import { approvalLink, NotIdleError, sessionLink, RunRequestError, type ApprovalBridge, type ApprovalEvent, type Notifier, type TurnHandle, type TurnRunner } from "./run/index.js";
+import {
+  approvalLink, isLiveActivityId, NotIdleError, parseLiveActivityRegistration, projectLiveActivity, RunRequestError, sessionLink,
+  type ApprovalBridge, type ApprovalEvent, type ApprovalTiming, type LiveActivityPush, type LiveActivityTerminal,
+  type Notifier, type TurnHandle, type TurnRunner,
+} from "./run/index.js";
 import { parseDeviceRegistration, type PushDevices } from "./run/push-devices.js";
 import { listSessions, readSessionSummary } from "./transcript/indexer.js";
 import { buildProjectIndex } from "./transcript/projects.js";
@@ -88,6 +92,7 @@ export interface DaemonServerOptions {
   approvals: ApprovalBridge;
   notifier: Notifier;
   pushDevices?: PushDevices;
+  liveActivityPush?: LiveActivityPush;
   version: string;
   /** 返回启动时探测的 claude CLI 版本（未就绪/失败时 "unknown"）。 */
   claudeCliVersion: () => string;
@@ -260,7 +265,7 @@ export class DaemonServer {
   }
 
   /** ApprovalBridge onEvent 接线入口：广播 + 审批创建通知。 */
-  handleApprovalEvent(event: ApprovalEvent): boolean | void {
+  handleApprovalEvent(event: ApprovalEvent, timing?: ApprovalTiming): boolean | void {
     if (event.type === "elicitation") {
       if (this.#closed) return false;
       const { sessionId, interactionId } = event.interaction;
@@ -278,6 +283,7 @@ export class DaemonServer {
     }
     this.#broadcastAll(event);
     if (event.type === "approval") {
+      this.#publishLiveActivity();
       const card = event.interaction;
       const what = card.kind === "approval" ? `${card.toolName}: ${card.prompt}` : `提问：${card.questions?.[0]?.question ?? ""}`;
       void this.#options.notifier(card.kind === "approval" ? "Claude 待审批" : "Claude 有问题要问你", what.slice(0, 120), {
@@ -289,12 +295,33 @@ export class DaemonServer {
         interactionId: card.interactionId,
         expiresAt: card.expiresAt,
       });
+    } else if (event.status === "expired" && timing) {
+      const { sessionId, createdAt } = timing;
+      this.#publishLiveActivity({
+        sessionId, startedAt: this.#options.runner.activeRunForLiveActivity(sessionId)?.startedAt ?? createdAt,
+        endedAt: Date.now(), state: "error", detail: "approval_expired",
+      });
+    } else {
+      this.#publishLiveActivity();
     }
+  }
+
+  #publishLiveActivity(terminal?: LiveActivityTerminal, deviceId?: string): void {
+    if (this.#closed) return;
+    const { approvals, runner, liveActivityPush } = this.#options;
+    liveActivityPush?.publish((now, locale) => projectLiveActivity(
+      approvals.pendingForLiveActivity(now), sessionId => runner.activeRunForLiveActivity(sessionId), now, locale, terminal,
+    ), deviceId);
+  }
+
+  #catchUpLiveActivity(deviceId: string): void {
+    if (this.#options.liveActivityPush && this.#options.approvals.pending().length) this.#publishLiveActivity(undefined, deviceId);
   }
 
   /** 优雅退出：停收新连接、关 WS、abort 活跃 run 并等 settle。 */
   close(): Promise<void> {
     this.#closed = true;
+    this.#options.liveActivityPush?.close();
     return this.#closing ??= this.#close();
   }
 
@@ -356,7 +383,8 @@ export class DaemonServer {
       res.setHeader("Access-Control-Allow-Origin", "*");
       if (req.method === "OPTIONS") {
         res.writeHead(204, {
-          "Access-Control-Allow-Methods": path === "/api/push/devices" ? "POST,DELETE,OPTIONS" : "GET,POST,PATCH,DELETE,OPTIONS",
+          "Access-Control-Allow-Methods": path === "/api/push/devices" || path === "/api/push/live-activity"
+            ? "POST,DELETE,OPTIONS" : "GET,POST,PATCH,DELETE,OPTIONS",
           "Access-Control-Allow-Headers": "Authorization, Content-Type",
           "Access-Control-Max-Age": "86400",
         });
@@ -400,6 +428,11 @@ export class DaemonServer {
     const pushDevices = this.#options.pushDevices;
     if (path === "/api/push/devices" && pushDevices && (method === "POST" || method === "DELETE")) {
       await this.#handlePushDevices(req, res, url, pushDevices);
+      return;
+    }
+    const liveActivityPush = this.#options.liveActivityPush;
+    if (path === "/api/push/live-activity" && pushDevices && liveActivityPush && (method === "POST" || method === "DELETE")) {
+      await this.#handleLiveActivity(req, res, url, liveActivityPush);
       return;
     }
 
@@ -1797,6 +1830,12 @@ export class DaemonServer {
         if (event.error !== undefined) frame.error = event.error;
         if (event.permissionMode !== undefined) frame.permissionMode = event.permissionMode;
         this.#broadcastToSubscribers(sessionId, frame);
+        if (event.state !== "started") {
+          this.#publishLiveActivity({
+            sessionId, startedAt: handle.startedAt, endedAt: Date.now(), state: event.state,
+            detail: event.state === "done" ? "" : event.error === "aborted" ? "aborted" : "ended",
+          });
+        }
         if (!notify) continue;
         if (event.state === "done") {
           void this.#options.notifier("Claude 已完成", snippet(text), {
@@ -2004,6 +2043,7 @@ export class DaemonServer {
       }
       req.resume();
       await pushDevices.remove(deviceId);
+      this.#options.liveActivityPush?.remove(deviceId);
       this.#json(res, 200, { ok: true });
       return;
     }
@@ -2020,9 +2060,37 @@ export class DaemonServer {
       return;
     }
     const outcome = await pushDevices.upsert(device, credential);
-    if (outcome === "ok") this.#json(res, 200, { ok: true });
-    else if (outcome === "full") this.#json(res, 409, { error: "device_limit" });
+    if (outcome === "ok") {
+      this.#json(res, 200, { ok: true });
+      this.#catchUpLiveActivity(device.deviceId);
+    } else if (outcome === "full") this.#json(res, 409, { error: "device_limit" });
     else this.#json(res, 400, { error: "invalid_credential" });
+  }
+
+  async #handleLiveActivity(req: IncomingMessage, res: ServerResponse, url: URL, push: LiveActivityPush): Promise<void> {
+    if (req.method === "DELETE") {
+      const deviceId = url.searchParams.get("deviceId");
+      const activityId = url.searchParams.get("activityId") ?? undefined;
+      if (!isPushDeviceId(deviceId) || (activityId !== undefined && !isLiveActivityId(activityId))) {
+        this.#json(res, 400, { error: "invalid_live_activity" });
+        return;
+      }
+      req.resume();
+      push.remove(deviceId, activityId);
+      this.#json(res, 200, { ok: true });
+      return;
+    }
+    const body = await this.#readJsonBody(req, res, false, PUSH_DEVICE_BODY_LIMIT_BYTES, "invalid_live_activity");
+    if (body === undefined || res.destroyed || req.aborted || this.#rejectClosing(res)) return;
+    const registration = parseLiveActivityRegistration(body);
+    if (!registration) {
+      this.#json(res, 400, { error: "invalid_live_activity" });
+    } else if (!push.register(registration)) {
+      this.#json(res, 409, { error: "activity_limit" });
+    } else {
+      this.#json(res, 200, { ok: true, registered: true });
+      this.#catchUpLiveActivity(registration.deviceId);
+    }
   }
 
   async #handleDecision(req: IncomingMessage, res: ServerResponse, interactionId: string): Promise<void> {
@@ -2060,7 +2128,8 @@ export class DaemonServer {
     }
   }
 
-  async #readJsonBody(req: IncomingMessage, res: ServerResponse, allowEmpty = false, maxBytes = BODY_LIMIT_BYTES): Promise<unknown | undefined> {
+  async #readJsonBody(req: IncomingMessage, res: ServerResponse, allowEmpty = false, maxBytes = BODY_LIMIT_BYTES,
+    invalidJson = "invalid_json"): Promise<unknown | undefined> {
     const chunks: Buffer[] = [];
     let size = 0;
     for await (const chunk of req) {
@@ -2073,18 +2142,18 @@ export class DaemonServer {
     }
     if (chunks.length === 0) {
       if (allowEmpty) return {};
-      this.#json(res, 400, { error: "invalid_json" });
+      this.#json(res, 400, { error: invalidJson });
       return undefined;
     }
     try {
       const parsed: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       if (typeof parsed !== "object" || parsed === null) {
-        this.#json(res, 400, { error: "invalid_json" });
+        this.#json(res, 400, { error: invalidJson });
         return undefined;
       }
       return parsed;
     } catch {
-      this.#json(res, 400, { error: "invalid_json" });
+      this.#json(res, 400, { error: invalidJson });
       return undefined;
     }
   }

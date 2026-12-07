@@ -8,8 +8,8 @@ import type { TestContext } from "node:test";
 import { issueCredential } from "../src/auth.ts";
 import { createApnsClient, MAX_INTERACTION_TTL_MS } from "../src/apns.ts";
 import type { ApnsMessage, ApnsResult } from "../src/apns.ts";
-import { isOpaqueKey, isRecord, parseRegistrationCredential, pushSigningInput } from "../src/protocol.ts";
-import type { PushBinding, PushDevice, PushEvent } from "../src/protocol.ts";
+import { isOpaqueKey, isRecord, liveActivitySigningInput, parseRegistrationCredential, pushSigningInput } from "../src/protocol.ts";
+import type { LiveActivityPushEvent, PushBinding, PushDevice, PushEvent } from "../src/protocol.ts";
 import { createGateway } from "../src/server.ts";
 
 const secret = randomBytes(32);
@@ -69,6 +69,16 @@ function proof(credential: string, key: KeyObject, timestamp = start, event = ru
   return { ...unsigned, signature: sign(null, Buffer.from(pushSigningInput(unsigned)), key).toString("base64url") };
 }
 
+const activityToken = "ab".repeat(160);
+const activity: LiveActivityPushEvent = {
+  event: "update", state: "running", sessionId: run.sessionId, startedAt: start - 123, staleAt: start + 90_000, locale: "zh-Hant",
+};
+
+function activityProof(credential: string, key: KeyObject, timestamp = start + 1000, token = activityToken, nonce = temporaryKey()) {
+  const unsigned = { credential, activityToken: token, event: activity, timestamp, nonce };
+  return { ...unsigned, signature: sign(null, Buffer.from(liveActivitySigningInput(unsigned)), key).toString("base64url") };
+}
+
 function apnsProof(message: ApnsMessage | undefined) {
   assert(message && "pushProof" in message.payload);
   const value = message.payload.pushProof;
@@ -79,6 +89,68 @@ function apnsProof(message: ApnsMessage | undefined) {
 function expectError(actual: { status: number; json: unknown }, status: number, error: string) {
   assert.deepEqual(actual, { status, json: { error } });
 }
+
+test("Live Activity uses a verified normal-device lease and a separately signed activity token", async t => {
+  const g = await gateway(t);
+  const { key, binding } = registration({ environment: "production" });
+  const { credential } = issueCredential(secret, binding, start);
+  const live = activityProof(credential, key);
+  const normal = proof(credential, key, start, run, live.nonce);
+  expectError(await g.post("push", live), 400, "invalid_request");
+  expectError(await g.post("live-activity", normal), 400, "invalid_request");
+  expectError(await g.post("live-activity", { ...live, signature: normal.signature }), 401, "unauthorized");
+  expectError(await g.post("push", { ...normal, signature: live.signature }), 401, "unauthorized");
+  expectError(await g.post("live-activity", { ...live, activityToken: "de".repeat(160) }), 401, "unauthorized");
+  expectError(await g.post("live-activity", activityProof(credential, key, start + 60_001)), 401, "unauthorized");
+  expectError(await g.post("live-activity", { ...live, event: { ...activity, title: "raw text" } }), 400, "invalid_request");
+  expectError(await g.post("live-activity", { ...live, topic: "com.example.other" }), 400, "invalid_request");
+  assert.equal(g.messages.length, 0);
+  assert.deepEqual(await g.post("live-activity", live), { status: 200, json: { ok: true } });
+  expectError(await g.post("live-activity", live), 401, "unauthorized");
+  expectError(await g.post("push", normal), 401, "unauthorized");
+  assert.equal(g.messages.length, 1);
+  assert.deepEqual(g.messages[0]?.device, { deviceId: binding.deviceId, token: activityToken, environment: "production" });
+  assert.equal(g.messages[0]?.message.type, "liveactivity");
+  const payload = g.messages[0]?.message.payload;
+  assert(isRecord(payload) && isRecord(payload.aps));
+  assert.equal(payload.aps.timestamp, Math.floor(live.timestamp / 1000));
+});
+
+test("Live Activity distinguishes invalid APNs activities from invalid leases and other APNs failures", async t => {
+  let result: ApnsResult = { status: 410, reason: "Unregistered" };
+  const g = await gateway(t, { send: async () => result });
+  const { key, binding } = registration();
+  const { credential } = issueCredential(secret, binding, start);
+  const invalid = issueCredential(randomBytes(32), binding, start).credential;
+  expectError(await g.post("live-activity", activityProof(invalid, key)), 401, "invalid_credential");
+  assert.equal(g.messages.length, 0);
+  for (const { status: apnsStatus, reason } of [{ status: 410, reason: "Unregistered" }, { status: 400, reason: "BadDeviceToken" }]) {
+    result = { status: apnsStatus, reason };
+    assert.deepEqual(await g.post("live-activity", activityProof(credential, key)), {
+      status: 410, json: { error: "invalid_activity", apnsStatus, reason },
+    });
+    assert.deepEqual(await g.post("push", proof(credential, key)), {
+      status: 410, json: { error: "invalid_device", apnsStatus, reason },
+    });
+  }
+  result = { status: 400, reason: "TopicDisallowed" };
+  expectError(await g.post("live-activity", activityProof(credential, key)), 502, "push_unavailable");
+});
+
+test("Live Activity shares push intake and device limits and rate-limits a reused activity token across devices", async t => {
+  const first = registration();
+  const second = registration();
+  const firstCredential = issueCredential(secret, first.binding, start).credential;
+  const secondCredential = issueCredential(secret, second.binding, start).credential;
+  const intake = await gateway(t, { limits: { pushIntakeGlobal: 1 } });
+  expectError(await intake.post("live-activity", {}), 400, "invalid_request");
+  expectError(await intake.post("push", {}), 429, "rate_limited");
+  const perDevice = await gateway(t, { limits: { pushPerDevice: 1 } });
+  assert.equal((await perDevice.post("live-activity", activityProof(firstCredential, first.key))).status, 200);
+  expectError(await perDevice.post("push", proof(firstCredential, first.key)), 429, "rate_limited");
+  expectError(await perDevice.post("live-activity", activityProof(secondCredential, second.key)), 429, "rate_limited");
+  assert.equal((await perDevice.post("live-activity", activityProof(secondCredential, second.key, start, "cd".repeat(160)))).status, 200);
+});
 
 test("APNs is the only nonce channel, redemption is one-time, and a credential survives a process restart", async t => {
   const g = await gateway(t);
