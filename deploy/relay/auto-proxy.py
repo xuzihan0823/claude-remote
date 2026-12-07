@@ -60,6 +60,19 @@ def load_image_bundle():
         raise Failure("镜像站安装缺少可用的本地镜像校验工具") from None
     return module
 
+def _managed_hide(value) -> bool:
+    # Caddy hides its own Caddyfile and every imported fragment automatically.
+    # Accept only those managed paths; anything else is an unexpected setting.
+    if not isinstance(value, list) or len(value) > 4 or len(set(value)) != len(value):
+        return False
+    for item in value:
+        if (not isinstance(item, str) or not item.startswith("/")
+                or any(ord(c) < 32 for c in item)):
+            return False
+        if item != CADDYFILE and not item.endswith("/" + MIRROR_FRAGMENT):
+            return False
+    return True
+
 
 def check_mirror_route(route: dict) -> None:
     """Only accept the native adaptation of our exact managed download fragment."""
@@ -80,7 +93,7 @@ def check_mirror_route(route: dict) -> None:
                 handlers.append("vars")
                 return
             if (handler == "file_server" and set(value) <= {"handler", "hide"}
-                    and value.get("hide", []) in ([], [CADDYFILE])):
+                    and _managed_hide(value.get("hide", []))):
                 handlers.append("file_server")
                 return
             raise Unsupported("镜像下载路由包含未知 root、rewrite 或 file_server 设置")

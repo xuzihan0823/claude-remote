@@ -259,7 +259,7 @@ class FakeRunner(module.Runner):
                 if options.get("mirror_fragment") or options.get("adapted_mirror"):
                     mirror_route = {"match": [{"path": ["/relay-downloads/*"]}], "handle": [{"handler": "subroute", "routes": [
                         {"handle": [{"handler": "rewrite", "strip_path_prefix": "/relay-downloads"}]},
-                        {"handle": [{"handler": "vars", "root": module.MIRROR_ROOT}, {"handler": "file_server", "hide": [module.CADDYFILE]}]}]}], "terminal": True}
+                        {"handle": [{"handler": "vars", "root": module.MIRROR_ROOT}, {"handler": "file_server", "hide": ([module.CADDYFILE, "/etc/caddy/sites/" + module.MIRROR_FRAGMENT] if options.get("adapted_mirror") == "caddy-hide" else [module.CADDYFILE, "/etc/caddy/sites/other.caddy"] if options.get("adapted_mirror") == "caddy-hide-extra" else [module.CADDYFILE])}]}]}], "terminal": True}
                     if options.get("adapted_mirror") == "root":
                         mirror_route["handle"][0]["routes"][1]["handle"][0]["root"] = "/private"
                     if options.get("adapted_mirror") == "prefix":

@@ -162,6 +162,12 @@ for (const adapted_mirror of ["root", "prefix", "path", "extra"]) {
     noBackend(result);
   });
 }
+test("auto mirror: accepts Caddy hiding its own Caddyfile and managed fragment", (t) => {
+  assert.deepEqual(run(t, { mirror_fragment: true, adapted_mirror: "caddy-hide" }).statuses, [0]);
+});
+test("auto mirror: refuses hiding an unrelated Caddy file", (t) => {
+  assert.deepEqual(run(t, { mirror_fragment: true, adapted_mirror: "caddy-hide-extra" }).statuses, [2]);
+});
 test("auto mirror: same fragment under unknown name remains unsupported", (t) => {
   assert.deepEqual(run(t, { mirror_fragment: true, mirror_filename: "unknown.caddy" }).statuses, [2]);
 });
