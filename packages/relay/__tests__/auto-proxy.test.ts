@@ -39,9 +39,12 @@ interface Result {
   ttyFdClosed: boolean | null;
   runnerDiagnostic: string | null;
   runnerFailureMessage: string | null;
+  rootFileInode: number;
+  originalRootFileInode: number;
+  listedSites: string[] | null;
 }
 
-function run(t: TestContext, options: Record<string, unknown> = {}): Result {
+function run(t: TestContext, options: Record<string, unknown> = {}, extraEnv: Record<string, string> = {}): Result {
   assert.ok(python);
   const root = realpathSync(mkdtempSync(join(tmpdir(), "relay-auto-proxy-test-")));
   t.after(() => {
@@ -50,10 +53,14 @@ function run(t: TestContext, options: Record<string, unknown> = {}): Result {
     assert.ok(root.split("/").at(-1)?.startsWith("relay-auto-proxy-test-"));
     rmSync(root, { recursive: true, force: true });
   });
+  const baseEnv: Record<string, string | undefined> = { ...process.env };
+  for (const key of ["http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]) {
+    delete baseEnv[key];
+  }
   const result = spawnSync(python, [harness, helper, root, JSON.stringify(options)], {
     cwd: root, encoding: "utf8", timeout: 10000,
     // The fixture never launches Docker or curl: every call goes to FakeRunner.
-    env: { ...process.env, DOCKER_HOST: "", PYTHONDONTWRITEBYTECODE: "1" },
+    env: { ...baseEnv, DOCKER_HOST: "", PYTHONDONTWRITEBYTECODE: "1", ...extraEnv },
   });
   assert.ifError(result.error);
   assert.equal(result.status, 0, result.stderr + result.stdout);
@@ -485,13 +492,28 @@ test("auto-proxy (auto): host systemd Caddy rerun is idempotent and preserves ex
   assert.equal(file(result, "host-etc-caddy/Caddyfile").match(/# BEGIN claude-remote-relay v1/g)?.length, 1);
 });
 
-test("auto-proxy (auto): host systemd Caddy refuses conflicting domain or IPv4 without mutations", (t) => {
-  for (const requested_domain of ["app.example.com", "203.0.113.10"]) {
-    const result = run(t, { mode: "auto", host_caddy_active: true, requested_domain });
-    assert.deepEqual(result.statuses, [2], result.output);
-    unchangedSources(result);
-    noMutation(result);
-  }
+test("auto-proxy (auto): host systemd Caddy refuses conflicting domain without --reuse-site and supports free IPv4", (t) => {
+  const conflict = run(t, { mode: "auto", host_caddy_active: true, requested_domain: "app.example.com" });
+  assert.deepEqual(conflict.statuses, [2], conflict.output);
+  unchangedSources(conflict);
+  noMutation(conflict);
+
+  const ipConflict = run(t, {
+    mode: "auto",
+    host_caddy_active: true,
+    host_adapted_hosts: ["app.example.com", "203.0.113.10"],
+    requested_domain: "203.0.113.10",
+  });
+  assert.deepEqual(ipConflict.statuses, [2], ipConflict.output);
+  assert.match(ipConflict.output, /已占用 203\.0\.113\.10/);
+  unchangedSources(ipConflict);
+  noMutation(ipConflict);
+
+  const ipFree = run(t, { mode: "auto", host_caddy_active: true, requested_domain: "203.0.113.10" });
+  assert.deepEqual(ipFree.statuses, [0], ipFree.output);
+  const caddyfile = file(ipFree, "host-etc-caddy/Caddyfile");
+  assert.match(caddyfile, /203\.0\.113\.10 \{\n    tls \{\n        issuer acme \{\n            profile shortlived\n            disable_tlsalpn_challenge\n        \}\n    \}\n    reverse_proxy 127\.0\.0\.1:8790/);
+  assert.match(ipFree.output, /cr relay add https:\/\/203\.0\.113\.10 /);
 });
 
 test("auto-proxy (auto): host and Docker Caddy refuse domains covered by a wildcard site", (t) => {
@@ -583,10 +605,199 @@ test("auto-proxy (auto): external Docker Caddy rolls back Caddyfile on validate 
   assert.match(result.output, /本次变更已恢复/);
 });
 
-test("auto-proxy (auto): refuses external Docker Caddy with a single-file mount without mutations", (t) => {
-  const result = run(t, { mode: "auto", external_docker_caddy: true, requested_domain: "relay.example.com" });
-  assert.deepEqual(result.statuses, [2], result.output);
-  assert.match(result.output, /单文件.*bind mount/);
-  unchangedSources(result);
-  noMutation(result);
+test("auto-proxy (auto): external Docker Caddy with single-file :ro mount updates in-place preserving inode", (t) => {
+  const result = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    ro_mount: true,
+    root_text: "app.example.com {\n    reverse_proxy app:3000\n}\n",
+    requested_domain: "relay.example.com",
+    repeat: true,
+  });
+  assert.deepEqual(result.statuses, [0, 0], result.output);
+  assert.equal(result.rootFileInode, result.originalRootFileInode);
+  const caddyfile = file(result, "legacy/Caddyfile");
+  assert.match(caddyfile, /app\.example\.com/);
+  assert.match(caddyfile, /# BEGIN claude-remote-relay v1\nrelay\.example\.com \{\n    reverse_proxy claude-remote-relay-backend:8790 \{/);
+  assert.equal(caddyfile.match(/# BEGIN claude-remote-relay v1/g)?.length, 1);
+  assert.ok(result.calls.some((call) => call[1] === "exec" && call[2] === "-i" && call[5] === "validate"));
+  assert.ok(result.calls.some((call) => call[1] === "exec" && call[4] === "reload"));
+  assert.match(result.terminal, /单文件挂载原地更新/);
+  assert.match(result.output, /cr relay add https:\/\/relay\.example\.com /);
+});
+
+test("auto-proxy (auto): single-file mount pre-validate failure never touches Caddyfile, and reload failure rolls back in-place", (t) => {
+  const preFail = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    ro_mount: true,
+    root_text: "app.example.com {\n    reverse_proxy app:3000\n}\n",
+    requested_domain: "relay.example.com",
+    fail: "pre_validate",
+  });
+  assert.deepEqual(preFail.statuses, [1], preFail.output);
+  assert.equal(preFail.rootFileInode, preFail.originalRootFileInode);
+  unchangedSources(preFail);
+  assert.equal(preFail.backendExists, false);
+  assert.ok(!preFail.calls.some((call) => call[1] === "exec" && call[4] === "reload"));
+
+  const reloadFail = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    ro_mount: true,
+    root_text: "app.example.com {\n    reverse_proxy app:3000\n}\n",
+    requested_domain: "relay.example.com",
+    fail: "reload",
+  });
+  assert.deepEqual(reloadFail.statuses, [1], reloadFail.output);
+  assert.equal(reloadFail.rootFileInode, reloadFail.originalRootFileInode);
+  unchangedSources(reloadFail);
+  assert.equal(reloadFail.backendExists, false);
+  assert.match(reloadFail.output, /本次变更已恢复/);
+});
+
+test("auto-proxy (auto): Docker Caddy refuses IPv4 when port 80 is not mapped or IP is already occupied", (t) => {
+  const no80 = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    no_port_80: true,
+    requested_domain: "203.0.113.10",
+  });
+  assert.deepEqual(no80.statuses, [2], no80.output);
+  assert.match(no80.output, /占用 80 端口/);
+  noMutation(no80);
+
+  const ipBusy = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    docker_adapted_hosts: ["203.0.113.10", "panel.example.com"],
+    requested_domain: "203.0.113.10",
+  });
+  assert.deepEqual(ipBusy.statuses, [2], ipBusy.output);
+  assert.match(ipBusy.output, /已占用 203\.0\.113\.10/);
+  noMutation(ipBusy);
+});
+
+test("auto-proxy (auto): --list-sites and --reuse-site attach routes to existing single-file Caddy site with rollback safety", (t) => {
+  const root_text = [
+    "http://203.0.113.10 {",
+    "    redir https://panel.example.com{uri} permanent",
+    "}",
+    "",
+    "panel.example.com {",
+    "    encode zstd gzip",
+    "    reverse_proxy new-api:3000 {",
+    "        flush_interval -1",
+    "    }",
+    "}",
+    "",
+    "redirect.example.com {",
+    "    redir https://panel.example.com{uri} permanent",
+    "}",
+    "",
+    "conflict.example.com {",
+    "    reverse_proxy app:8080",
+    "}",
+    "",
+  ].join("\n");
+  const docker_adapted = {
+    apps: {
+      http: {
+        servers: {
+          srv0: {
+            listen: [":443"],
+            routes: [
+              { match: [{ host: ["203.0.113.10"] }], handle: [] },
+              { match: [{ host: ["panel.example.com"] }], handle: [] },
+              {
+                match: [{ host: ["conflict.example.com"] }],
+                handle: [{ match: [{ path: ["/healthz"] }], handle: [] }],
+              },
+            ],
+          },
+        },
+      },
+    },
+  };
+
+  const listed = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    ro_mount: true,
+    root_text,
+    docker_adapted,
+    list_sites: true,
+  });
+  assert.deepEqual(listed.listedSites, ["panel.example.com"]);
+
+  const attached = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    ro_mount: true,
+    root_text,
+    docker_adapted,
+    requested_domain: "panel.example.com",
+    reuse_site: true,
+    repeat: true,
+  });
+  assert.deepEqual(attached.statuses, [0, 0], attached.output);
+  assert.equal(attached.rootFileInode, attached.originalRootFileInode);
+  const updated = file(attached, "legacy/Caddyfile");
+  assert.match(updated, /reverse_proxy new-api:3000/);
+  assert.match(updated, /@claude_remote_relay path \/agent \/d\/\* \/healthz/);
+  assert.match(updated, /reverse_proxy claude-remote-relay-backend:8790/);
+  assert.equal(updated.match(/# BEGIN claude-remote-relay v1/g)?.length, 1);
+  assert.match(attached.terminal, /复用已有 Docker Caddy 站点挂载 Relay 路由/);
+  assert.match(attached.output, /cr relay add https:\/\/panel\.example\.com /);
+
+  const headChanged = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    ro_mount: true,
+    root_text,
+    docker_adapted,
+    requested_domain: "panel.example.com",
+    reuse_site: true,
+    head_changed: true,
+  });
+  assert.deepEqual(headChanged.statuses, [1], headChanged.output);
+  assert.equal(headChanged.rootFileInode, headChanged.originalRootFileInode);
+  unchangedSources(headChanged);
+  assert.equal(headChanged.backendExists, false);
+});
+
+test("auto-proxy: docker pull timeout reports explicit Failure reason and rolls back cleanly", (t) => {
+  const result = run(t, { timeout_pull: true });
+  assert.deepEqual(result.statuses, [1], result.output);
+  assert.match(result.output, /失败原因：拉取后端镜像超时/);
+  restored(result);
+});
+
+test("auto-proxy: docker pull timeout with local proxy offers drop-in recovery only after explicit y confirmation", (t) => {
+  const declined = run(t, { timeout_pull: true, local_proxy_available: true, proxy_answer: "n\n" });
+  assert.deepEqual(declined.statuses, [1], declined.output);
+  assert.match(declined.output, /检测到本机代理 127\.0\.0\.1:7890 可用/);
+  assert.match(declined.terminal, /确认配置 Docker 代理并重启重试/);
+  assert.ok(!("systemd/docker.service.d/http-proxy.conf" in declined.files));
+  restored(declined);
+
+  const accepted = run(t, {
+    timeout_pull: true,
+    local_proxy_available: true,
+    proxy_answer: "y\n",
+    retry_pull_succeeds: true,
+  });
+  assert.deepEqual(accepted.statuses, [0], accepted.output);
+  const dropin = file(accepted, "systemd/docker.service.d/http-proxy.conf");
+  assert.match(dropin, /HTTP_PROXY=http:\/\/127\.0\.0\.1:7890/);
+  assert.match(dropin, /HTTPS_PROXY=http:\/\/127\.0\.0\.1:7890/);
+  assert.equal(accepted.permissions["systemd/docker.service.d/http-proxy.conf"], 0o644);
+  assert.ok(accepted.calls.some((call) => call[0] === "systemctl" && call[1] === "daemon-reload"));
+  assert.ok(accepted.calls.some((call) => call[0] === "systemctl" && call[1] === "restart" && call[2] === "docker"));
+  assert.match(accepted.output, /cr relay add https:\/\/example\.com /);
+
+  const explicitProxyEnv = run(t, { timeout_pull: true, local_proxy_available: true, proxy_answer: "y\n" }, { HTTPS_PROXY: "http://127.0.0.1:8888" });
+  assert.deepEqual(explicitProxyEnv.statuses, [1], explicitProxyEnv.output);
+  assert.doesNotMatch(explicitProxyEnv.terminal, /确认配置 Docker 代理并重启重试/);
+  assert.ok(!("systemd/docker.service.d/http-proxy.conf" in explicitProxyEnv.files));
 });

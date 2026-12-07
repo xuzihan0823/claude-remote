@@ -67,11 +67,11 @@ cr relay add https://relay.example.com <脚本打印的密钥>
 自动接入需要 Python 3.9 或更新版本，支持以下已有 Caddy 环境：
 
 - 共享目录中的 Docker Caddy：具有单一站点、单一用户自定义 bridge 网络，并通过 `/etc/caddy/sites/*.caddy` 导入业务片段时，向导入目录添加一个托管路由片段。
-- 通过 bind mount 挂载 Caddyfile **所在目录**的 Docker Caddy，或宿主机 systemd `caddy.service`（`/etc/caddy/Caddyfile`）：配合指定的独立域名（如 `relay.example.com`），通过 `# BEGIN claude-remote-relay v1` 托管块追加独立站点，保留原有站点与配置文件的所有者、属组和权限，原生校验并平滑重载。Docker 仅挂载单个 Caddyfile 时，追加独立站点请走手动接入。
+- 通过 bind mount 挂载 Caddyfile（目录挂载或单个 `Caddyfile` 文件挂载均可）的 Docker Caddy，或宿主机 systemd `caddy.service`（`/etc/caddy/Caddyfile`）：支持以独立域名（如 `relay.example.com`）、未被占用的公网 IPv4（需 Caddy 占用 80 端口），或交互选择复用已有 HTTPS 站点（仅接管 `/agent`、`/d/*`、`/healthz`）自动接入；通过 `# BEGIN claude-remote-relay v1` 托管块写入，单文件挂载采用预校验与保留 inode 的原地更新，保留原有站点与文件权限，原生校验并平滑重载。
 
 脚本会核验实际挂载、启动参数与 `caddy adapt` 路由。无法可靠识别、域名或路径冲突、候选不唯一时，会说明原因并返回菜单。已被现有通配域名覆盖的地址也属于域名冲突。
 
-选择自动接入后，下载阶段会立即显示提示，每次连接最多等 5 秒、每次下载最多等 20 秒，最多尝试两次。若未定义代理或 `NO_PROXY` 等环境变量（包括空值），也没有默认 curl 配置文件，且首次下载因网络错误失败，脚本会提示并仅为这次下载尝试本机 HTTP 代理 `127.0.0.1:7890` 一次。HTTP 错误、证书验证失败和空响应不会触发换路由；下载失败会清理临时文件并返回菜单。此行为不修改系统或 Docker 的代理配置。
+选择自动接入或拉取配置时，下载阶段会立即显示提示，每次连接最多等 5 秒、每次下载最多等 20 秒，最多尝试两次。若未定义代理或 `NO_PROXY` 等环境变量（包括空值），也没有默认 curl 配置文件，且首次下载因网络错误失败，脚本会提示并仅为这次下载尝试本机 HTTP 代理 `127.0.0.1:7890` 一次。若后续 `docker pull` / `docker compose pull` 超时或失败，且检测到本机 `127.0.0.1:7890` 可用而 Docker 守护进程未配置代理，脚本会给出明确提示并在交互确认后才写入 `/etc/systemd/system/docker.service.d/http-proxy.conf` 并重启 Docker 重试。HTTP 错误、证书验证失败和空响应不会触发自动换路由；下载失败会清理临时文件并返回菜单。
 
 手动指南和独占部署指南仍只显示步骤。修改端口不能绕过共享目录保护。
 

@@ -40,6 +40,10 @@ RESERVED = ("/agent", "/d/*", "/healthz")
 BLOCK_BEGIN = "# BEGIN claude-remote-relay v1"
 BLOCK_END = "# END claude-remote-relay v1"
 HOST_CADDYFILE = Path("/etc/caddy/Caddyfile")
+DOCKER_PROXY_DROPIN = Path("/etc/systemd/system/docker.service.d/http-proxy.conf")
+LOCAL_PROXY_HOST = "127.0.0.1"
+LOCAL_PROXY_PORT = 7890
+DOCKER_NO_PROXY = "localhost,127.0.0.1,::1,mirror.ccs.tencentyun.com,ccs.tencentyun.com,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
 
 
 class Unsupported(Exception):
@@ -52,6 +56,10 @@ class Failure(Exception):
     def __init__(self, message: str, *, diagnostic: str | None = None):
         super().__init__(message)
         self.diagnostic = diagnostic
+
+
+class CommandTimeout(Failure):
+    """Raised when a bounded local command exceeds its timeout."""
 
 
 class Cancelled(BaseException):
@@ -70,6 +78,29 @@ class Runner:
         except OSError:
             return False
 
+    def check_local_proxy(self, port: int = LOCAL_PROXY_PORT) -> bool:
+        try:
+            with socket.create_connection((LOCAL_PROXY_HOST, port), timeout=0.5):
+                return True
+        except OSError:
+            return False
+
+    def _terminate_group(self, process: subprocess.Popen[str]) -> None:
+        # A CLI parent may already have exited while children still hold pipes.
+        # Always terminate the group, not just a still-running parent process.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate(timeout=3)
+
     def run(self, argv: list[str], timeout: float = 30, input_text: str | None = None) -> str:
         try:
             process = subprocess.Popen(argv, stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -84,21 +115,11 @@ class Runner:
                 # stdout, echo raw diagnostics, or place them in the exception message.
                 raise Failure("本机命令执行失败（诊断内容未输出，以保护配置与密钥）", diagnostic=stderr)
             return stdout
+        except subprocess.TimeoutExpired as error:
+            self._terminate_group(process)
+            raise CommandTimeout("本机命令执行超时（已安全终止子进程）") from error
         except BaseException:
-            # A CLI parent may already have exited while children still hold pipes.
-            # Always terminate the group, not just a still-running parent process.
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.communicate(timeout=2)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.communicate(timeout=3)
+            self._terminate_group(process)
             raise
 
 
@@ -135,6 +156,9 @@ class Plan:
     upstream: str = f"{BACKEND}:8790"
     managed_block_present: bool = False
     original_root_text: str | None = None
+    single_file_mount: bool = False
+    reuse_site: bool = False
+    ip_tls: bool = False
 
 
 def digest(data: bytes) -> str:
@@ -189,14 +213,35 @@ def valid_domain(domain: str) -> bool:
         for label in domain.split("."))
 
 
-def managed_site_block(domain: str, upstream: str) -> str:
+def managed_site_block(domain: str, upstream: str, *, ip_tls: bool = False) -> str:
+    tls_block = (
+        "    tls {\n"
+        "        issuer acme {\n"
+        "            profile shortlived\n"
+        "            disable_tlsalpn_challenge\n"
+        "        }\n"
+        "    }\n"
+        if ip_tls else ""
+    )
     return (f"{BLOCK_BEGIN}\n"
             f"{domain} {{\n"
+            f"{tls_block}"
             f"    reverse_proxy {upstream} {{\n"
             "        flush_interval -1\n"
             "    }\n"
             "}\n"
             f"{BLOCK_END}\n")
+
+
+def managed_route_block(upstream: str, indent: str = "    ") -> str:
+    return (f"{indent}{BLOCK_BEGIN}\n"
+            f"{indent}@claude_remote_relay path /agent /d/* /healthz\n"
+            f"{indent}handle @claude_remote_relay {{\n"
+            f"{indent}    reverse_proxy {upstream} {{\n"
+            f"{indent}        flush_interval -1\n"
+            f"{indent}    }}\n"
+            f"{indent}}}\n"
+            f"{indent}{BLOCK_END}\n")
 
 
 def inspect_managed_block(text: str, expected_block: str) -> bool:
@@ -208,7 +253,9 @@ def inspect_managed_block(text: str, expected_block: str) -> bool:
     if len(begins) != 1 or len(ends) != 1 or begins[0] >= ends[0]:
         raise Unsupported("已有 Caddyfile 中的 claude-remote-relay 托管块标记不完整，拒绝覆盖")
     existing = "".join(lines[begins[0]:ends[0] + 1])
-    if existing.rstrip("\r\n") != expected_block.rstrip("\r\n"):
+    normalized_existing = "\n".join(line.strip() for line in existing.splitlines())
+    normalized_expected = "\n".join(line.strip() for line in expected_block.splitlines())
+    if normalized_existing != normalized_expected:
         raise Unsupported("已有 Caddyfile 已存在不同配置的 claude-remote-relay 托管块，拒绝覆盖")
     return True
 
@@ -221,6 +268,185 @@ def append_managed_block(text: str, block: str) -> str:
     if text.endswith("\n"):
         return text + "\n" + block
     return text + "\n\n" + block
+
+
+def top_level_block_spans(text: str) -> list[tuple[tuple[str, ...], int, int]]:
+    lines = text.splitlines(keepends=True)
+    spans: list[tuple[tuple[str, ...], int, int]] = []
+    depth = 0
+    current_header: tuple[str, ...] | None = None
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        try:
+            words = shlex.split(line, comments=True, posix=True)
+        except ValueError:
+            return []
+        if not words:
+            continue
+        if words == ["}"]:
+            if depth == 0:
+                return []
+            depth -= 1
+            if depth == 0 and current_header is not None:
+                spans.append((current_header, start_idx, idx))
+                current_header = None
+            continue
+        if words[-1] == "{":
+            if depth == 0:
+                current_header = tuple(words[:-1])
+                start_idx = idx
+            depth += 1
+    if depth != 0:
+        return []
+    return spans
+
+
+def strip_managed_lines(lines: list[str]) -> list[str]:
+    begins = [idx for idx, line in enumerate(lines) if line.strip() == BLOCK_BEGIN]
+    ends = [idx for idx, line in enumerate(lines) if line.strip() == BLOCK_END]
+    if not begins and not ends:
+        return lines
+    if len(begins) != 1 or len(ends) != 1 or begins[0] >= ends[0]:
+        raise Unsupported("已有 Caddyfile 中的 claude-remote-relay 托管块标记不完整，拒绝覆盖")
+    return lines[:begins[0]] + lines[ends[0] + 1:]
+
+
+def site_block_eligible(block_lines: list[str]) -> bool:
+    if len(block_lines) < 2:
+        return False
+    inner = strip_managed_lines(block_lines[1:-1])
+    try:
+        nodes = parse_directives("".join(inner))
+    except Unsupported:
+        return False
+    has_upstream = False
+    for node in nodes:
+        if not node.words:
+            return False
+        head = node.words[0]
+        if head in ("import", "route", "redir", "respond", "rewrite", "handle", "handle_path") or head == "@claude_remote_relay":
+            return False
+        if head in ("reverse_proxy", "file_server"):
+            has_upstream = True
+    return has_upstream
+
+
+def site_indent(block_lines: list[str]) -> str:
+    for line in block_lines[1:-1]:
+        stripped = line.lstrip(" \t")
+        if stripped and not stripped.startswith("#"):
+            prefix = line[:len(line) - len(stripped)]
+            if prefix:
+                return prefix
+    return "    "
+
+
+def host_matches_domain(host_pattern: str, domain: str) -> bool:
+    pattern = host_pattern.lower().rstrip(".").split(".")
+    labels = domain.lower().rstrip(".").split(".")
+    return len(pattern) == len(labels) and all(part in ("*", label) for part, label in zip(pattern, labels))
+
+
+def route_has_reserved_conflict(value: object, *, managed: bool) -> bool:
+    if isinstance(value, list):
+        return any(route_has_reserved_conflict(child, managed=managed) for child in value)
+    if isinstance(value, dict):
+        if "match" in value and isinstance(value["match"], list):
+            for matcher in value["match"]:
+                if not isinstance(matcher, dict):
+                    return True
+                extra = set(matcher) - {"host", "path"}
+                if extra:
+                    return True
+                for path in matcher.get("path", []):
+                    if managed and path in RESERVED:
+                        continue
+                    try:
+                        checked_path(path)
+                    except Unsupported:
+                        return True
+        return any(route_has_reserved_conflict(child, managed=managed) for child in value.values())
+    return False
+
+
+def adapted_site_route_safe(adapted: dict, domain: str, *, managed: bool) -> bool:
+    for server in adapted.get("apps", {}).get("http", {}).get("servers", {}).values():
+        for route in server.get("routes", []):
+            matches = route.get("match", [])
+            matched_hosts = [
+                host
+                for matcher in matches
+                if isinstance(matcher, dict) and isinstance(matcher.get("host"), list)
+                for host in matcher["host"]
+                if isinstance(host, str)
+            ]
+            if any(host_matches_domain(host, domain) for host in matched_hosts):
+                if route_has_reserved_conflict(route.get("handle", []), managed=managed):
+                    return False
+    return True
+
+
+def find_reusable_sites(root_text: str, adapted: dict) -> list[str]:
+    lines = root_text.splitlines(keepends=True)
+    spans = top_level_block_spans(root_text)
+    counts: dict[str, int] = {}
+    for header, _start, _end in spans:
+        if len(header) == 1:
+            key = header[0].lower()
+            counts[key] = counts.get(key, 0) + 1
+    candidates: list[str] = []
+    for header, start, end in spans:
+        if len(header) != 1:
+            continue
+        host = header[0]
+        if counts.get(host.lower(), 0) != 1 or not valid_domain(host) or is_ipv4_address(host):
+            continue
+        block_lines = lines[start:end + 1]
+        try:
+            managed = any(line.strip() == BLOCK_BEGIN for line in block_lines)
+            if not site_block_eligible(block_lines):
+                continue
+        except Unsupported:
+            continue
+        if adapted_site_route_safe(adapted, host, managed=managed):
+            candidates.append(host)
+    return candidates
+
+
+def inspect_site_managed_block(root_text: str, domain: str, upstream: str) -> tuple[bool, str]:
+    lines = root_text.splitlines(keepends=True)
+    matching = [
+        (start, end)
+        for header, start, end in top_level_block_spans(root_text)
+        if len(header) == 1 and header[0].lower() == domain.lower()
+    ]
+    if len(matching) != 1:
+        raise Unsupported(f"未能在 Caddyfile 中唯一定位站点 {domain}")
+    start, end = matching[0]
+    block_lines = lines[start:end + 1]
+    if not site_block_eligible(block_lines):
+        raise Unsupported(f"站点 {domain} 包含复杂路由或导入指令，不支持自动挂载")
+    indent = site_indent(block_lines)
+    expected_block = managed_route_block(upstream, indent)
+    outside = "".join(lines[:start] + lines[end + 1:])
+    if BLOCK_BEGIN in outside or BLOCK_END in outside:
+        raise Unsupported("已有 Caddyfile 其他位置存在 claude-remote-relay 托管块，拒绝复用站点")
+    present = inspect_managed_block("".join(block_lines), expected_block)
+    return present, expected_block
+
+
+def insert_site_managed_block(root_text: str, domain: str, block: str) -> str:
+    lines = root_text.splitlines(keepends=True)
+    matching = [
+        (start, end)
+        for header, start, end in top_level_block_spans(root_text)
+        if len(header) == 1 and header[0].lower() == domain.lower()
+    ]
+    if len(matching) != 1:
+        raise Failure(f"写入前未能唯一定位站点 {domain}")
+    _start, end = matching[0]
+    updated = lines[:end] + [block] + lines[end:]
+    return "".join(updated)
 
 
 def collect_adapted_hosts(value: object, hosts: set[str]) -> None:
@@ -242,11 +468,9 @@ def adapted_host_conflicts(adapted: dict, domain: str) -> bool:
     hosts: set[str] = set()
     for server in adapted.get("apps", {}).get("http", {}).get("servers", {}).values():
         collect_adapted_hosts(server.get("routes", []), hosts)
-    labels = domain.lower().rstrip(".").split(".")
     for host in hosts:
         # A Caddy host wildcard matches exactly one DNS label.
-        pattern = host.rstrip(".").split(".")
-        if len(pattern) == len(labels) and all(part in ("*", label) for part, label in zip(pattern, labels)):
+        if host_matches_domain(host, domain):
             return True
     return False
 
@@ -428,7 +652,9 @@ class AutoProxy:
                  output: TextIO | None = None, health_timeout: float = 45,
                  mode: str = "legacy", requested_domain: str | None = None,
                  host_caddyfile: Path = HOST_CADDYFILE,
-                 caddy_bin: str | None = None):
+                 caddy_bin: str | None = None,
+                 reuse_site: bool = False,
+                 docker_proxy_dropin: Path = DOCKER_PROXY_DROPIN):
         self.legacy_dir = Path(legacy_dir)
         self.runner = runner or Runner()
         self.backend_dir = backend_dir
@@ -444,6 +670,8 @@ class AutoProxy:
         self.requested_domain = (requested_domain or "").strip() or None
         self.host_caddyfile = Path(host_caddyfile)
         self.caddy_bin = caddy_bin
+        self.reuse_site = reuse_site
+        self.docker_proxy_dropin = Path(docker_proxy_dropin)
         if mode not in ("legacy", "auto"):
             raise ValueError("invalid mode")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", backend_name) or not 1 <= local_port <= 65535:
@@ -461,6 +689,27 @@ class AutoProxy:
         self.fragment_written = False
         self.root_modified = False
         self.replaced_root_snapshot: Snapshot | None = None
+        self.pull_proxy_recoverable = False
+        self._docker_proxy_retried = False
+        self._auto_confirmed = False
+        self.stage = "只读检测"
+
+    def _reset_transaction_state(self) -> None:
+        self.plan = None
+        if self.lock_fd is not None:
+            os.close(self.lock_fd)
+            self.lock_fd = None
+        self.transaction = None
+        self.backup = None
+        self.created_files = {}
+        self.created_dirs = []
+        self.backend_attempted = False
+        self.created_backend_id = None
+        self.attachment_attempted = False
+        self.fragment_written = False
+        self.root_modified = False
+        self.replaced_root_snapshot = None
+        self.pull_proxy_recoverable = False
         self.stage = "只读检测"
 
     def say(self, message: str) -> None:
@@ -737,30 +986,88 @@ class AutoProxy:
                     metadata_digest(backend) if backend else None,
                     target_kind="docker-fragment", caddy_config=CADDYFILE, upstream=f"{self.backend_name}:8790")
 
-    def resolve_docker_root_caddyfile(self, caddy: dict, caddy_config: str) -> Path:
+    def docker_owns_http_port(self, caddy: dict) -> bool:
+        if caddy.get("HostConfig", {}).get("NetworkMode") == "host":
+            return True
+        bindings = caddy.get("NetworkSettings", {}).get("Ports", {}).get("80/tcp") or []
+        return any(
+            binding.get("HostPort") == "80" and binding.get("HostIp", "") in ("", "0.0.0.0", "::")
+            for binding in bindings
+        )
+
+    def resolve_docker_root_caddyfile(self, caddy: dict, caddy_config: str) -> tuple[Path, bool]:
         mounts = caddy.get("Mounts", [])
         config_path = Path(caddy_config)
         parent_dest = str(config_path.parent)
         exact_mounts = [mount for mount in mounts if mount.get("Destination") == caddy_config]
         parent_mounts = [mount for mount in mounts if mount.get("Destination") == parent_dest]
+        for mount in mounts:
+            if mount.get("Destination", "").startswith(caddy_config + "/"):
+                raise Unsupported("额外挂载遮蔽 Caddyfile 入口")
         if exact_mounts:
-            raise Unsupported("Caddyfile 单文件挂载无法在容器运行时原子更新；请改用配置目录 bind mount 或手动接入")
+            if len(exact_mounts) != 1 or exact_mounts[0].get("Type") != "bind":
+                raise Unsupported("无法唯一确定 Docker Caddy 的宿主机 Caddyfile bind mount")
+            root = Path(exact_mounts[0]["Source"])
+            self.safe(root)
+            return root, True
         if len(parent_mounts) != 1 or parent_mounts[0].get("Type") != "bind":
             raise Unsupported("无法唯一确定 Docker Caddy 的宿主机 Caddyfile bind mount")
         selected = parent_mounts[0]
         root = Path(selected["Source"]) / config_path.name
-        for mount in mounts:
-            if mount.get("Destination", "").startswith(caddy_config + "/"):
-                raise Unsupported("额外挂载遮蔽 Caddyfile 入口")
         self.safe(root)
-        return root
+        return root, False
+
+    def _build_site_plan(self, *, caddy: dict | None, network: dict | None, root: Path,
+                         port: int, connect_host: str, caddy_config: str,
+                         upstream: str, adapted: dict, root_text: str,
+                         snapshots: dict[Path, Snapshot], target_kind: str,
+                         single_file_mount: bool, http_80_owned: bool) -> Plan:
+        domain = self.requested_domain or ""
+        if not domain or not valid_domain(domain):
+            prefix = "向已有 Docker Caddy 新增独立站点" if caddy is not None else "自动接入宿主机 Caddy "
+            raise Unsupported(f"{prefix}需要指定有效域名或 IPv4（例如 relay.example.com）")
+        backend = self.backend_now()
+        secret = self.check_backend(backend, snapshots)
+        if backend is None and not self.runner.check_loopback_port(self.local_port):
+            raise Unsupported(f"本机回环端口 127.0.0.1:{self.local_port} 不可用")
+        if network is not None:
+            self.check_network_alias_collision(network, backend)
+        ip_tls = False
+        if self.reuse_site:
+            if is_ipv4_address(domain):
+                raise Unsupported("复用已有站点需要指定域名，不能直接使用 IPv4")
+            reusable = find_reusable_sites(root_text, adapted)
+            if not any(item.lower() == domain.lower() for item in reusable):
+                raise Unsupported(f"已有 Caddy 站点 {domain} 含不支持的路由或可能与 /agent、/d/*、/healthz 冲突，无法自动复用")
+            canonical_domain = next(item for item in reusable if item.lower() == domain.lower())
+            domain = canonical_domain
+            managed_present, _expected = inspect_site_managed_block(root_text, domain, upstream)
+        else:
+            if is_ipv4_address(domain):
+                if not http_80_owned:
+                    raise Unsupported("向已有 Caddy 添加 IP 证书站点需要该 Caddy 占用 80 端口；请指定独立域名")
+                ip_tls = True
+            expected_block = managed_site_block(domain, upstream, ip_tls=ip_tls)
+            managed_present = inspect_managed_block(root_text, expected_block)
+            if not managed_present and adapted_host_conflicts(adapted, domain):
+                if ip_tls:
+                    raise Unsupported(f"已有 Caddy 已占用 {domain} 入口，无法自动签发 IP 证书；请改用独立子域名或复用已有 HTTPS 站点")
+                scope = "Docker Caddy" if caddy is not None else "宿主机 Caddy"
+                raise Unsupported(f"已有 {scope} 已配置站点 {domain}；请改用独立子域名（例如 relay.{domain}）或选择复用已有站点")
+        if managed_present and backend is None:
+            raise Unsupported("已有托管配置块缺少匹配后端，拒绝替换")
+        return Plan(caddy, network, root, None, None, domain, port, connect_host,
+                    "https://" + domain + (f":{port}" if port != 443 else ""), backend, secret,
+                    snapshots, (), metadata_digest(caddy) if caddy is not None else None,
+                    digest(json.dumps(network, sort_keys=True).encode()) if network is not None else None,
+                    metadata_digest(backend) if backend else None,
+                    target_kind=target_kind, caddy_config=caddy_config, upstream=upstream,
+                    managed_block_present=managed_present, original_root_text=root_text,
+                    single_file_mount=single_file_mount, reuse_site=self.reuse_site, ip_tls=ip_tls)
 
     def build_docker_site_plan(self, caddy: dict) -> Plan:
-        domain = self.requested_domain or ""
-        if not domain or not valid_domain(domain) or is_ipv4_address(domain):
-            raise Unsupported("向已有 Docker Caddy 新增独立站点需要指定域名（例如 relay.example.com）；无域名可返回选择停止已有 Caddy 后按独占模式安装")
         caddy_config = self.extract_caddy_config_path(caddy)
-        root = self.resolve_docker_root_caddyfile(caddy, caddy_config)
+        root, single_file_mount = self.resolve_docker_root_caddyfile(caddy, caddy_config)
         self.acquire_lock(root.parent, directory=True)
         snapshots: dict[Path, Snapshot] = {}
         root_text, snapshots[root] = self.read_snapshot(root)
@@ -768,29 +1075,16 @@ class AutoProxy:
         host_net = caddy.get("HostConfig", {}).get("NetworkMode") == "host"
         network = None if host_net else self.resolve_docker_bridge_network(caddy)
         upstream = f"127.0.0.1:{self.local_port}" if host_net else f"{self.backend_name}:8790"
-        expected_block = managed_site_block(domain, upstream)
-        managed_present = inspect_managed_block(root_text, expected_block)
-        backend = self.backend_now()
-        secret = self.check_backend(backend, snapshots)
-        if backend is None and not self.runner.check_loopback_port(self.local_port):
-            raise Unsupported(f"本机回环端口 127.0.0.1:{self.local_port} 不可用")
-        if managed_present and backend is None:
-            raise Unsupported("已有托管配置块缺少匹配后端，拒绝替换")
-        if network is not None:
-            self.check_network_alias_collision(network, backend)
         try:
             adapted = json.loads(self.runner.run(["docker", "exec", caddy["Id"], "caddy", "adapt", "--config", caddy_config, "--adapter", "caddyfile"]))
         except ValueError as error:
             raise Unsupported("Caddy adapt 没有返回有效配置") from error
-        if not managed_present and adapted_host_conflicts(adapted, domain):
-            raise Unsupported(f"已有 Docker Caddy 已配置站点 {domain}；请改用独立子域名（例如 relay.{domain}）或选择手动接入")
-        return Plan(caddy, network, root, None, None, domain, port, connect_host,
-                    "https://" + domain + (f":{port}" if port != 443 else ""), backend, secret,
-                    snapshots, (), metadata_digest(caddy),
-                    digest(json.dumps(network, sort_keys=True).encode()) if network is not None else None,
-                    metadata_digest(backend) if backend else None,
-                    target_kind="docker-site", caddy_config=caddy_config, upstream=upstream,
-                    managed_block_present=managed_present, original_root_text=root_text)
+        return self._build_site_plan(
+            caddy=caddy, network=network, root=root, port=port, connect_host=connect_host,
+            caddy_config=caddy_config, upstream=upstream, adapted=adapted, root_text=root_text,
+            snapshots=snapshots, target_kind="docker-site", single_file_mount=single_file_mount,
+            http_80_owned=self.docker_owns_http_port(caddy),
+        )
 
     def discover_host_caddy(self) -> Plan:
         caddy_bin = self.resolved_caddy_bin()
@@ -800,34 +1094,63 @@ class AutoProxy:
             raise Unsupported("未检测到运行中的宿主机 systemd Caddy 服务") from error
         if state != "active":
             raise Unsupported("宿主机 caddy.service 未处于运行状态")
-        domain = self.requested_domain or ""
-        if not domain or not valid_domain(domain) or is_ipv4_address(domain):
-            raise Unsupported("自动接入宿主机 Caddy 需要指定域名（例如 relay.example.com）；无域名可返回选择停止 caddy.service 后按独占模式安装")
         root = self.host_caddyfile
         self.safe(root)
         self.acquire_lock(root.parent, directory=True)
         snapshots: dict[Path, Snapshot] = {}
         root_text, snapshots[root] = self.read_snapshot(root)
         upstream = f"127.0.0.1:{self.local_port}"
-        expected_block = managed_site_block(domain, upstream)
-        managed_present = inspect_managed_block(root_text, expected_block)
-        backend = self.backend_now()
-        secret = self.check_backend(backend, snapshots)
-        if backend is None and not self.runner.check_loopback_port(self.local_port):
-            raise Unsupported(f"本机回环端口 127.0.0.1:{self.local_port} 不可用")
-        if managed_present and backend is None:
-            raise Unsupported("已有托管配置块缺少匹配后端，拒绝替换")
         try:
             adapted = json.loads(self.runner.run([caddy_bin, "adapt", "--config", str(root), "--adapter", "caddyfile"], timeout=20))
         except ValueError as error:
             raise Unsupported("宿主机 Caddy adapt 没有返回有效配置") from error
-        if not managed_present and adapted_host_conflicts(adapted, domain):
-            raise Unsupported(f"宿主机 Caddy 已配置站点 {domain}；请改用独立子域名（例如 relay.{domain}）或选择手动接入")
-        return Plan(None, None, root, None, None, domain, 443, "127.0.0.1",
-                    f"https://{domain}", backend, secret, snapshots, (), None, None,
-                    metadata_digest(backend) if backend else None,
-                    target_kind="host-site", caddy_config=str(root), upstream=upstream,
-                    managed_block_present=managed_present, original_root_text=root_text)
+        return self._build_site_plan(
+            caddy=None, network=None, root=root, port=443, connect_host="127.0.0.1",
+            caddy_config=str(root), upstream=upstream, adapted=adapted, root_text=root_text,
+            snapshots=snapshots, target_kind="host-site", single_file_mount=False,
+            http_80_owned=True,
+        )
+
+    def list_reusable_sites(self) -> list[str]:
+        self.safe(self.backup_root, missing=True, directory=True)
+        self.ensure_local_docker()
+        raw_ids = self.runner.run(["docker", "ps", "--format", "{{.ID}}"]).split()
+        caddy_containers: list[dict] = []
+        for identifier in raw_ids:
+            if not re.fullmatch(r"[a-f0-9]{12,64}", identifier):
+                continue
+            container = self.inspect(identifier)
+            if self.is_caddy_container(container):
+                caddy_containers.append(container)
+        if len(caddy_containers) > 1:
+            raise Unsupported("检测到多个运行中的 Docker Caddy 容器，不能自动选择")
+        if len(caddy_containers) == 1:
+            caddy = caddy_containers[0]
+            caddy_config = self.extract_caddy_config_path(caddy)
+            root, _single = self.resolve_docker_root_caddyfile(caddy, caddy_config)
+            self.acquire_lock(root.parent, directory=True)
+            root_text, _snap = self.read_snapshot(root)
+            try:
+                adapted = json.loads(self.runner.run(["docker", "exec", caddy["Id"], "caddy", "adapt", "--config", caddy_config, "--adapter", "caddyfile"]))
+            except ValueError as error:
+                raise Unsupported("Caddy adapt 没有返回有效配置") from error
+            return find_reusable_sites(root_text, adapted)
+        caddy_bin = self.resolved_caddy_bin()
+        try:
+            state = self.runner.run(["systemctl", "is-active", "caddy"], timeout=10).strip()
+        except Failure as error:
+            raise Unsupported("未检测到运行中的宿主机 systemd Caddy 服务") from error
+        if state != "active":
+            raise Unsupported("宿主机 caddy.service 未处于运行状态")
+        root = self.host_caddyfile
+        self.safe(root)
+        self.acquire_lock(root.parent, directory=True)
+        root_text, _snap = self.read_snapshot(root)
+        try:
+            adapted = json.loads(self.runner.run([caddy_bin, "adapt", "--config", str(root), "--adapter", "caddyfile"], timeout=20))
+        except ValueError as error:
+            raise Unsupported("宿主机 Caddy adapt 没有返回有效配置") from error
+        return find_reusable_sites(root_text, adapted)
 
     def discover_legacy_docker(self) -> Plan:
         self.safe(self.legacy_dir, directory=True)
@@ -978,23 +1301,27 @@ class AutoProxy:
                               "确认自动执行？[y/N]：")
                 elif target_kind == "docker-site":
                     network_desc = f"{plan.network['Name']} ({plan.network['Id'][:12]})" if plan.network is not None else "宿主机网络 (host)"
-                    tty.write("\n自动接入方案（向已有 Docker Caddy 添加独立 Relay 站点，保留原有站点）：\n"
+                    action_title = "复用已有 Docker Caddy 站点挂载 Relay 路由（仅接管 /agent、/d/*、/healthz）" if plan.reuse_site else "向已有 Docker Caddy 添加独立 Relay 站点，保留原有站点"
+                    site_label = "复用站点" if plan.reuse_site else "新增站点"
+                    tty.write(f"\n自动接入方案（{action_title}）：\n"
                               f"  现有 Caddy：{plan.caddy.get('Name', '').lstrip('/')} ({plan.caddy['Id'][:12]})\n"
                               f"  现有网络：{network_desc}\n"
-                              f"  新增站点：{plan.url}\n"
+                              f"  {site_label}：{plan.url}\n"
                               f"  后端：{self.backend_name}（{'复用已核验容器及原密钥' if plan.backend else '新建独立容器'}）\n"
                               f"  镜像：{IMAGE}\n"
                               f"  回环端口：127.0.0.1:{self.local_port} → 8790\n"
                               f"  {'复用' if plan.backend else '新增'}密钥文件：{self.env_file}（目录0700 / 文件0600）\n"
-                              f"  {'复用' if plan.managed_block_present else '更新'}配置：{plan.root}\n"
+                              f"  {'复用' if plan.managed_block_present else '更新'}配置：{plan.root}{'（单文件挂载原地更新）' if plan.single_file_mount else ''}\n"
                               f"  新增私有备份：{self.backup_root}/<事务ID>\n"
                               f"  上游：{plan.upstream}\n"
                               "  完成后原生校验并平滑 reload；失败尝试恢复本次变更。\n"
                               "确认自动执行？[y/N]：")
                 else:
-                    tty.write("\n自动接入方案（向已有宿主机 Caddy 添加独立 Relay 站点，保留原有站点）：\n"
+                    action_title = "复用已有宿主机 Caddy 站点挂载 Relay 路由（仅接管 /agent、/d/*、/healthz）" if plan.reuse_site else "向已有宿主机 Caddy 添加独立 Relay 站点，保留原有站点"
+                    site_label = "复用站点" if plan.reuse_site else "新增站点"
+                    tty.write(f"\n自动接入方案（{action_title}）：\n"
                               "  现有 Caddy：宿主机 systemd 服务 caddy.service\n"
-                              f"  新增站点：{plan.url}\n"
+                              f"  {site_label}：{plan.url}\n"
                               f"  后端：{self.backend_name}（{'复用已核验容器及原密钥' if plan.backend else '新建独立容器'}）\n"
                               f"  镜像：{IMAGE}\n"
                               f"  回环端口：127.0.0.1:{self.local_port} → 8790\n"
@@ -1009,6 +1336,103 @@ class AutoProxy:
                 return answer.endswith("\n") and answer.strip().lower() == "y"
         except (OSError, EOFError):
             return False
+
+    def write_root_in_place(self, plan: Plan, new_text: str, expected_snapshot: Snapshot) -> Snapshot:
+        self.safe(plan.root)
+        fd = os.open(plan.root, os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o022 or info.st_nlink != 1
+                    or (info.st_ino, info.st_dev) != (expected_snapshot.inode, expected_snapshot.device)
+                    or stat.S_IMODE(info.st_mode) != expected_snapshot.mode):
+                raise Failure("Caddyfile 在写入前发生变化，拒绝原地覆盖")
+            encoded = new_text.encode("utf-8")
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, os.SEEK_SET)
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return self.read_snapshot(plan.root)[1]
+
+    def write_root(self, plan: Plan, new_text: str, *, expected_snapshot: Snapshot | None = None) -> Snapshot:
+        if plan.single_file_mount:
+            return self.write_root_in_place(plan, new_text, expected_snapshot or plan.snapshots[plan.root])
+        return self.atomic_replace_root(plan, new_text)
+
+    def pre_validate_root(self, plan: Plan, candidate_text: str) -> None:
+        if plan.target_kind == "host-site" or plan.caddy is None:
+            return
+        self.runner.run(
+            ["docker", "exec", "-i", plan.caddy["Id"], "caddy", "validate", "--config", "-", "--adapter", "caddyfile"],
+            timeout=30,
+            input_text=candidate_text,
+        )
+
+    def can_offer_local_docker_proxy(self) -> bool:
+        for name in ("http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                     "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+            if name in os.environ:
+                return False
+        if self.docker_proxy_dropin.exists() or self.docker_proxy_dropin.is_symlink():
+            return False
+        try:
+            self.safe(self.docker_proxy_dropin, missing=True)
+        except Unsupported:
+            return False
+        if not self.runner.check_local_proxy(LOCAL_PROXY_PORT):
+            return False
+        try:
+            proxies = self.runner.run(["docker", "info", "--format", "{{.HTTPProxy}}|{{.HTTPSProxy}}"], timeout=5).strip()
+        except Failure:
+            return False
+        return proxies == "|"
+
+    def confirm_docker_proxy(self) -> bool:
+        try:
+            with self.tty_factory() as tty:
+                tty.write("\n检测到拉取镜像超时或失败，本机代理 http://127.0.0.1:7890 可用但 Docker 守护进程未配置代理。\n"
+                          f"是否写入 {self.docker_proxy_dropin} 并重启 Docker 服务后重试？\n"
+                          "警告：重启 Docker 会短暂中断当前运行中的所有容器。\n"
+                          "确认配置 Docker 代理并重启重试？[y/N]：")
+                tty.flush()
+                answer = tty.readline(32)
+                return answer.endswith("\n") and answer.strip().lower() == "y"
+        except (OSError, EOFError):
+            return False
+
+    def configure_local_docker_proxy(self) -> None:
+        dropin = self.docker_proxy_dropin
+        self.safe(dropin, missing=True)
+        missing_dirs: list[Path] = []
+        current = dropin.parent
+        while not current.exists():
+            missing_dirs.append(current)
+            current = current.parent
+        for directory in reversed(missing_dirs):
+            os.mkdir(directory, 0o755)
+            self.safe(directory, directory=True)
+        content = (
+            "[Service]\n"
+            f'Environment="HTTP_PROXY=http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"\n'
+            f'Environment="HTTPS_PROXY=http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"\n'
+            f'Environment="NO_PROXY={DOCKER_NO_PROXY}"\n'
+        )
+        fd = os.open(dropin, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        try:
+            encoded = content.encode("utf-8")
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(encoded)
+                stream.flush()
+                os.fsync(fd)
+        finally:
+            os.close(fd)
+        self.runner.run(["systemctl", "daemon-reload"], timeout=30)
+        self.runner.run(["systemctl", "restart", "docker"], timeout=60)
 
     def atomic_replace_root(self, plan: Plan, new_text: str) -> Snapshot:
         self.safe(plan.root)
@@ -1148,7 +1572,18 @@ class AutoProxy:
             self.mkdir_private(self.backend_dir, backend=True)
             self.write_new(self.env_file, f"RELAY_SECRET={secret}\nRELAY_HOST=0.0.0.0\nRELAY_PORT=8790\n", track=True)
             self.say("正在拉取后端镜像（最长180秒）……")
-            self.runner.run(["docker", "pull", IMAGE], timeout=180)
+            try:
+                self.runner.run(["docker", "pull", IMAGE], timeout=180)
+            except CommandTimeout as error:
+                if not self._docker_proxy_retried and self.can_offer_local_docker_proxy():
+                    self.pull_proxy_recoverable = True
+                    raise CommandTimeout("拉取后端镜像超时；检测到本机代理 127.0.0.1:7890 可用，但 Docker 守护进程未配置代理") from error
+                raise CommandTimeout("拉取后端镜像超时；请检查网络或 Docker 代理配置后重试") from error
+            except Failure as error:
+                if not self._docker_proxy_retried and self.can_offer_local_docker_proxy():
+                    self.pull_proxy_recoverable = True
+                    raise Failure("拉取后端镜像失败；检测到本机代理 127.0.0.1:7890 可用，但 Docker 守护进程未配置代理", diagnostic=error.diagnostic) from error
+                raise
             self.assert_sources_current(plan)
             self.backend_attempted = True
             # create then start makes the immutable ID available before startup.
@@ -1181,10 +1616,20 @@ class AutoProxy:
                 self.fragment_written = True
                 self.write_new(plan.fragment, self.fragment_content, track=True)
         elif not plan.managed_block_present:
+            if plan.reuse_site:
+                _present, route_block = inspect_site_managed_block(plan.original_root_text or "", plan.domain, plan.upstream)
+                updated_text = insert_site_managed_block(plan.original_root_text or "", plan.domain, route_block)
+            else:
+                updated_text = append_managed_block(
+                    plan.original_root_text or "",
+                    managed_site_block(plan.domain, plan.upstream, ip_tls=plan.ip_tls),
+                )
+            if plan.single_file_mount:
+                self.stage = "预校验 Caddy 配置"
+                self.pre_validate_root(plan, updated_text)
             self.stage = "写入托管站点配置"
             self.root_modified = True
-            updated_text = append_managed_block(plan.original_root_text or "", managed_site_block(plan.domain, plan.upstream))
-            self.replaced_root_snapshot = self.atomic_replace_root(plan, updated_text)
+            self.replaced_root_snapshot = self.write_root(plan, updated_text)
         self.stage = "Caddy validate"
         self.say("[4/5] 原生校验 Caddy 并平滑 reload。")
         self.caddy_command("validate")
@@ -1242,7 +1687,11 @@ class AutoProxy:
                     return
                 if self.replaced_root_snapshot is not None and current_snapshot != self.replaced_root_snapshot:
                     raise Failure("Caddyfile 已被其他进程修改，拒绝覆盖恢复")
-                self.atomic_replace_root(plan, plan.original_root_text or "")
+                self.write_root(
+                    plan,
+                    plan.original_root_text or "",
+                    expected_snapshot=self.replaced_root_snapshot or plan.snapshots[plan.root],
+                )
                 self.replaced_root_snapshot = None
                 self.caddy_command("validate")
                 self.caddy_command("reload")
@@ -1304,7 +1753,7 @@ class AutoProxy:
             except (Unsupported, Failure) as error:
                 self.say(f"不支持自动接入：{error}；未修改配置。")
                 return 2
-            if not self.confirm(self.plan):
+            if not self._auto_confirmed and not self.confirm(self.plan):
                 self.say("已取消；未修改现有配置或创建后端。")
                 return 3
             try:
@@ -1312,7 +1761,7 @@ class AutoProxy:
             except (Unsupported, Failure) as error:
                 self.say(f"不支持自动接入：{error}；未修改配置。")
                 return 2
-            if self.plan.target_kind == "docker-fragment":
+            if self.plan.target_kind == "docker-fragment" or self.plan.reuse_site:
                 self.stage = "原站点 HEAD 预检"
                 before = self.head_root()
                 secret = self.provision(self.plan)
@@ -1330,6 +1779,7 @@ class AutoProxy:
             signum = error.signum if isinstance(error, Cancelled) else signal.SIGINT if isinstance(error, KeyboardInterrupt) else None
             for value in handlers:
                 signal.signal(value, signal.SIG_IGN)
+            should_retry_proxy = signum is None and self.pull_proxy_recoverable and not self._docker_proxy_retried
             failures = self.rollback()
             if failures:
                 self.say("自动接入失败；回滚未完全成功：" + "；".join(failures) + "。")
@@ -1341,6 +1791,21 @@ class AutoProxy:
                 self.say(f"失败原因：{error}。")
             if self.backup is not None:
                 self.say(f"私有备份保留于：{self.backup}")
+            if should_retry_proxy and not failures and self.confirm_docker_proxy():
+                try:
+                    self.configure_local_docker_proxy()
+                except (Unsupported, Failure) as proxy_error:
+                    self.say(f"配置 Docker 代理失败：{proxy_error}。")
+                    return 1
+                self._docker_proxy_retried = True
+                self._auto_confirmed = True
+                self._reset_transaction_state()
+                if self.lock_fd is not None:
+                    os.close(self.lock_fd)
+                    self.lock_fd = None
+                for signum_item, handler in handlers.items():
+                    signal.signal(signum_item, handler)
+                return self.execute()
             return 128 + signum if signum else 1
         finally:
             if self.lock_fd is not None:
@@ -1355,14 +1820,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--legacy-dir", default="/opt/claude-remote-relay", help="现有 Compose 部署的绝对目录（legacy 模式使用）")
     parser.add_argument("--mode", choices=("legacy", "auto"), default="legacy", help="检测模式：legacy（仅检查 legacy-dir）或 auto（检测任意 Docker Caddy 或宿主机 systemd Caddy）")
     parser.add_argument("--domain", default="", help="可选：Relay 访问域名（用于向已有 Caddy 新增独立站点）")
+    parser.add_argument("--reuse-site", action="store_true", help="将 Relay 路由（/agent、/d/*、/healthz）挂载到已有 HTTPS 站点")
+    parser.add_argument("--list-sites", action="store_true", help="只读输出可复用的已有 HTTPS 站点列表（JSON）")
     arguments = parser.parse_args(argv)
     if os.geteuid() != 0:
         print("自动接入需要 root 权限。", file=sys.stderr)
         return 1
+    if arguments.list_sites:
+        helper = AutoProxy(Path(arguments.legacy_dir), mode=arguments.mode)
+        try:
+            sites = helper.list_reusable_sites()
+        except (Unsupported, Failure):
+            print(json.dumps({"sites": []}))
+            return 2
+        finally:
+            if helper.lock_fd is not None:
+                os.close(helper.lock_fd)
+                helper.lock_fd = None
+        print(json.dumps({"sites": sites}))
+        return 0
     health_timeout = 90.0 if arguments.mode == "auto" else 45.0
     return AutoProxy(Path(arguments.legacy_dir), mode=arguments.mode,
                      requested_domain=arguments.domain or None,
-                     health_timeout=health_timeout).execute()
+                     health_timeout=health_timeout,
+                     reuse_site=arguments.reuse_site).execute()
 
 
 if __name__ == "__main__":

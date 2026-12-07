@@ -68,6 +68,24 @@ can_retry_helper_via_local_proxy() {
   return 0
 }
 
+# 使用局部回退代理下载指定 URL 到目标安全临时文件（不输出原始 curl 错误）。
+curl_to_file_with_local_proxy_fallback() {
+  local url=$1 dest=$2 label=$3 status=0
+  curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 "$url" -o "$dest" </dev/null 3<&- 2>/dev/null || status=$?
+  case "$status" in
+    5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)
+      if can_retry_helper_via_local_proxy && [ -f "$dest" ] && [ ! -L "$dest" ] && [ -O "$dest" ]; then
+        if : > "$dest"; then
+          warn "${label}遇到网络错误（curl ${status}）；仅本次下载通过 http://127.0.0.1:7890 重试（上限 20 秒）"
+          status=0
+          curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 --proxy http://127.0.0.1:7890 "$url" -o "$dest" </dev/null 3<&- 2>/dev/null || status=$?
+        fi
+      fi
+      ;;
+  esac
+  return "$status"
+}
+
 run_auto_proxy() {
   local helper="" local_dir="" status
   local -a helper_command
@@ -97,19 +115,7 @@ run_auto_proxy() {
     log "正在下载自动接入工具（连接上限 5 秒，每次下载上限 20 秒；最多尝试 2 次）"
     status=0
     # 不输出 curl 的原始错误，避免代理地址或凭据进入安装日志。
-    curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- 2>/dev/null || status=$?
-    case "$status" in
-      5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)
-        if can_retry_helper_via_local_proxy && valid_auto_proxy_tmp "$auto_proxy_tmp"; then
-          # 再次核验归属与非软链后丢弃首请求的部分内容，不执行残缺 helper。
-          if : > "$auto_proxy_tmp"; then
-            warn "下载遇到网络错误（curl ${status}）；仅本次下载通过 http://127.0.0.1:7890 重试（上限 20 秒）"
-            status=0
-            curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 --proxy http://127.0.0.1:7890 "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- 2>/dev/null || status=$?
-          fi
-        fi
-        ;;
-    esac
+    curl_to_file_with_local_proxy_fallback "$RAW_BASE/auto-proxy.py" "$auto_proxy_tmp" "下载" || status=$?
     if [ "$status" -ne 0 ] || ! valid_auto_proxy_tmp "$auto_proxy_tmp" || [ ! -s "$auto_proxy_tmp" ]; then
       cleanup_auto_proxy
       warn "下载自动接入工具失败；可选择 2 查看手动步骤"
@@ -828,14 +834,14 @@ print_conflict_details() {
 
 stop_conflicting_services() {
   local confirm unit idx cid attempt
-  local confirmed_units="${conflict_systemd_units[*]}" confirmed_ids="${conflict_docker_ids[*]}"
-  local confirmed_names="${conflict_docker_names[*]}" confirmed_host=$conflict_docker_host
+  local confirmed_units="${conflict_systemd_units[*]:-}" confirmed_ids="${conflict_docker_ids[*]:-}"
+  local confirmed_names="${conflict_docker_names[*]:-}" confirmed_host=$conflict_docker_host
   [ "$conflict_stoppable" -eq 1 ] || return 2
   printf '\n即将停止以下占用端口的服务以释放端口：\n' >&2
-  for unit in "${conflict_systemd_units[@]}"; do
+  for unit in ${conflict_systemd_units[@]+"${conflict_systemd_units[@]}"}; do
     printf '  - systemd 服务：%s（执行 systemctl disable --now -- %s）\n' "$unit" "$unit" >&2
   done
-  for idx in "${!conflict_docker_ids[@]}"; do
+  for idx in ${conflict_docker_ids[@]+"${!conflict_docker_ids[@]}"}; do
     printf '  - Docker 容器：%s（%s；取消自动重启并停止）\n' "${conflict_docker_names[$idx]}" "${conflict_docker_ids[$idx]}" >&2
   done
   warn "停止这些服务会中断它们当前代理的网站或业务。"
@@ -852,17 +858,17 @@ stop_conflicting_services() {
       ;;
   esac
   inspect_port_conflicts "$@"
-  if [ "$confirmed_units" != "${conflict_systemd_units[*]}" ] || [ "$confirmed_ids" != "${conflict_docker_ids[*]}" ] || \
-     [ "$confirmed_names" != "${conflict_docker_names[*]}" ] || [ "$confirmed_host" != "$conflict_docker_host" ]; then
+  if [ "$confirmed_units" != "${conflict_systemd_units[*]:-}" ] || [ "$confirmed_ids" != "${conflict_docker_ids[*]:-}" ] || \
+     [ "$confirmed_names" != "${conflict_docker_names[*]:-}" ] || [ "$confirmed_host" != "$conflict_docker_host" ]; then
     warn "确认期间端口占用方已变化，未停止服务；请重新选择。"
     print_conflict_details
     return 2
   fi
-  for unit in "${conflict_systemd_units[@]}"; do
+  for unit in ${conflict_systemd_units[@]+"${conflict_systemd_units[@]}"}; do
     log "停止并禁用 systemd 服务：${unit}"
     systemctl disable --now -- "$unit" >/dev/null 2>&1 || warn "停止 systemd 服务 ${unit} 失败，请手动检查"
   done
-  for idx in "${!conflict_docker_ids[@]}"; do
+  for idx in ${conflict_docker_ids[@]+"${!conflict_docker_ids[@]}"}; do
     cid=${conflict_docker_ids[$idx]}
     log "停止 Docker 容器：${conflict_docker_names[$idx]}（${cid}）"
     if conflict_docker update --restart=no "$cid" >/dev/null 2>&1; then
@@ -913,8 +919,8 @@ ensure_docker_for_auto_proxy() {
 }
 
 choose_https_port() {
-  local choice recommended="" candidate http_busy=0 allow_port=1 status extra_hint="" stop_status target_domain candidate_domain
-  local -a busy_ports=()
+  local choice recommended="" candidate http_busy=0 allow_port=1 status extra_hint="" stop_status target_domain candidate_domain reuse_flag="" sites_json="" site_line="" idx=0
+  local -a busy_ports=() sites_list=()
   [ "$is_upgrade" -eq 0 ] && [ "$non_interactive" -eq 0 ] || return 1
   # 独立 FD 不消费 curl 管道中的脚本；EXIT/INT/TERM trap 均会关闭它。
   { exec 3</dev/tty; } 2>/dev/null || return 1
@@ -989,8 +995,9 @@ choose_https_port() {
           continue
         fi
         target_domain=$domain
+        reuse_flag=""
         if is_ipv4 "$target_domain"; then
-          printf '\n向已有 Caddy 新增独立 Relay 站点建议使用域名（例如 relay.example.com，需先将 A 记录指向 %s）。\n' "$target_domain" >&2
+          printf '\n向已有 Caddy 接入可使用新域名，或直接回车尝试以 IP 证书（%s）自动接入。\n' "$target_domain" >&2
           printf '请输入接入域名（例如 relay.example.com；直接回车沿用 %s）：' "$target_domain" >&2
           if ! IFS= read -r -u 3 candidate_domain; then
             exec 3<&-
@@ -1005,14 +1012,68 @@ choose_https_port() {
             target_domain=$candidate_domain
           fi
         fi
-        status=0
-        run_auto_proxy --mode auto --domain "$target_domain" || status=$?
-        case "$status" in
-          0 | 3) exec 3<&-; exit 0 ;;
-          2) continue ;;
-          130 | 143) exec 3<&-; exit "$status" ;;
-          *) exec 3<&-; exit 1 ;;
-        esac
+        while :; do
+          status=0
+          if [ -n "$reuse_flag" ]; then
+            run_auto_proxy --mode auto --domain "$target_domain" "$reuse_flag" || status=$?
+          else
+            run_auto_proxy --mode auto --domain "$target_domain" || status=$?
+          fi
+          case "$status" in
+            0 | 3) exec 3<&-; exit 0 ;;
+            2)
+              sites_json=""
+              sites_list=()
+              if [ -z "$reuse_flag" ]; then
+                sites_json=$(run_auto_proxy --mode auto --list-sites 2>/dev/null || true)
+                if [ -n "$sites_json" ] && command -v python3 >/dev/null 2>&1; then
+                  while IFS= read -r site_line; do
+                    [ -n "$site_line" ] && sites_list+=("$site_line")
+                  done < <(printf '%s' "$sites_json" | python3 -c 'import json,sys
+try:
+  data=json.load(sys.stdin)
+  for s in data.get("sites", []):
+    if isinstance(s, str) and s:
+      print(s)
+except Exception:
+  pass' 2>/dev/null || true)
+                fi
+              fi
+              if [ "${#sites_list[@]}" -gt 0 ]; then
+                printf '\n检测到以下已有 HTTPS 站点可直接挂载 Relay 路由（仅接管 /agent、/d/*、/healthz，保留原站点其它页面）：\n' >&2
+                for idx in "${!sites_list[@]}"; do
+                  printf '  %d) %s\n' "$((idx + 1))" "${sites_list[$idx]}" >&2
+                done
+                printf '请输入序号 [1-%d] 复用已有站点，输入新域名，或直接回车返回端口选择：' "${#sites_list[@]}" >&2
+                if ! IFS= read -r -u 3 candidate_domain; then
+                  exec 3<&-
+                  die "未收到完整输入，已取消安装；保留现有服务和配置"
+                fi
+                candidate_domain=$(printf '%s' "$candidate_domain" | tr -d '[:space:]')
+                if [ -z "$candidate_domain" ]; then
+                  break
+                elif [[ "$candidate_domain" =~ ^[1-9][0-9]*$ ]] && [ "$candidate_domain" -le "${#sites_list[@]}" ]; then
+                  target_domain=${sites_list[$((candidate_domain - 1))]}
+                  reuse_flag=--reuse-site
+                  continue
+                else
+                  candidate_domain=$(normalize_address "$candidate_domain")
+                  if ! valid_address "$candidate_domain"; then
+                    warn "$address_error"
+                    break
+                  fi
+                  target_domain=$candidate_domain
+                  reuse_flag=""
+                  continue
+                fi
+              fi
+              break
+              ;;
+            130 | 143) exec 3<&-; exit "$status" ;;
+            *) exec 3<&-; exit 1 ;;
+          esac
+        done
+        continue
         ;;
       s | S)
         if [ "$conflict_stoppable" -ne 1 ]; then
@@ -1143,15 +1204,16 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
 fi
 
 fetch_file() {
-  local name=$1 tmp
+  local name=$1 tmp status=0
   tmp=$(mktemp "$INSTALL_DIR/.$name.XXXXXX")
   if [ -n "$script_dir" ] && [ -f "$script_dir/$name" ]; then
     cp "$script_dir/$name" "$tmp"
   else
-    curl -fsSL "$RAW_BASE/$name" -o "$tmp" || {
+    curl_to_file_with_local_proxy_fallback "$RAW_BASE/$name" "$tmp" "下载 $name " || status=$?
+    if [ "$status" -ne 0 ] || [ ! -s "$tmp" ]; then
       rm -f "$tmp"
       die "下载 $RAW_BASE/$name 失败"
-    }
+    fi
   fi
   chmod 644 "$tmp"
   mv "$tmp" "$INSTALL_DIR/$name"
@@ -1200,9 +1262,61 @@ fi
 
 # ---------- 启动 ----------
 
+offer_docker_proxy_and_retry_compose_pull() {
+  local dropin_dir=/etc/systemd/system/docker.service.d
+  local dropin_file=$dropin_dir/http-proxy.conf
+  local proxies="" confirm=""
+  [ "$non_interactive" -eq 0 ] || return 1
+  can_retry_helper_via_local_proxy || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [ ! -e "$dropin_file" ] && [ ! -L "$dropin_file" ] || return 1
+  proxies=$(docker info --format '{{.HTTPProxy}}|{{.HTTPSProxy}}' 2>/dev/null || true)
+  [ "$proxies" = "|" ] || return 1
+  python3 -c 'import socket, sys
+try:
+  with socket.create_connection(("127.0.0.1", 7890), timeout=0.5):
+    sys.exit(0)
+except OSError:
+  sys.exit(1)' </dev/null >/dev/null 2>&1 || return 1
+  if ! exec 3</dev/tty 2>/dev/null; then
+    return 1
+  fi
+  warn "镜像拉取失败，检测到本机代理 http://127.0.0.1:7890 可用但 Docker 守护进程未配置代理。"
+  printf '是否写入 %s 并重启 Docker 服务后重试拉取？\n' "$dropin_file" >&2
+  warn "重启 Docker 会短暂中断当前运行中的所有容器。"
+  printf '确认配置 Docker 代理并重启重试？[y/N]：' >&2
+  if ! IFS= read -r -u 3 confirm; then
+    exec 3<&-
+    return 1
+  fi
+  exec 3<&-
+  case "$confirm" in
+    y | Y) ;;
+    *) return 1 ;;
+  esac
+  if [ -L "$dropin_dir" ] || { [ -e "$dropin_dir" ] && [ ! -d "$dropin_dir" ]; }; then
+    warn "$dropin_dir 路径异常，未修改配置"
+    return 1
+  fi
+  mkdir -p -m 0755 "$dropin_dir"
+  cat >"$dropin_file" <<'PROXY_CONF'
+[Service]
+Environment="HTTP_PROXY=http://127.0.0.1:7890"
+Environment="HTTPS_PROXY=http://127.0.0.1:7890"
+Environment="NO_PROXY=localhost,127.0.0.1,::1,mirror.ccs.tencentyun.com,ccs.tencentyun.com,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+PROXY_CONF
+  chmod 0644 "$dropin_file"
+  systemctl daemon-reload
+  systemctl restart docker
+  docker compose pull
+}
+
 cd "$INSTALL_DIR"
 log "[3/4] 拉取镜像并启动服务"
-docker compose pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
+if ! docker compose pull; then
+  offer_docker_proxy_and_retry_compose_pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
+fi
 docker compose up -d --remove-orphans || die "服务启动失败，请在 $INSTALL_DIR 执行 docker compose logs --tail 50 caddy relay 检查日志"
 
 if [ "$https_port" = 443 ]; then
