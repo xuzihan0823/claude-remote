@@ -121,7 +121,11 @@ try:
             if not chunk:
                 break
             output += chunk
-            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode()) + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
+            prompts = (output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode())
+                       + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode())
+                       + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
+                       + output.count('确认停止以上服务'.encode()) + output.count('请输入接入域名'.encode())
+                       + output.count('是否现在安装并启动 Docker'.encode()))
             if prompts > sent and sent < len(answers):
                 if answers[sent] == '<SIGTERM>':
                     os.killpg(proc.pid, signal.SIGTERM)

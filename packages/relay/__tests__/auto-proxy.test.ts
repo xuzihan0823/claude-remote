@@ -457,3 +457,93 @@ test("auto-proxy: failed original reload is reported honestly with a retained ba
   assert.doesNotMatch(result.output, /本次变更已恢复|cr relay add/);
   assert.equal(result.backupExists, true);
 });
+
+test("auto-proxy (auto): attaches dedicated domain to host systemd Caddy and preserves file mode", (t) => {
+  const result = run(t, { mode: "auto", host_caddy_active: true, requested_domain: "relay.example.com" });
+  assert.deepEqual(result.statuses, [0], result.output);
+  const caddyfile = file(result, "host-etc-caddy/Caddyfile");
+  assert.match(caddyfile, /app\.example\.com/);
+  assert.match(caddyfile, /# BEGIN claude-remote-relay v1\nrelay\.example\.com \{\n    reverse_proxy 127\.0\.0\.1:8790 \{\n        flush_interval -1\n    \}\n\}\n# END claude-remote-relay v1/);
+  assert.equal(result.permissions["host-etc-caddy/Caddyfile"], 0o644);
+  const create = result.calls.find((call) => call[1] === "create");
+  assert.ok(create && !create.includes("--network"));
+  assert.ok(result.calls.some((call) => call[0] === "/fake/caddy" && call[1] === "validate"));
+  assert.ok(result.calls.some((call) => call[0] === "systemctl" && call[1] === "reload" && call[2] === "caddy"));
+  const secret = file(result, "backend/relay.env").match(/^RELAY_SECRET=([a-f0-9]{64})$/m)?.[1];
+  assert.ok(secret);
+  assert.ok(result.output.includes(`cr relay add https://relay.example.com ${secret}`));
+  assert.match(result.terminal, /宿主机 systemd 服务 caddy\.service/);
+});
+
+test("auto-proxy (auto): host systemd Caddy rerun is idempotent and preserves existing block", (t) => {
+  const result = run(t, { mode: "auto", host_caddy_active: true, requested_domain: "relay.example.com", repeat: true });
+  assert.deepEqual(result.statuses, [0, 0], result.output);
+  assert.equal(result.calls.filter((call) => call[1] === "create").length, 1);
+  assert.equal(file(result, "backend/relay.env"), result.firstSecretFile);
+  assert.equal(file(result, "host-etc-caddy/Caddyfile").match(/# BEGIN claude-remote-relay v1/g)?.length, 1);
+});
+
+test("auto-proxy (auto): host systemd Caddy refuses conflicting domain or IPv4 without mutations", (t) => {
+  for (const requested_domain of ["app.example.com", "203.0.113.10"]) {
+    const result = run(t, { mode: "auto", host_caddy_active: true, requested_domain });
+    assert.deepEqual(result.statuses, [2], result.output);
+    unchangedSources(result);
+    noMutation(result);
+  }
+});
+
+test("auto-proxy (auto): host systemd Caddy rolls back modified Caddyfile and backend on reload failure", (t) => {
+  const result = run(t, { mode: "auto", host_caddy_active: true, requested_domain: "relay.example.com", fail: "reload" });
+  assert.deepEqual(result.statuses, [1], result.output);
+  unchangedSources(result);
+  assert.equal(result.permissions["host-etc-caddy/Caddyfile"], 0o644);
+  assert.equal(result.backendExists, false);
+  assert.ok(!("backend/relay.env" in result.files));
+  assert.match(result.output, /本次变更已恢复/);
+});
+
+test("auto-proxy (auto): attaches dedicated domain to external Docker Caddy with directory bind mount", (t) => {
+  const result = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    dir_mount: true,
+    requested_domain: "relay.example.com",
+  });
+  assert.deepEqual(result.statuses, [0], result.output);
+  const caddyfile = file(result, "legacy/Caddyfile");
+  assert.match(caddyfile, /# BEGIN claude-remote-relay v1\nrelay\.example\.com \{\n    reverse_proxy claude-remote-relay-backend:8790 \{/);
+  const create = result.calls.find((call) => call[1] === "create");
+  assert.ok(create && create.includes("--network"));
+  assert.ok(result.calls.some((call) => call[1] === "exec" && call[4] === "validate"));
+  assert.ok(result.calls.some((call) => call[1] === "exec" && call[4] === "reload"));
+  assert.match(result.output, /cr relay add https:\/\/relay\.example\.com /);
+});
+
+test("auto-proxy (auto): attaches dedicated domain to host-network Docker Caddy via loopback upstream", (t) => {
+  const result = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    host_net: true,
+    requested_domain: "relay.example.com",
+  });
+  assert.deepEqual(result.statuses, [0], result.output);
+  const caddyfile = file(result, "legacy/Caddyfile");
+  assert.match(caddyfile, /reverse_proxy 127\.0\.0\.1:8790 \{/);
+  const create = result.calls.find((call) => call[1] === "create");
+  assert.ok(create && !create.includes("--network"));
+  assert.match(result.terminal, /宿主机网络 \(host\)/);
+});
+
+test("auto-proxy (auto): external Docker Caddy rolls back Caddyfile on validate failure", (t) => {
+  const result = run(t, {
+    mode: "auto",
+    external_docker_caddy: true,
+    requested_domain: "relay.example.com",
+    fail: "validate",
+  });
+  assert.deepEqual(result.statuses, [1], result.output);
+  unchangedSources(result);
+  assert.equal(result.backendExists, false);
+  assert.ok(!("backend/relay.env" in result.files));
+  assert.match(result.output, /本次变更已恢复/);
+});
