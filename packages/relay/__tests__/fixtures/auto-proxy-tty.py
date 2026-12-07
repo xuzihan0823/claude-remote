@@ -66,12 +66,16 @@ try:
         elif process.poll() is not None:
             break
 finally:
-    if process.poll() is None:
+    # PTY EIO can precede waitpid observing a normal Darwin process exit.
+    # Give the child a bounded chance to exit before killing its process group.
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    process.wait(timeout=3)
+        process.wait(timeout=3)
     os.close(master)
 print(json.dumps({"status": process.returncode, "output": output.decode(errors="replace"),
                   "sent": sent, "timedOut": timed_out}))

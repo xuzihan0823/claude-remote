@@ -10,6 +10,7 @@ import argparse
 import dataclasses
 import fcntl
 import hashlib
+import importlib.util
 import ipaddress
 import io
 import json
@@ -40,6 +41,60 @@ RESERVED = ("/agent", "/d/*", "/healthz")
 BLOCK_BEGIN = "# BEGIN claude-remote-relay v1"
 BLOCK_END = "# END claude-remote-relay v1"
 HOST_CADDYFILE = Path("/etc/caddy/Caddyfile")
+MIRROR_NAME = "claude-remote-relay-mirror"
+MIRROR_FRAGMENT = MIRROR_NAME + ".caddy"
+MIRROR_ROOT = "/etc/caddy/sites/" + MIRROR_NAME
+MIRROR_PREFIX = "/relay-downloads"
+MIRROR_TEXT = ("# claude-remote relay mirror v1\nhandle_path /relay-downloads/* {\n"
+               "  root * /etc/caddy/sites/claude-remote-relay-mirror\n  file_server\n}\n")
+
+
+def load_image_bundle():
+    spec = importlib.util.spec_from_file_location("relay_image_bundle", Path(__file__).with_name("image-bundle.py"))
+    if spec is None or spec.loader is None:
+        raise Failure("镜像站安装缺少本地镜像校验工具")
+    try:
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    except Exception:
+        raise Failure("镜像站安装缺少可用的本地镜像校验工具") from None
+    return module
+
+
+def check_mirror_route(route: dict) -> None:
+    """Only accept the native adaptation of our exact managed download fragment."""
+    handlers: list[str] = []
+    def walk(value: dict, *, outer: bool = False) -> None:
+        if not isinstance(value, dict):
+            raise Unsupported("镜像下载路由结构不匹配托管模板")
+        if "handler" in value:
+            handler = value["handler"]
+            if handler == "subroute" and set(value) == {"handler", "routes"} and isinstance(value["routes"], list):
+                for child in value["routes"]:
+                    walk(child)
+                return
+            if value == {"handler": "rewrite", "strip_path_prefix": MIRROR_PREFIX}:
+                handlers.append("rewrite")
+                return
+            if value == {"handler": "vars", "root": MIRROR_ROOT}:
+                handlers.append("vars")
+                return
+            if (handler == "file_server" and set(value) <= {"handler", "hide"}
+                    and value.get("hide", []) in ([], [CADDYFILE])):
+                handlers.append("file_server")
+                return
+            raise Unsupported("镜像下载路由包含未知 root、rewrite 或 file_server 设置")
+        allowed = {"handle", "terminal", "group"} | ({"match"} if outer else set())
+        if (set(value) - allowed or not isinstance(value.get("handle"), list)
+                or ("terminal" in value and value["terminal"] is not True)
+                or ("group" in value and not re.fullmatch(r"group[0-9]+", value["group"]))
+                or (outer and value.get("match") != [{"path": [MIRROR_PREFIX + "/*"]}])):
+            raise Unsupported("镜像下载路由包含未知 matcher 或指令")
+        for child in value["handle"]:
+            walk(child)
+    walk(route, outer=True)
+    if len(handlers) != 3 or set(handlers) != {"rewrite", "vars", "file_server"} or handlers[-1] != "file_server":
+        raise Unsupported("镜像下载路由不匹配托管 root 与路径剥离模板")
 
 
 class Unsupported(Exception):
@@ -428,7 +483,8 @@ class AutoProxy:
                  output: TextIO | None = None, health_timeout: float = 45,
                  mode: str = "legacy", requested_domain: str | None = None,
                  host_caddyfile: Path = HOST_CADDYFILE,
-                 caddy_bin: str | None = None):
+                 caddy_bin: str | None = None,
+                 mirror_base: str | None = None, mirror_sha256: str | None = None):
         self.legacy_dir = Path(legacy_dir)
         self.runner = runner or Runner()
         self.backend_dir = backend_dir
@@ -444,6 +500,12 @@ class AutoProxy:
         self.requested_domain = (requested_domain or "").strip() or None
         self.host_caddyfile = Path(host_caddyfile)
         self.caddy_bin = caddy_bin
+        self.mirror_base = os.environ.get("RELAY_IMAGE_MIRROR_BASE", "") if mirror_base is None else mirror_base
+        self.mirror_sha256 = os.environ.get("RELAY_IMAGE_MIRROR_SHA256", "") if mirror_sha256 is None else mirror_sha256
+        self.image_bundle = None
+        self.managed_mirror = False
+        self.business_strip_prefixes: dict[str, str] = {}
+        self.mirror_directory_identity: tuple[Path, int, int, int, int, int] | None = None
         if mode not in ("legacy", "auto"):
             raise ValueError("invalid mode")
         if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,62}", backend_name) or not 1 <= local_port <= 65535:
@@ -694,12 +756,25 @@ class AutoProxy:
         check_root(text)
         entries = tuple(sorted(path.name for path in sites.iterdir()))
         business: list[Directive] = []
+        if MIRROR_FRAGMENT in entries:
+            mirror_path = sites / MIRROR_FRAGMENT
+            mirror_text, snapshots[mirror_path] = self.read_snapshot(mirror_path)
+            if mirror_text != MIRROR_TEXT:
+                raise Unsupported("镜像下载片段不匹配唯一托管模板，拒绝未知 root 或路径")
+            self.managed_mirror = True
         for name in entries:
             path = sites / name
+            if self.managed_mirror and name == MIRROR_NAME:
+                self.safe(path, directory=True)
+                info = path.lstat()
+                self.mirror_directory_identity = (path, info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+                continue
             self.safe(path)
             # Unknown files are refused rather than assuming a future import ignores them.
             if not name.endswith(".caddy"):
                 raise Unsupported("sites 目录包含未知文件或子目录")
+            if self.managed_mirror and name == MIRROR_FRAGMENT:
+                continue
             text, snapshots[path] = self.read_snapshot(path)
             if path == fragment:
                 if text != self.fragment_content:
@@ -707,6 +782,10 @@ class AutoProxy:
             else:
                 business.extend(parse_directives(text))
         check_business(business)
+        self.business_strip_prefixes = {
+            node.words[1]: node.words[1].removesuffix("*").rstrip("/") or "/"
+            for node in business if len(node.words) == 2 and node.words[0] == "handle_path"
+        }
         env = env_values(caddy.get("Config", {}).get("Env", []))
         domain = env.get("RELAY_DOMAIN", "")
         if not valid_domain(domain):
@@ -881,16 +960,36 @@ class AutoProxy:
         return self.discover_host_caddy()
 
     def discover(self) -> Plan:
+        if self.mirror_base or self.mirror_sha256:
+            self.image_bundle = load_image_bundle()
+            try:
+                self.mirror_base = self.image_bundle.validate_settings(self.mirror_base, self.mirror_sha256)
+            except self.image_bundle.ImageBundleError as error:
+                raise Unsupported(str(error)) from None
         if self.mode == "auto":
             return self.discover_auto()
         return self.discover_legacy_docker()
 
-    def audit_adapted(self, value: object, domain: str, managed: bool, guarded: bool = False) -> None:
+    def audit_adapted(self, value: object, domain: str, managed: bool, guarded: bool = False,
+                      strip_prefix: str | None = None) -> None:
         if isinstance(value, list):
             for child in value:
-                self.audit_adapted(child, domain, managed, guarded)
+                self.audit_adapted(child, domain, managed, guarded, strip_prefix)
         elif isinstance(value, dict):
+            if value.get("match") == [{"path": [MIRROR_PREFIX + "/*"]}] and self.managed_mirror:
+                check_mirror_route(value)
+                return
+            if value.get("handler") == "rewrite" and strip_prefix is not None and value == {"handler": "rewrite", "strip_path_prefix": strip_prefix}:
+                return
+            if (value.get("handler") in ("file_server", "rewrite") or "root" in value
+                    or "strip_path_prefix" in value):
+                raise Unsupported("Caddy adapt 包含未知 file_server、root 或 rewrite")
             route_guarded = guarded
+            if "match" in value:
+                strip_prefix = None
+                for path, prefix in self.business_strip_prefixes.items():
+                    if value["match"] == [{"path": [path]}]:
+                        strip_prefix = prefix
             if "match" in value:
                 for matcher in value["match"]:
                     if not isinstance(matcher, dict) or set(matcher) - {"host", "path"}:
@@ -904,9 +1003,18 @@ class AutoProxy:
                     if paths:
                         route_guarded = True
             for child in value.values():
-                self.audit_adapted(child, domain, managed, route_guarded)
+                self.audit_adapted(child, domain, managed, route_guarded, strip_prefix)
+
+    def assert_mirror_directory_current(self) -> None:
+        if self.mirror_directory_identity is not None:
+            path = self.mirror_directory_identity[0]
+            self.safe(path, directory=True)
+            info = path.lstat()
+            if (path, info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid) != self.mirror_directory_identity:
+                raise Unsupported("镜像下载托管目录在检测后发生变化")
 
     def assert_unchanged(self, plan: Plan) -> None:
+        self.assert_mirror_directory_current()
         if plan.caddy is not None:
             if metadata_digest(self.inspect(plan.caddy["Id"])) != plan.metadata_digest:
                 raise Unsupported("确认期间 Caddy 容器或有效配置已变化，请重新检测")
@@ -935,6 +1043,7 @@ class AutoProxy:
         self.safe(self.backup_root, missing=True, directory=True)
 
     def assert_sources_current(self, plan: Plan) -> None:
+        self.assert_mirror_directory_current()
         # Pull/start/health are await boundaries too: don't deploy a stale plan.
         if plan.caddy is not None:
             if metadata_digest(self.inspect(plan.caddy["Id"])) != plan.metadata_digest:
@@ -961,6 +1070,9 @@ class AutoProxy:
     def confirm(self, plan: Plan) -> bool:
         try:
             with self.tty_factory() as tty:
+                if self.mirror_base:
+                    tty.write(f"  镜像来源：{self.mirror_base}（固定 SHA-256 清单；确认后仅导入 Relay，保留 Caddy 缓存）\n"
+                              if plan.backend is None else "  镜像来源：复用已核验的原后端，不下载或升级镜像。\n")
                 target_kind = getattr(plan, "target_kind", "docker-fragment")
                 if target_kind == "docker-fragment":
                     tty.write("\n自动接入方案（复用现有 HTTPS，不新增站点或证书）：\n"
@@ -1147,14 +1259,25 @@ class AutoProxy:
             secret = secrets.token_hex(32)
             self.mkdir_private(self.backend_dir, backend=True)
             self.write_new(self.env_file, f"RELAY_SECRET={secret}\nRELAY_HOST=0.0.0.0\nRELAY_PORT=8790\n", track=True)
-            self.say("正在拉取后端镜像（最长180秒）……")
-            self.runner.run(["docker", "pull", IMAGE], timeout=180)
+            expected_image_id = None
+            if self.image_bundle is not None:
+                try:
+                    acquired = self.image_bundle.acquire_images(self.runner, self.mirror_base, self.mirror_sha256,
+                                                               components=("relay",), output=self.say)
+                    expected_image_id = acquired["relay"]
+                except self.image_bundle.ImageBundleError as error:
+                    raise Failure(str(error)) from None
+            else:
+                self.say("正在拉取后端镜像（最长180秒）……")
+                self.runner.run(["docker", "pull", IMAGE], timeout=180)
             self.assert_sources_current(plan)
             self.backend_attempted = True
             # create then start makes the immutable ID available before startup.
             create_cmd = ["docker", "create", "--name", self.backend_name,
                           "--label", f"{OWNER_LABEL}={OWNER}", "--label", f"{TXN_LABEL}={self.transaction}",
                           "--restart", "unless-stopped", "--env-file", str(self.env_file)]
+            if expected_image_id is not None:
+                create_cmd += ["--pull=never"]
             if plan.network is not None:
                 create_cmd += ["--network", plan.network["Id"], "--network-alias", self.backend_name]
             create_cmd += ["-p", f"127.0.0.1:{self.local_port}:8790", IMAGE]
@@ -1162,7 +1285,10 @@ class AutoProxy:
             if not re.fullmatch(r"[a-f0-9]{64}", identifier):
                 raise Failure("Docker 未返回唯一后端容器 ID")
             self.created_backend_id = identifier
-            self.verify_owned(self.inspect(identifier))
+            created_backend = self.inspect(identifier)
+            self.verify_owned(created_backend)
+            if expected_image_id is not None and created_backend.get("Image") != expected_image_id:
+                raise Failure("新后端实际镜像 ID 与已校验镜像包不匹配，未启动容器")
             self.runner.run(["docker", "start", identifier], timeout=45)
         elif plan.network is not None and plan.network["Name"] not in plan.backend.get("NetworkSettings", {}).get("Networks", {}):
             self.attachment_attempted = True
@@ -1297,7 +1423,7 @@ class AutoProxy:
         def on_signal(signum: int, _frame: object) -> None:
             raise Cancelled(signum)
         try:
-            for signum in (signal.SIGINT, signal.SIGTERM):
+            for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
                 handlers[signum] = signal.signal(signum, on_signal)
             try:
                 self.plan = self.discover()

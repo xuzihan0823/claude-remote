@@ -301,6 +301,33 @@ if [ "$show_proxy_guide" -eq 1 ]; then
   exit 0
 fi
 
+# 镜像站只支持本地完整安装包中的官方固定版本，先校验再执行任何部署变更。
+mirror_enabled=0
+mirror_docker_pinned=0
+image_bundle_helper=""
+pin_mirror_docker() {
+  local endpoint
+  endpoint=$(python3 "$image_bundle_helper" --docker-endpoint </dev/null 3<&-) || die "镜像站模式无法确定有效的本机 Docker 端点"
+  case "$endpoint" in unix:///*) ;; *) die "镜像站模式只支持本机 Unix socket Docker" ;; esac
+  # Only this installer and its children use the pinned daemon; never persist it.
+  export DOCKER_HOST="$endpoint"
+  unset DOCKER_CONTEXT
+  mirror_docker_pinned=1
+}
+if [ -n "${RELAY_IMAGE_MIRROR_BASE:-}" ] || [ -n "${RELAY_IMAGE_MIRROR_SHA256:-}" ]; then
+  [ -z "$arg_image" ] || [ "$arg_image" = "$DEFAULT_IMAGE" ] || die "镜像站模式不支持自定义 --image"
+  case "$arg_version" in '' | latest | 0.1.1) ;; *) die "镜像站模式仅支持官方 latest / 0.1.1 版本" ;; esac
+  command -v python3 >/dev/null || die "镜像站安装需要 Python 3.9 或更新版本"
+  python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' </dev/null 3<&- >/dev/null 2>&1 || die "镜像站安装需要 Python 3.9 或更新版本"
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    image_bundle_helper="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/image-bundle.py"
+  fi
+  [ -n "$image_bundle_helper" ] && [ -f "$image_bundle_helper" ] && [ ! -L "$image_bundle_helper" ] || die "镜像站安装缺少本地镜像校验工具；请使用完整镜像站安装入口"
+  python3 "$image_bundle_helper" --validate-only </dev/null 3<&- || die "镜像站地址或清单摘要无效"
+  mirror_enabled=1
+  if command -v docker >/dev/null; then pin_mirror_docker; fi
+fi
+
 # ---------- 环境检查 ----------
 
 log "[1/4] 检查访问地址和本地端口"
@@ -483,6 +510,10 @@ version=${arg_version:-$(env_get RELAY_VERSION)}
 version=${version:-latest}
 image=${arg_image:-$(env_get RELAY_IMAGE)}
 image=${image:-$DEFAULT_IMAGE}
+if [ "$mirror_enabled" -eq 1 ]; then
+  [ "$image" = "$DEFAULT_IMAGE" ] || die "镜像站模式不支持已有配置中的自定义镜像"
+  case "$version" in latest | 0.1.1) ;; *) die "镜像站模式不支持已有配置中的自定义版本" ;; esac
+fi
 cert_file=$(env_get RELAY_CERT_FILE)
 key_file=$(env_get RELAY_KEY_FILE)
 
@@ -828,11 +859,12 @@ print_conflict_details() {
 
 stop_conflicting_services() {
   local confirm unit idx cid attempt
-  local confirmed_units="${conflict_systemd_units[*]}" confirmed_ids="${conflict_docker_ids[*]}"
-  local confirmed_names="${conflict_docker_names[*]}" confirmed_host=$conflict_docker_host
+  # Bash 3.2 treats an empty array as unset under nounset.
+  local confirmed_units="${conflict_systemd_units[*]-}" confirmed_ids="${conflict_docker_ids[*]-}"
+  local confirmed_names="${conflict_docker_names[*]-}" confirmed_host=$conflict_docker_host
   [ "$conflict_stoppable" -eq 1 ] || return 2
   printf '\n即将停止以下占用端口的服务以释放端口：\n' >&2
-  for unit in "${conflict_systemd_units[@]}"; do
+  for unit in ${conflict_systemd_units[@]+"${conflict_systemd_units[@]}"}; do
     printf '  - systemd 服务：%s（执行 systemctl disable --now -- %s）\n' "$unit" "$unit" >&2
   done
   for idx in "${!conflict_docker_ids[@]}"; do
@@ -852,13 +884,13 @@ stop_conflicting_services() {
       ;;
   esac
   inspect_port_conflicts "$@"
-  if [ "$confirmed_units" != "${conflict_systemd_units[*]}" ] || [ "$confirmed_ids" != "${conflict_docker_ids[*]}" ] || \
-     [ "$confirmed_names" != "${conflict_docker_names[*]}" ] || [ "$confirmed_host" != "$conflict_docker_host" ]; then
+  if [ "$confirmed_units" != "${conflict_systemd_units[*]-}" ] || [ "$confirmed_ids" != "${conflict_docker_ids[*]-}" ] || \
+     [ "$confirmed_names" != "${conflict_docker_names[*]-}" ] || [ "$confirmed_host" != "$conflict_docker_host" ]; then
     warn "确认期间端口占用方已变化，未停止服务；请重新选择。"
     print_conflict_details
     return 2
   fi
-  for unit in "${conflict_systemd_units[@]}"; do
+  for unit in ${conflict_systemd_units[@]+"${conflict_systemd_units[@]}"}; do
     log "停止并禁用 systemd 服务：${unit}"
     systemctl disable --now -- "$unit" >/dev/null 2>&1 || warn "停止 systemd 服务 ${unit} 失败，请手动检查"
   done
@@ -1117,6 +1149,7 @@ if ! command -v docker >/dev/null; then
   log "未检测到 Docker，使用 Docker 官方脚本安装"
   curl -fsSL https://get.docker.com | sh || die "Docker 安装失败，请检查网络或手动安装 Docker 后重试"
 fi
+if [ "$mirror_enabled" -eq 1 ] && [ "$mirror_docker_pinned" -eq 0 ]; then pin_mirror_docker; fi
 systemctl enable --now docker >/dev/null 2>&1 || true
 if ! docker compose version >/dev/null 2>&1; then
   log "安装 docker compose 插件"
@@ -1126,6 +1159,10 @@ if ! docker compose version >/dev/null 2>&1; then
     dnf install -y -q docker-compose-plugin
   fi
   docker compose version >/dev/null 2>&1 || die "缺少 docker compose 插件，请手动安装后重试"
+fi
+if [ "$mirror_enabled" -eq 1 ]; then
+  log "从已固定清单的 HTTPS 镜像站准备官方 Relay 与 Caddy 镜像"
+  python3 "$image_bundle_helper" --components relay,caddy </dev/null 3<&- || die "镜像包校验或导入失败，未写入安装配置；不会回退外网镜像仓库"
 fi
 if [ -z "$secret" ]; then
   secret=$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')
@@ -1202,8 +1239,12 @@ fi
 
 cd "$INSTALL_DIR"
 log "[3/4] 拉取镜像并启动服务"
-docker compose pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
-docker compose up -d --remove-orphans || die "服务启动失败，请在 $INSTALL_DIR 执行 docker compose logs --tail 50 caddy relay 检查日志"
+if [ "$mirror_enabled" -eq 1 ]; then
+  docker compose up -d --remove-orphans --pull never || die "服务启动失败，请在 $INSTALL_DIR 执行 docker compose logs --tail 50 caddy relay 检查日志"
+else
+  docker compose pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
+  docker compose up -d --remove-orphans || die "服务启动失败，请在 $INSTALL_DIR 执行 docker compose logs --tail 50 caddy relay 检查日志"
+fi
 
 if [ "$https_port" = 443 ]; then
   public_url="https://$domain"
