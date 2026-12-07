@@ -591,7 +591,10 @@ class AutoProxy:
         servers = adapted.get("apps", {}).get("http", {}).get("servers", {})
         if len(servers) != 1:
             raise Unsupported("Caddy adapt 后不是单一 HTTP 站点服务")
-        self.audit_adapted(adapted, domain, fragment in snapshots)
+        # TLS connection policies also have a `match` field (SNI), but those
+        # are not HTTP request matchers. Audit only each HTTP server's routes.
+        for server in servers.values():
+            self.audit_adapted(server.get("routes", []), domain, fragment in snapshots)
         return Plan(caddy, network, root, sites, fragment, domain, port, connect_host,
                     "https://" + domain + (f":{port}" if port != 443 else ""), backend, secret,
                     snapshots, entries, metadata_digest(caddy), digest(json.dumps(network, sort_keys=True).encode()),

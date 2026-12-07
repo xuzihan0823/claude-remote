@@ -172,7 +172,19 @@ class FakeRunner(module.Runner):
                 routes = [{"match": [{"host": ["example.com"]}], "handle": []}]
                 if options.get("adapted_conflict"):
                     routes[0]["handle"] = [{"match": [{"path": ["/agent*"]}]}]
-                return json.dumps({"apps": {"http": {"servers": {"srv0": {"routes": routes}}}}})
+                if options.get("adapted_unknown_http_matcher"):
+                    key = options["adapted_unknown_http_matcher"]
+                    routes[0]["handle"] = [{"match": [{key: ["example.com"]}]}]
+                server = {"listen": [":443"], "routes": routes}
+                apps = {"http": {"servers": {"srv0": server}}}
+                if options.get("tls"):
+                    # Standard Caddy files-mode output: TLS policy match is a dict,
+                    # while HTTP route match is an array of request matcher sets.
+                    server["tls_connection_policies"] = [{"match": {"sni": ["example.com"]},
+                                                          "certificate_selection": {"any_tag": ["cert0"]}}]
+                    apps["tls"] = {"certificates": {"load_files": [{"certificate": "/certs/fullchain.pem",
+                                                                      "key": "/certs/privkey.pem", "tags": ["cert0"]}]}}
+                return json.dumps({"apps": apps})
             self.fail(verb)
             if verb == "validate" and options.get("mutate_validate") and self.failures[verb] == 1:
                 fragment = sites / module.FRAGMENT_NAME

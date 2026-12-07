@@ -252,6 +252,22 @@ test("auto-proxy: deploys a uniquely named backend and three routes with private
   assert.ok(!result.calls.some((call) => call.includes("--force") || call.includes("--remove-orphans")));
 });
 
+test("auto-proxy: TLS SNI policies do not participate in HTTP route matcher auditing", (t) => {
+  const result = run(t, { tls: true });
+  assert.deepEqual(result.statuses, [0], result.output);
+  unchangedSources(result);
+});
+
+for (const matcher of ["sni", "path_regexp"]) {
+  test(`auto-proxy: unknown HTTP matcher ${matcher} remains unsupported beside valid TLS policies`, (t) => {
+    const result = run(t, { tls: true, adapted_unknown_http_matcher: matcher });
+    assert.deepEqual(result.statuses, [2], result.output);
+    assert.match(result.output, /未知 matcher/);
+    unchangedSources(result);
+    noMutation(result);
+  });
+}
+
 test("auto-proxy: standard TLS snippets and pure404 fallback are supported", (t) => {
   const result = run(t, { tls: true, business: "@app path / /app* /files*\nhandle @app {\n reverse_proxy app:8080 {\n flush_interval -1\n }\n}\nhandle {\n respond \"Not Found\" 404\n}\n" });
   assert.deepEqual(result.statuses, [0], result.output);
