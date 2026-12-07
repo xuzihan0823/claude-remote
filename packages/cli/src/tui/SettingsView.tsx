@@ -3,8 +3,9 @@ import TextInput from "ink-text-input";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import wrapAnsi from "wrap-ansi";
 
+import type { RelayStatus } from "../api.js";
 import { displayWidth, fit } from "../format.js";
-import { snapshotRelayLine } from "../relay.js";
+import { describeRelayError, relayUrlForBase, snapshotRelayLine } from "../relay.js";
 import type { TuiExit } from "./App.js";
 import { ActionBar, type MenuAction } from "./ActionBar.js";
 import { sortChannels } from "./channels.js";
@@ -480,18 +481,38 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
   );
 }
 
+const relayStateLabels: Record<RelayStatus["state"], string> = {
+  connected: "已连接",
+  connecting: "连接中",
+  error: "连接异常",
+  disabled: "已停用",
+};
+
 function RelayTab({ deps, snap, width, rows, active, close, commands, help, registerCtrlC, refresh, popover, initialAction }: SettingsControls & {
   initialAction: RelayAction | undefined;
   refresh: () => void;
 }): React.JSX.Element {
   const [form, setForm] = useState(initialAction === "add");
   const [confirm, setConfirm] = useState<string>();
-  const [index, setIndex] = useState(0);
+  const [selection, setSelection] = useState<string>();
   const [output, setOutput] = useState<{ action: RelayAction; lines: string[]; code?: number }>();
   const [offset, setOffset] = useState<number | undefined>();
   const request = useRef<AbortController | undefined>(undefined);
-  const time = useClock(output?.code === undefined && output !== undefined, 80);
-  const entries = snap?.relayFile?.relays ?? [];
+  const busy = output !== undefined && output.code === undefined;
+  const time = useClock(busy, 80);
+  const file = snap?.relayFile;
+  const statuses = snap?.reachable && !snap.unauthorized ? snap.connect?.relays : undefined;
+  const liveNodes = new Map<string, RelayStatus>();
+  for (const status of statuses ?? []) {
+    if (status.base !== undefined) liveNodes.set(relayUrlForBase(status.base), status);
+  }
+  const configured = new Set(file?.relays.map(({ url }) => url));
+  const nodes = [...new Set([...configured, ...liveNodes.keys()])].map((url) => {
+    const live = liveNodes.get(url);
+    const state = live ? relayStateLabels[live.state]
+      : !file?.enabled ? "已停用" : statuses === undefined ? "状态未知" : "尚未加载";
+    return { url, state, live, configured: configured.has(url) };
+  });
   const run = (action: RelayAction, ...args: string[]): void => {
     if (request.current !== undefined) return;
     const controller = new AbortController();
@@ -519,21 +540,24 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, help, regi
     return () => { request.current?.abort(); request.current = undefined; };
   }, [deps, initialAction]);
 
-  const actions: MenuAction[] = [
-    { label: "添加 Relay 节点", run: () => setForm(true) },
-    { label: "诊断节点", run: () => run("status") },
-    { label: snap?.relayFile?.enabled ? "停用 Relay" : "启用 Relay", run: () => run(snap?.relayFile?.enabled ? "off" : "on") },
-    ...entries.map((entry) => {
-      const state = snap?.connect?.relays.find((relay) => entry.base !== undefined && relay.base === entry.base)?.state;
-      const status = state === "connected" ? "已连接" : state === "connecting" ? "连接中" : state === "error" ? "连接异常" : "";
-      return { id: entry.url, label: `移除节点  ${plainText(entry.url)}${status ? ` · ${status}` : ""}`, run: () => setConfirm(entry.url) };
-    }),
-    { label: "返回", run: close },
+  const actions: (MenuAction & { id: string })[] = [
+    ...nodes.map(({ url, state, configured: inConfig }) => ({
+      id: url,
+      label: `[${state}] ${plainText(url)}${inConfig ? "" : " · 仅 daemon 报告"}`,
+      run: () => setConfirm(url),
+    })),
+    { id: "add", label: "添加 Relay 节点", run: () => setForm(true) },
+    { id: "status", label: "诊断节点", run: () => run("status") },
+    ...(file?.configured ? [{ id: "toggle", label: file.enabled ? "停用 Relay" : "启用 Relay", run: () => run(file.enabled ? "off" : "on") }] : []),
+    { id: "back", label: "返回", run: close },
   ];
-  const selected = Math.min(index, actions.length - 1);
-  const capacity = Math.max(1, Math.min(actions.length, Math.floor((rows - 5) / 2)));
+  const selected = Math.max(0, actions.findIndex((action) => action.id === selection));
+  const available = Math.max(2, rows - (popover ? 16 : 6) - Number(busy));
+  const reservedForMenu = Math.min(actions.length, Math.ceil(available / 2));
+  const height = Math.min(output?.lines.length ?? 0, available - reservedForMenu);
+  const capacity = Math.min(actions.length, available - height);
   const first = Math.max(0, selected - capacity + 1);
-  const height = Math.max(1, rows - capacity - (popover ? 16 : 8));
+  const select = (index: number): void => setSelection(actions[Math.min(actions.length - 1, Math.max(0, index))]?.id);
   const end = Math.max(0, (output?.lines.length ?? 0) - height);
   const start = Math.min(offset ?? end, end);
   const scrollOutput = (delta: number): void => {
@@ -561,37 +585,55 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, help, regi
     if (form) return;
     if (input === "/") commands();
     else if (input === "?") help();
-    else if (key.pageUp) scrollOutput(-height);
-    else if (key.pageDown) scrollOutput(height);
+    else if (end > 0 && key.pageUp) scrollOutput(-height);
+    else if (end > 0 && key.pageDown) scrollOutput(height);
     else if (!request.current) {
-      if (key.upArrow) setIndex(Math.max(0, selected - 1));
-      else if (key.downArrow) setIndex(Math.min(actions.length - 1, selected + 1));
+      if (key.upArrow) select(selected - 1);
+      else if (key.downArrow) select(selected + 1);
+      else if (key.pageUp) select(selected - capacity);
+      else if (key.pageDown) select(selected + capacity);
+      else if (key.home) select(0);
+      else if (key.end) select(actions.length - 1);
       else if (key.return && !key.ctrl && !key.meta && key.eventType !== "repeat") actions[selected]?.run();
     }
   }, { isActive: active });
 
   if (form) return <RelayForm width={width} active={active} save={(url, secret) => run("add", url, secret)} />;
   if (confirm !== undefined) {
+    const node = nodes.find(({ url }) => url === confirm);
+    const canRemove = node?.configured === true;
     return (
       <Box flexDirection="column">
-        <Text bold color={theme.warning}>移除 Relay 节点</Text>
-        <Text>{plainText(confirm)}</Text>
+        <Text bold color={canRemove ? theme.warning : theme.highlight}>{canRemove ? "移除 Relay 节点" : "Relay 节点详情"}</Text>
+        <Text>{wrapAnsi(plainText(confirm), Math.max(1, width), { hard: true })}</Text>
+        {node && <Text>{node.state}{node.live?.state === "error" ? ` · ${plainText(describeRelayError(node.live.error))}` : ""}</Text>}
+        {!canRemove && (node ? (
+          <>
+            <Text color={theme.muted}>仅由 daemon 报告</Text>
+            <Text color={theme.muted}>请检查 daemon 的配置文件或启动环境。</Text>
+          </>
+        ) : <Text color={theme.muted}>该节点已离开当前列表。</Text>)}
         <ActionBar width={width} active={active} actions={[
-          { label: "取消", run: () => setConfirm(undefined) },
-          { label: "确认移除", run: () => {
+          { label: canRemove ? "取消" : "返回", run: () => setConfirm(undefined) },
+          ...(canRemove ? [{ label: "确认移除", run: () => {
             setConfirm(undefined);
-            if (entries.some((entry) => entry.url === confirm)) run("remove", confirm);
-          } },
+            run("remove", confirm);
+          } }] : []),
         ]} />
-        <Hint>←→ 选按钮 · Enter 确认 · Esc 取消</Hint>
+        <Hint>{canRemove ? "←→ 选按钮 · Enter 确认 · Esc 取消" : "Enter / Esc 返回"}</Hint>
       </Box>
     );
   }
+  const lastVisibleNode = Math.min(nodes.length, first + capacity);
+  const range = nodes.length > capacity && first < lastVisibleNode ? ` · ${first + 1}–${lastVisibleNode}` : "";
+  const summary = nodes.length > 0 ? `${nodes.length} 个节点${range}${file?.configured && !file.enabled ? " · 配置已停用" : ""}`
+    : snap?.relayConfigError ? "Relay 配置无效" : snap === undefined ? "正在读取 Relay 节点…" : "暂无 Relay 节点";
   return (
     <Box flexDirection="column">
-      <Hint>Relay：{snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] })}</Hint>
+      <Hint>{summary}</Hint>
+      {snap?.relayConfigError && nodes.length > 0 && <Hint>Relay 配置无效 · 当前显示 daemon 报告的节点</Hint>}
       {actions.slice(first, first + capacity).map((action, i) => (
-        <Selection key={action.id ?? action.label} active={active && !request.current && selected === first + i}>
+        <Selection key={action.id} active={active && !busy && selected === first + i}>
           <Text wrap="truncate-end">{action.label}</Text>
         </Selection>
       ))}
@@ -603,7 +645,8 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, help, regi
           {output.code === undefined && <Text color={theme.accent}>{spinnerAt(time)} 处理中…</Text>}
         </>
       )}
-      <Hint>↑↓ 选择 · Enter 确认{end > 0 ? " · PgUp/PgDn/滚轮 翻页" : ""} · Esc 返回</Hint>
+      <Hint>↑↓ 选择 · Enter {selected < nodes.length ? (nodes[selected]?.configured ? "移除" : "详情") : "确认"} · Esc 返回</Hint>
+      {end > 0 ? <Hint>PgUp/PgDn/滚轮 查看输出</Hint> : actions.length > capacity && <Hint>PgUp/PgDn 翻页</Hint>}
     </Box>
   );
 }

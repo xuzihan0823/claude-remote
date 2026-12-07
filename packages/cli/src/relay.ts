@@ -33,6 +33,10 @@ export function parseRelayUrl(raw: string): string {
   return url;
 }
 
+export function relayUrlForBase(base: string): string {
+  return base.replace(/\/d\/[^/]+$/, "");
+}
+
 export function checkRelaySecret(secret: string): void {
   if (!isRelaySecret(secret)) throw new Error(`relay 密钥至少 ${MIN_RELAY_SECRET_LENGTH} 个字符，且不能含空格、中文、引号、# 或反斜杠`);
 }
@@ -206,7 +210,7 @@ export interface RelayDeps {
   signal?: AbortSignal;
 }
 
-type Expectation = { kind: "connected"; bases: string[] } | { kind: "disconnected"; bases?: string[] };
+type Expectation = { kind: "connected"; bases: string[] } | { kind: "disconnected"; url?: string };
 type WaitResult =
   | { kind: "done"; statuses: RelayStatus[] }
   | { kind: "error"; status: RelayStatus }
@@ -224,10 +228,12 @@ async function waitForRelay(deps: RelayDeps, expect: Expectation): Promise<WaitR
     try {
       const { relays } = await deps.connectInfo();
       if (!Array.isArray(relays)) return { kind: "old_daemon" };
-      const targets = relays.filter((status) => expect.bases === undefined || expect.bases.includes(status.base ?? ""));
       if (expect.kind === "disconnected") {
+        const targets = expect.url === undefined ? relays
+          : relays.filter((status) => status.base !== undefined && relayUrlForBase(status.base) === expect.url);
         if (targets.every((status) => status.state === "disabled")) return { kind: "done", statuses: targets };
       } else {
+        const targets = relays.filter((status) => status.base !== undefined && expect.bases.includes(status.base));
         if (expect.bases.length > 0 && expect.bases.every((base) => targets.some((status) => status.base === base && status.state === "connected"))) {
           return { kind: "done", statuses: targets };
         }
@@ -321,7 +327,7 @@ async function relayStatus(deps: RelayDeps): Promise<number> {
   const entries = [...file.relays];
   for (const status of statuses ?? []) {
     if (status.base !== undefined && !entries.some((entry) => entry.base === status.base)) {
-      entries.push({ url: status.base.replace(/\/d\/[^/]+$/, ""), base: status.base });
+      entries.push({ url: relayUrlForBase(status.base), base: status.base });
     }
   }
 
@@ -402,9 +408,11 @@ export async function runRelay(args: string[], deps: RelayDeps): Promise<number>
     case "remove": {
       if (rest.length > 1) throw new Error("用法：cr relay remove <地址> | --all");
       const target = rest[0];
-      const file = target === "--all" ? undefined : readRelayFile(deps.envFile);
-      if (target === undefined && file!.relays.length > 1) {
-        throw new Error(`已配置多个 relay，请指定 cr relay remove <地址> 或 remove --all：\n${file!.relays.map((entry) => entry.url).join("\n")}`);
+      if (target === undefined) {
+        const { relays } = readRelayFile(deps.envFile);
+        if (relays.length > 1) {
+          throw new Error(`已配置多个 relay，请指定 cr relay remove <地址> 或 remove --all：\n${relays.map((entry) => entry.url).join("\n")}`);
+        }
       }
       const url = target === undefined || target === "--all" ? undefined : parseRelayUrl(target);
       if (!removeRelayConfig(deps.envFile, url)) {
@@ -412,8 +420,7 @@ export async function runRelay(args: string[], deps: RelayDeps): Promise<number>
         return 0;
       }
       deps.out(url === undefined ? "✓ 已删除全部 RELAY_* 配置（含设备私钥；再次 add 会得到新的设备 ID，手机需重新同步或扫码）" : `✓ 已删除 ${url}，保留设备 ID 和设备私钥`);
-      const base = file?.relays.find((entry) => entry.url === url)?.base;
-      return applyRelay(deps, { kind: "disconnected", ...(base === undefined ? {} : { bases: [base] }) });
+      return applyRelay(deps, { kind: "disconnected", ...(url === undefined ? {} : { url }) });
     }
     default:
       deps.out(RELAY_USAGE);

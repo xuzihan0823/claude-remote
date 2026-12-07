@@ -349,6 +349,22 @@ test("relay remove：热加载后立即断开；旧 daemon 退回重启", async 
   assert.equal(fallback.restarts, 1);
 });
 
+test("relay remove 按节点 URL 等待断开，其他节点可保持连接", async () => {
+  const other = "https://other.example.com";
+  const file = envFile();
+  await runRelay(["add", URL_, SECRET], harness(file).deps);
+  await runRelay(["add", other, SECRET], harness(file).deps);
+  const survivor: RelayStatus = { state: "connected", base: `${other}/d/runtime-device` };
+  const h = harness(file, { reload: { kind: "reloaded" }, statuses: [
+    [{ state: "connected", base: `${URL_}/d/runtime-device` }, survivor],
+    [survivor],
+  ] });
+  assert.equal(await runRelay(["remove", URL_], h.deps), 0);
+  assert.equal(h.polls, 2);
+  assert.equal(h.reloads, 1);
+  assert.deepEqual(readRelayFile(file).relays.map(({ url }) => url), [other]);
+});
+
 test("relay add：daemon 拒绝新配置时报错且不重启", async () => {
   const h = harness(envFile(), { reload: { kind: "invalid", message: "RELAY_DEVICE_ID is malformed" } });
   assert.equal(await runRelay(["add", URL_, SECRET], h.deps), 1);

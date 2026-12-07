@@ -1211,6 +1211,68 @@ test("会话列表加载下一页，历史 PgUp 请求带 beforeSeq", async () =
   assert.match(ui.lastFrame() ?? "", /更早正文[\s\S]*最新正文/);
 });
 
+test("Relay 管理：窄终端可浏览所有节点状态，取消删除并按地址热加载删除", async () => {
+  const { deps, envFile } = fakeDeps();
+  const lastUrl = "https://relay-10.example.com/a-long-subpath-for-this-test/target";
+  const urls = [...Array.from({ length: 9 }, (_, index) => `https://relay-${index + 1}.example.com`), lastUrl];
+  const remoteOnly = "https://runtime.example.com";
+  const secret = "test-".repeat(8);
+  const args: string[][] = [];
+  let reloads = 0;
+  const base = await deps.snapshot();
+  writeFileSync(envFile, urls.map((url, index) => {
+    const suffix = index === 0 ? "" : `_${index + 1}`;
+    return `RELAY_URL${suffix}=${url}\nRELAY_SECRET${suffix}=${secret}\n`;
+  }).join("") + "RELAY_DEVICE_ID=fixture-device\nRELAY_DEVICE_KEY=fixture-key\n");
+  const connectInfo = async () => ({ bases: [], relays: [
+    { state: "connected" as const, base: `${urls[0]}/d/other-device` },
+    { state: "error" as const, base: `${urls[1]}/d/fixture-device`, error: "auth" },
+    ...(readRelayFile(envFile).relays.some(({ url }) => url === lastUrl)
+      ? [{ state: "connecting" as const, base: `${lastUrl}/d/fixture-device` }] : []),
+    { state: "connected" as const, base: `${remoteOnly}/d/fixture-device` },
+  ] });
+  deps.snapshot = async () => ({ ...base, relayFile: readRelayFile(envFile), connect: await connectInfo() });
+  deps.relay = (command, out, signal) => {
+    args.push(command);
+    return runRelay(command, {
+      envFile, out, signal, connectInfo,
+      reload: async () => { reloads += 1; return { kind: "reloaded" }; },
+      fetch: async () => assert.fail("浏览与删除无需请求公网 Relay"),
+      restart: async () => assert.fail("应使用热加载"),
+    });
+  };
+  const ui = render(<App deps={deps} onExit={() => {}} initialView="relay" />, 54, 13);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /11 个节点/);
+  assert.match(ui.lastFrame() ?? "", /\[已连接\] https:\/\/relay-1\.example\.com/);
+  assert.match(ui.lastFrame() ?? "", /\[连接异常\] https:\/\/relay-2\.example\.com/);
+  assert.match(ui.lastFrame() ?? "", /\[尚未加载\] https:\/\/relay-3\.example\.com/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /relay-10\.example\.com/);
+
+  await key(ui, "\x1b[6~"); // PgDn
+  await chooseVertical(ui, "[连接中] https://relay-10.example.com");
+  assert.match(ui.lastFrame() ?? "", /移除 Relay 节点/);
+  assert.ok((ui.lastFrame() ?? "").split("\n").map((line) => line.trim()).join("").includes(lastUrl));
+  await key(ui, "\r"); // 按默认选项取消
+  assert.deepEqual(args, []);
+  assert.deepEqual(readRelayFile(envFile).relays.map(({ url }) => url), urls);
+
+  await key(ui, "\x1b[B");
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /仅由 daemon 报告/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /确认移除/);
+  await key(ui, "\x1b");
+  await key(ui, "\x1b[A");
+  await key(ui, "\r");
+  await chooseAction(ui, "确认移除");
+  assert.deepEqual(args, [["remove", lastUrl]]);
+  assert.deepEqual(readRelayFile(envFile).relays.map(({ url }) => url), urls.slice(0, -1));
+  assert.match(readFileSync(envFile, "utf8"), /RELAY_DEVICE_KEY=fixture-key/);
+  assert.equal(reloads, 1);
+  assert.match(ui.lastFrame() ?? "", /10 个节点/);
+  assert.ok(ui.frames.every((frame) => !frame.includes(secret)));
+});
+
 test("配置页进入 Relay 管理：支持启停、移除确认，Esc 返回 Daemon 配置", async () => {
   const { deps, envFile } = fakeDeps();
   const url = "https://relay.example.com";
@@ -1230,17 +1292,19 @@ test("配置页进入 Relay 管理：支持启停、移除确认，Esc 返回 Da
   await settle();
   await selectSetting(ui, "管理 Relay 节点");
   await key(ui, "\r");
-  assert.match(ui.lastFrame() ?? "", /❯ 添加 Relay 节点[\s\S]*relay\.example\.com/);
+  assert.match(ui.lastFrame() ?? "", /❯ \[状态未知\] https:\/\/relay\.example\.com/);
   await chooseVertical(ui, "停用 Relay");
   assert.equal(readRelayFile(envFile).enabled, false);
+  assert.match(ui.lastFrame() ?? "", /\[已停用\] https:\/\/relay\.example\.com/);
   await chooseVertical(ui, "启用 Relay");
   assert.equal(readRelayFile(envFile).enabled, true);
-  await chooseVertical(ui, "移除节点");
+  await key(ui, "\x1b[H"); // Home
+  await chooseVertical(ui, "[状态未知] https://relay.example.com");
   assert.match(ui.lastFrame() ?? "", /❯ 取消.*确认移除/);
   await key(ui, "y");
   await chooseAction(ui, "取消");
   assert.equal(readRelayFile(envFile).configured, true);
-  await chooseVertical(ui, "移除节点");
+  await chooseVertical(ui, "[状态未知] https://relay.example.com");
   await chooseAction(ui, "确认移除");
   assert.equal(readRelayFile(envFile).configured, false);
   assert.deepEqual(args, [["off"], ["on"], ["remove", url]]);
