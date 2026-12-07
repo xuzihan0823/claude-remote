@@ -324,7 +324,15 @@ test("auto-proxy: changed root HEAD response triggers rollback", (t) => {
   restored(result);
 });
 
-for (const mutation of ["file", "container"]) {
+test("auto-proxy: alternating inspect Mounts order preserves the same container configuration", (t) => {
+  const result = run(t, { reorder_mounts: true, repeat: true });
+  assert.deepEqual(result.statuses, [0, 0], result.output);
+  unchangedSources(result);
+  assert.equal(result.backendId, result.firstBackendId);
+  assert.equal(file(result, "backend/relay.env"), result.firstSecretFile);
+});
+
+for (const mutation of ["file", "container", "mount_source", "mount_destination", "command"]) {
   test(`auto-proxy: rejects ${mutation} changes during confirmation`, (t) => {
     const result = run(t, { mutate_confirm: mutation });
     assert.deepEqual(result.statuses, [2], result.output);

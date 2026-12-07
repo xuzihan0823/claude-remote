@@ -131,12 +131,25 @@ def scenario(helper, mode, identity):
         class TrustRunner(module.Runner):
             def __init__(self):
                 self.failed_validations = 0
+                self.caddy_baseline = None
 
             def run(self, argv, timeout=30, input_text=None):
                 if argv[0] == "curl":
                     argv = [argv[0], "--cacert", ca, *argv[1:]]
                 try:
-                    return super().run(argv, timeout=timeout, input_text=input_text)
+                    stdout = super().run(argv, timeout=timeout, input_text=input_text)
+                    if argv == ["docker", "container", "inspect", caddy_id]:
+                        values = json.loads(stdout)
+                        if len(values) == 1 and values[0].get("Id") == caddy_id:
+                            current = values[0]
+                            if self.caddy_baseline is None:
+                                self.caddy_baseline = current
+                            elif module.metadata_digest(self.caddy_baseline) != module.metadata_digest(current):
+                                fields = sorted(key for key in self.caddy_baseline.keys() | current.keys()
+                                                if re.fullmatch(r"[A-Za-z0-9_]+", key)
+                                                and self.caddy_baseline.get(key) != current.get(key))
+                                print("CI_CADDY_CHANGED_FIELDS=" + "/".join(fields), file=sys.stderr, flush=True)
+                    return stdout
                 except module.Failure as error:
                     if argv[:2] == ["docker", "exec"] and "validate" in argv:
                         self.failed_validations += 1

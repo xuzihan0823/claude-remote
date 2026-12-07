@@ -102,6 +102,7 @@ class FakeRunner(module.Runner):
             self.networks[NETWORK_ID]["Name"] = "bridge"
         self.backend = None
         self.failures = {}
+        self.caddy_inspect_count = 0
         self.captured_diagnostic = None
         self.failure_message = None
         self.original_head = options.get("head_status", "200")
@@ -175,6 +176,11 @@ class FakeRunner(module.Runner):
             value = self.caddy if identifier == CADDY_ID else self.backend
             if value is None or value["Id"] != identifier:
                 raise module.Failure("missing mock container")
+            if identifier == CADDY_ID:
+                self.caddy_inspect_count += 1
+                value = json.loads(json.dumps(value))
+                if options.get("reorder_mounts") and self.caddy_inspect_count % 2 == 0:
+                    value["Mounts"].reverse()
             return json.dumps([value])
         if argv[:3] == ["docker", "network", "inspect"]:
             return json.dumps([self.networks[argv[3]]])
@@ -264,6 +270,12 @@ class Terminal:
             root_file.write_text(root_text + "# changed during confirmation\n")
         if options.get("mutate_confirm") == "container":
             self.runner.caddy["Config"]["Env"].append("CHANGED=1")
+        if options.get("mutate_confirm") == "mount_source":
+            self.runner.caddy["Mounts"][0]["Source"] = str(legacy / "replacement-Caddyfile")
+        if options.get("mutate_confirm") == "mount_destination":
+            self.runner.caddy["Mounts"][0]["Destination"] = "/etc/caddy/other-Caddyfile"
+        if options.get("mutate_confirm") == "command":
+            self.runner.caddy["Args"].append("--watch")
         if options.get("signal") == "confirmation":
             signal.raise_signal(signal.SIGTERM)
         return options.get("answer", "y\n")

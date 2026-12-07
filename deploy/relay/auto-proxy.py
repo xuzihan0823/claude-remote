@@ -133,6 +133,10 @@ def digest(data: bytes) -> str:
 def metadata_digest(value: dict) -> str:
     # Exclude changing health counters, but include all effective runtime config.
     stable = {key: value.get(key) for key in ("Id", "Name", "Path", "Args", "Config", "HostConfig", "Mounts", "NetworkSettings")}
+    # Inspect may enumerate mounts in arbitrary order. Preserve every mount field,
+    # while treating the list as an unordered collection for identity comparison.
+    if isinstance(stable["Mounts"], list):
+        stable["Mounts"] = sorted(stable["Mounts"], key=lambda mount: json.dumps(mount, sort_keys=True))
     stable["running"] = value.get("State", {}).get("Running")
     return digest(json.dumps(stable, sort_keys=True).encode())
 
