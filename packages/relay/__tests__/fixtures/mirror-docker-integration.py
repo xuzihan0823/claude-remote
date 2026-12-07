@@ -156,7 +156,7 @@ with tempfile.TemporaryDirectory(prefix='relay-mirror-docker-') as directory:
             adapted = json.loads(docker('run', '--pull', 'never', '--rm', '--name', adapt_name,
                                         '--label', label + '=' + owner, '--network', 'none',
                                         '--mount', 'type=bind,src=' + str(native) + ',dst=/etc/caddy,readonly',
-                                        'caddy:2', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'))
+                                        'caddy:2', 'caddy', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'))
         except AssertionError as error:
             raise AssertionError(str(error) + ' | caddy:2=' + caddy_state) from None
         routes = []
