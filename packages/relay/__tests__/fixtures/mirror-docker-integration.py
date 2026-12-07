@@ -42,7 +42,10 @@ adapt_name = 'mirror-adapt-' + owner
 def docker(*args, timeout=180):
     process = subprocess.run(['docker', *args], capture_output=True, text=True, timeout=timeout)
     if process.returncode:
-        raise AssertionError('Isolated Docker integration command failed: ' + args[0])
+        # CI-only diagnostics: commands here carry generated paths and labels
+        # only. The Relay secret is passed through an env file, never argv.
+        detail = process.stderr.strip().splitlines()[-1][:400] if process.stderr.strip() else ''
+        raise AssertionError('Isolated Docker integration command failed: ' + args[0] + (': ' + detail if detail else ''))
     return process.stdout.strip()
 
 
