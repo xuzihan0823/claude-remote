@@ -215,7 +215,7 @@ for (const [answer, expected] of [["9443\n", 0], ["bad\n", 0], ["0\n", 0], ["g\n
   test(`端口重选：真实 pipe + PTY ${JSON.stringify(answer)} 保留脚本输入和退出语义`, { skip: ptySkip }, (t) => {
     const f = fixture(t, { realTty: true });
     const answers = ["relay.example.com\n", answer, ...(answer === "bad\n" ? ["9443\n"] : [])];
-    const result = f.pipe(answers, [], { TEST_BUSY_PORT: "443" });
+    const result = f.pipe(answers, [], { TEST_BUSY_PORT: "443", ...(answer === "\u0003" ? { TEST_PTY_DIAGNOSTICS: "1" } : {}) });
     assert.equal(result.timedOut, false, result.output);
     assert.equal(result.sent, answers.length, result.output);
     assert.equal(result.status, expected, result.output);

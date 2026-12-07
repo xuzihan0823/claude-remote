@@ -21,8 +21,15 @@ const ptyRunner = String.raw`
 import errno, fcntl, json, os, pty, select, signal, subprocess, sys, termios, threading, time
 script, args, answers = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
 master, slave = pty.openpty()
+# Reproduce a test runner that starts its descendants with SIGINT ignored.
+if os.environ.get('TEST_PTY_IGNORE_SIGINT') == '1':
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 def setup():
     os.setsid()
+    # A noninteractive Bash cannot trap SIGINT inherited as SIG_IGN.
+    # Start this foreground terminal session with normal signal semantics.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     fcntl.ioctl(1, termios.TIOCSCTTY, 0)
 proc = subprocess.Popen(['/bin/bash', '-s', '--'] + args, stdin=subprocess.PIPE, stdout=slave, stderr=slave, preexec_fn=setup)
 os.close(slave)
@@ -37,10 +44,71 @@ thread.start()
 output = b''
 sent = 0
 timed_out = False
+diagnostics = []
+def process_state(pid):
+    state = {'pid': pid, 'available': os.path.isdir('/proc/%d' % pid)}
+    try:
+        state['pgid'] = os.getpgid(pid)
+    except OSError as error:
+        state['pgidError'] = error.errno
+    if not state['available']:
+        return state
+    # Read only process names, wait channels and the selected signal masks.
+    # Never collect environment, command lines or installer configuration.
+    for name in ('comm', 'wchan', 'status'):
+        try:
+            with open('/proc/%d/%s' % (pid, name)) as source:
+                value = source.read(8192 if name == 'status' else 128)
+            if name == 'status':
+                state['signals'] = {key: value.strip() for line in value.splitlines()
+                    for key, separator, value in [line.partition(':')]
+                    if separator and key in ('SigBlk', 'SigIgn', 'SigCgt', 'SigPnd', 'ShdPnd')}
+            else:
+                state[name] = value.strip()
+        except OSError as error:
+            state[name + 'Error'] = error.errno
+    for fd in (0, 3):
+        try:
+            target = os.readlink('/proc/%d/fd/%d' % (pid, fd))
+            state['fd%d' % fd] = 'pipe' if target.startswith('pipe:') else 'tty' if target.startswith(('/dev/pts/', '/dev/tty')) else 'other'
+        except OSError as error:
+            state['fd%dError' % fd] = error.errno
+    try:
+        with open('/proc/%d/syscall' % pid) as source:
+            syscall = source.read(512).split()
+        if syscall:
+            state['syscall'] = {'number': syscall[0]}
+            read_number = {'x86_64': '0', 'aarch64': '63'}.get(os.uname().machine)
+            if syscall[0] == read_number and len(syscall) > 1:
+                state['syscall']['readFd'] = int(syscall[1], 0)
+    except OSError as error:
+        state['syscallError'] = error.errno
+    return state
+def capture_diagnostic(phase):
+    snapshot = {'phase': phase, 'shell': process_state(proc.pid)}
+    try:
+        snapshot['foregroundPgid'] = os.tcgetpgrp(master)
+        flags = termios.tcgetattr(master)[3]
+        snapshot['ISIG'] = bool(flags & termios.ISIG)
+        snapshot['ICANON'] = bool(flags & termios.ICANON)
+    except (OSError, termios.error) as error:
+        snapshot['terminalError'] = error.args[0]
+    if not snapshot['shell']['available']:
+        diagnostics.append(snapshot)
+        return
+    try:
+        with open('/proc/%d/task/%d/children' % (proc.pid, proc.pid)) as source:
+            children = source.read(4096).split()
+        snapshot['children'] = [process_state(int(pid)) for pid in children[:16] if pid.isdigit()]
+        snapshot['childrenTruncated'] = len(children) > 16
+    except OSError as error:
+        snapshot['childrenError'] = error.errno
+    diagnostics.append(snapshot)
 deadline = time.monotonic() + 8
 try:
     while True:
         if time.monotonic() > deadline:
+            capture_diagnostic('deadline-timeout')
             timed_out = True
             break
         if select.select([master], [], [], 0.05)[0]:
@@ -58,6 +126,8 @@ try:
                 if answers[sent] == '<SIGTERM>':
                     os.killpg(proc.pid, signal.SIGTERM)
                 else:
+                    if chr(3) in answers[sent]:
+                        capture_diagnostic('before-ctrl-c')
                     os.write(master, answers[sent].encode())
                 sent += 1
         elif proc.poll() is not None:
@@ -69,6 +139,7 @@ finally:
         try:
             proc.wait(timeout=1)
         except subprocess.TimeoutExpired:
+            capture_diagnostic('reap-timeout')
             timed_out = True
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -82,7 +153,10 @@ finally:
     finally:
         os.close(master)
         thread.join(timeout=1)
-print(json.dumps({'status': proc.returncode, 'output': output.decode(errors='replace'), 'sent': sent, 'timedOut': timed_out}))
+decoded_output = output.decode(errors='replace')
+if timed_out or (diagnostics and proc.returncode != 130) or os.environ.get('TEST_PTY_DIAGNOSTICS') == '1':
+    decoded_output += '\nPTY_DIAGNOSTICS=' + json.dumps(diagnostics, sort_keys=True) + '\n'
+print(json.dumps({'status': proc.returncode, 'output': decoded_output, 'sent': sent, 'timedOut': timed_out, 'diagnostics': diagnostics}))
 `;
 
 export interface RunResult {
@@ -90,6 +164,7 @@ export interface RunResult {
   output: string;
   sent?: number;
   timedOut?: boolean;
+  diagnostics?: unknown[];
 }
 
 export function fixture(t: TestContext, options: { docker?: boolean; tty?: string; portTty?: string; realTty?: boolean; python3?: boolean; installName?: string; portTool?: "ss" | "lsof" | "none" } = {}) {
@@ -260,7 +335,9 @@ esac`.replaceAll("@@", "$"));
       });
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stderr);
-      return JSON.parse(result.stdout) as RunResult;
+      const parsed = JSON.parse(result.stdout) as RunResult;
+      if (extraEnv.TEST_PTY_DIAGNOSTICS === "1") console.info(`PTY_DIAGNOSTICS=${JSON.stringify(parsed.diagnostics)}`);
+      return parsed;
     },
   };
 }
