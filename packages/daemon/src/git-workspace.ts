@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { sep } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { isSensitivePath } from "./session-file-access.js";
 
@@ -75,18 +76,20 @@ export async function readGitWorkspace(cwd: string, clientSignal: AbortSignal, i
     "-c", `filter.${filter}.clean=`, "-c", `filter.${filter}.process=`,
     "-c", `filter.${filter}.smudge=`, "-c", `filter.${filter}.required=false`,
   ]);
-  const status = await git(root, [...flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all",
+  const status = await git(root, [...flags, "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal",
     "--ignore-submodules=dirty"], signal);
-  if (status.state !== "ok") return undefined;
-  const files: ChangedFile[] = status.output.toString("utf8").split("\0").flatMap((line) => {
+  if (status.state !== "ok" && status.state !== "limit") return undefined;
+  let truncated = status.state === "limit";
+  // The buffer limit can fall inside a path. Only parse NUL-terminated records.
+  const statusOutput = truncated ? status.output.subarray(0, status.output.lastIndexOf(0) + 1) : status.output;
+  const files: ChangedFile[] = statusOutput.toString("utf8").split("\0").flatMap((line) => {
     if (line.length < 4) return [];
     const path = line.slice(3);
     const status = line.slice(0, 2);
-    return isSensitivePath(path) ? [] : [{ path, status }];
+    return isSensitivePath(path.replaceAll("/", sep)) ? [] : [{ path, status }];
   });
   const paths: string[] = [];
   let pathBytes = 0;
-  let truncated = false;
   for (const file of files) {
     if (file.status === "??") continue;
     const path = `:(top,literal)${file.path}`;
