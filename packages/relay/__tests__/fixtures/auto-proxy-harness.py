@@ -43,6 +43,11 @@ host_caddyfile = host_etc / "Caddyfile"
 host_caddy_text = options.get("host_caddy_text", "app.example.com {\n    reverse_proxy 127.0.0.1:3000\n}\n")
 host_caddyfile.write_text(host_caddy_text)
 host_caddyfile.chmod(0o644)
+if options.get("restricted_group"):
+    group = 12345 if os.geteuid() == 0 else next(group for group in os.getgroups() if group != os.getegid())
+    os.chown(host_caddyfile, -1, group)
+    host_caddyfile.chmod(0o640)
+original_host_caddy_group = host_caddyfile.stat().st_gid
 business_file = sites / "business.caddy"
 business_text = options.get("business", "handle / {\n reverse_proxy app:8080\n}\nhandle /app* {\n reverse_proxy app:8080\n}\nhandle_path /files* {\n reverse_proxy files:8080\n}\n")
 business_file.write_text(business_text)
@@ -404,6 +409,7 @@ for path in root.rglob("*"):
 
 print(json.dumps({"statuses": statuses, "output": output.getvalue(), "terminal": terminal.output,
                   "calls": calls, "files": files, "permissions": permissions, "original_sources": original_sources,
+                  "hostCaddyGroup": host_caddyfile.stat().st_gid, "originalHostCaddyGroup": original_host_caddy_group,
                   "backendExists": runner.backend is not None,
                   "backendId": runner.backend["Id"] if runner.backend else None,
                   "backendNetworks": list(runner.backend["NetworkSettings"]["Networks"]) if runner.backend else [],

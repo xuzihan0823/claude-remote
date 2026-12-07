@@ -655,8 +655,8 @@ conflict_summaries=()
 conflict_systemd_units=()
 conflict_docker_ids=()
 conflict_docker_names=()
+conflict_docker_host=""
 conflict_caddy_detected=0
-conflict_caddy_kind=""
 conflict_stoppable=0
 
 array_contains() {
@@ -669,28 +669,17 @@ array_contains() {
 }
 
 unit_from_pid() {
-  local pid=$1 proc_name=$2 cg_line unit=""
+  local pid=$1 cg_line
+  local system_service='^[^:]*:[^:]*:/system\.slice/([A-Za-z0-9@._-]+\.slice/)*([A-Za-z0-9@._-]+\.service)($|/)'
   if [ -f "/proc/$pid/cgroup" ] && [ -r "/proc/$pid/cgroup" ]; then
     while IFS= read -r cg_line || [ -n "$cg_line" ]; do
-      if [[ "$cg_line" =~ /([A-Za-z0-9@._-]+\.service)($|/) ]]; then
-        unit=${BASH_REMATCH[1]}
-        break
+      if [[ "$cg_line" =~ $system_service ]]; then
+        printf '%s' "${BASH_REMATCH[2]}"
+        return 0
       fi
     done < "/proc/$pid/cgroup"
   fi
-  if [ -z "$unit" ]; then
-    case "$proc_name" in
-      caddy | nginx | apache2 | httpd | haproxy | traefik)
-        if [ -f "/etc/systemd/system/${proc_name}.service" ] || \
-           [ -f "/lib/systemd/system/${proc_name}.service" ] || \
-           [ -f "/usr/lib/systemd/system/${proc_name}.service" ]; then
-          unit="${proc_name}.service"
-        fi
-        ;;
-    esac
-  fi
-  [ -n "$unit" ] || return 1
-  printf '%s' "$unit"
+  return 1
 }
 
 record_port_occupant() {
@@ -698,7 +687,7 @@ record_port_occupant() {
   case "$proc_name" in
     docker-proxy | dockerd | rootlesskit) return 0 ;;
   esac
-  unit=$(unit_from_pid "$pid" "$proc_name" || true)
+  unit=$(unit_from_pid "$pid" || true)
   if [ -n "$unit" ]; then
     summary="TCP ${port}：systemd 服务 ${unit}"
     if [ "$unit" = caddy.service ] && [ -f /etc/caddy/Caddyfile ]; then
@@ -709,13 +698,11 @@ record_port_occupant() {
     fi
     if [ "$unit" = caddy.service ] || [ "$proc_name" = caddy ]; then
       conflict_caddy_detected=1
-      conflict_caddy_kind="${conflict_caddy_kind:-host}"
     fi
   else
     summary="TCP ${port}：进程 ${proc_name}（PID ${pid}）"
     if [ "$proc_name" = caddy ]; then
       conflict_caddy_detected=1
-      conflict_caddy_kind="${conflict_caddy_kind:-host}"
     fi
   fi
   if [ "${#conflict_summaries[@]}" -eq 0 ] || ! array_contains "$summary" "${conflict_summaries[@]}"; then
@@ -752,21 +739,47 @@ inspect_port_processes() {
   fi
 }
 
+local_docker_host() {
+  local endpoint
+  command -v docker >/dev/null || return 1
+  if [ -z "${DOCKER_CONTEXT:-}" ] && [ -n "${DOCKER_HOST:-}" ]; then
+    endpoint=$DOCKER_HOST
+  else
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || return 1
+  fi
+  [[ "$endpoint" == unix:///* && "$endpoint" != *$'\n'* ]] || return 1
+  printf '%s' "$endpoint"
+}
+
+conflict_docker() {
+  DOCKER_HOST="$conflict_docker_host" DOCKER_CONTEXT= docker "$@"
+}
+
+publishes_tcp_port() {
+  local port=$1 mapping first last
+  local pattern=':([0-9]+)(-([0-9]+))?->[0-9]+(-[0-9]+)?/tcp[[:space:]]*$'
+  local -a mappings=()
+  IFS=, read -r -a mappings <<< "$2"
+  for mapping in "${mappings[@]}"; do
+    if [[ "$mapping" =~ $pattern ]]; then
+      first=${BASH_REMATCH[1]}
+      last=${BASH_REMATCH[3]:-$first}
+      if (( 10#$first <= port && port <= 10#$last )); then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
 inspect_docker_port_containers() {
-  local port=$1 out="" cid cname cimage cports summary is_caddy
-  command -v docker >/dev/null || return 0
-  out=$(docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}' 2>/dev/null || true)
-  [ -n "$out" ] || return 0
+  local port=$1 rows=$2 cid cname cimage cports summary
   while IFS='|' read -r cid cname cimage cports; do
-    [[ "$cid" =~ ^[a-f0-9]{12,64}$ ]] || continue
+    [[ "$cid" =~ ^[a-f0-9]{64}$ ]] || continue
     if [ -n "$running" ] && { [[ "$running" == "$cid"* ]] || [[ "$cid" == "$running"* ]]; }; then
       continue
     fi
-    is_caddy=0
-    if [[ "$cimage" =~ (^|/)caddy([:@]|$) ]] || [ "$cname" = caddy ]; then
-      is_caddy=1
-    fi
-    if [[ "$cports" == *":${port}->"* ]] || { [ "$is_caddy" -eq 1 ] && [ -z "$cports" ] && [ "$conflict_caddy_detected" -eq 1 ]; }; then
+    if publishes_tcp_port "$port" "$cports"; then
       summary="TCP ${port}：Docker 容器 ${cname}（镜像 ${cimage}）"
       if [ "${#conflict_summaries[@]}" -eq 0 ] || ! array_contains "$summary" "${conflict_summaries[@]}"; then
         conflict_summaries+=("$summary")
@@ -775,26 +788,29 @@ inspect_docker_port_containers() {
         conflict_docker_ids+=("$cid")
         conflict_docker_names+=("$cname")
       fi
-      if [ "$is_caddy" -eq 1 ]; then
+      if [[ "$cimage" =~ (^|/)caddy([:@]|$) ]] || [ "$cname" = caddy ]; then
         conflict_caddy_detected=1
-        conflict_caddy_kind=docker
       fi
     fi
-  done <<< "$out"
+  done <<< "$rows"
 }
 
 inspect_port_conflicts() {
-  local p
+  local p docker_rows=""
   conflict_summaries=()
   conflict_systemd_units=()
   conflict_docker_ids=()
   conflict_docker_names=()
+  conflict_docker_host=$(local_docker_host || true)
   conflict_caddy_detected=0
-  conflict_caddy_kind=""
   conflict_stoppable=0
+  if [ -n "$conflict_docker_host" ]; then
+    docker_rows=$(conflict_docker ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}' 2>/dev/null || true)
+  fi
   for p in "$@"; do
+    port_in_use "$p" || continue
     inspect_port_processes "$p"
-    inspect_docker_port_containers "$p"
+    inspect_docker_port_containers "$p" "$docker_rows"
   done
   if [ "${#conflict_systemd_units[@]}" -gt 0 ] || [ "${#conflict_docker_ids[@]}" -gt 0 ]; then
     conflict_stoppable=1
@@ -812,10 +828,12 @@ print_conflict_details() {
 
 stop_conflicting_services() {
   local confirm unit idx cid attempt
+  local confirmed_units="${conflict_systemd_units[*]}" confirmed_ids="${conflict_docker_ids[*]}"
+  local confirmed_names="${conflict_docker_names[*]}" confirmed_host=$conflict_docker_host
   [ "$conflict_stoppable" -eq 1 ] || return 2
   printf '\n即将停止以下占用端口的服务以释放端口：\n' >&2
   for unit in "${conflict_systemd_units[@]}"; do
-    printf '  - systemd 服务：%s（执行 systemctl disable --now %s）\n' "$unit" "$unit" >&2
+    printf '  - systemd 服务：%s（执行 systemctl disable --now -- %s）\n' "$unit" "$unit" >&2
   done
   for idx in "${!conflict_docker_ids[@]}"; do
     printf '  - Docker 容器：%s（%s；取消自动重启并停止）\n' "${conflict_docker_names[$idx]}" "${conflict_docker_ids[$idx]}" >&2
@@ -833,15 +851,25 @@ stop_conflicting_services() {
       return 2
       ;;
   esac
+  inspect_port_conflicts "$@"
+  if [ "$confirmed_units" != "${conflict_systemd_units[*]}" ] || [ "$confirmed_ids" != "${conflict_docker_ids[*]}" ] || \
+     [ "$confirmed_names" != "${conflict_docker_names[*]}" ] || [ "$confirmed_host" != "$conflict_docker_host" ]; then
+    warn "确认期间端口占用方已变化，未停止服务；请重新选择。"
+    print_conflict_details
+    return 2
+  fi
   for unit in "${conflict_systemd_units[@]}"; do
     log "停止并禁用 systemd 服务：${unit}"
-    systemctl disable --now "$unit" >/dev/null 2>&1 || warn "停止 systemd 服务 ${unit} 失败，请手动检查"
+    systemctl disable --now -- "$unit" >/dev/null 2>&1 || warn "停止 systemd 服务 ${unit} 失败，请手动检查"
   done
   for idx in "${!conflict_docker_ids[@]}"; do
     cid=${conflict_docker_ids[$idx]}
     log "停止 Docker 容器：${conflict_docker_names[$idx]}（${cid}）"
-    docker update --restart=no "$cid" >/dev/null 2>&1 || true
-    docker stop "$cid" >/dev/null 2>&1 || warn "停止 Docker 容器 ${conflict_docker_names[$idx]} 失败，请手动检查"
+    if conflict_docker update --restart=no "$cid" >/dev/null 2>&1; then
+      conflict_docker stop "$cid" >/dev/null 2>&1 || warn "停止 Docker 容器 ${conflict_docker_names[$idx]} 失败，请手动检查"
+    else
+      warn "取消 Docker 容器 ${conflict_docker_names[$idx]} 的自动重启失败，请手动检查"
+    fi
   done
   for attempt in 1 2 3; do
     if ! https_port_busy "$https_port" && { ! http01_required "$https_port" || ! http_port_busy; }; then
@@ -896,7 +924,7 @@ choose_https_port() {
   fi
   if [ "$tls_mode" != files ] && http_port_busy; then
     http_busy=1
-    busy_ports+=(80)
+    if http01_required "$https_port"; then busy_ports+=(80); fi
     printf '公网 TCP 80 已被其他服务占用。IP 证书和非 443 域名自动证书都需要 80；只换 HTTPS 端口不能解决此冲突。\n' >&2
     allow_port=0
     # 仅域名的 443 可以在不占用 80 的情况下自动签证书。
@@ -992,7 +1020,7 @@ choose_https_port() {
           continue
         fi
         stop_status=0
-        stop_conflicting_services || stop_status=$?
+        stop_conflicting_services "${busy_ports[@]}" || stop_status=$?
         if [ "$stop_status" -eq 0 ]; then
           log "冲突服务已停止，所需端口已释放，继续安装。"
           exec 3<&-
@@ -1008,7 +1036,7 @@ choose_https_port() {
           fi
           if [ "$tls_mode" != files ] && http_port_busy; then
             http_busy=1
-            busy_ports+=(80)
+            if http01_required "$https_port"; then busy_ports+=(80); fi
             allow_port=0
             if ! http01_required 443 && ! https_port_busy 443; then
               recommended=443

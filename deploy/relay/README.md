@@ -31,8 +31,8 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 
 首次无参数安装遇到 80/443 端口占用时，脚本会自动识别占用端口的进程、systemd 服务或 Docker 容器，并直接在安装过程中提供解决方式：
 
-- **检测到已有 Caddy（宿主机 `caddy.service` 或任意 Docker Caddy 容器）**：可输入 `a` 直接自动接入已有 Caddy（保留原站点，独立域名追加托管站点块、共享站点追加路由片段，含备份与失败回滚）。
-- **识别到可停止的冲突服务或旧 Caddy/Nginx 容器**：可输入 `s`，经明确二次确认后停止并禁用冲突服务（或取消容器自动重启并停止），释放 80/443 后直接继续标准安装。
+- **检测到已有 Caddy**：可输入 `a` 查看自动接入方案。支持的布局见下文，自动接入包含配置备份与失败回滚。
+- **识别到占用本机 TCP 端口的 systemd 服务或 Docker 容器**：可输入 `s`。脚本在二次确认后复查端口归属，再停止并禁用冲突服务（或取消容器自动重启并停止），端口释放后继续标准安装。
 - **改用其他 HTTPS 端口**：当 80 可用（或域名走 443）时，优先推荐已检查空闲的 `8443`，回车采用或手填端口；也可输入 `g` 查看手动复用代理指南，或 `0` 退出。
 
 之后脚本自动准备 Docker、启动服务并配置 HTTPS，证书自动续期。配置保存在 `/opt/claude-remote-relay/`。
@@ -67,9 +67,9 @@ cr relay add https://relay.example.com <脚本打印的密钥>
 自动接入需要 Python 3.9 或更新版本，支持以下已有 Caddy 环境：
 
 - 共享目录中的 Docker Caddy：具有单一站点、单一用户自定义 bridge 网络，并通过 `/etc/caddy/sites/*.caddy` 导入业务片段时，向导入目录添加一个托管路由片段。
-- 任意运行中的 Docker Caddy（bind mount `Caddyfile` 或其配置目录）或宿主机 systemd `caddy.service`（`/etc/caddy/Caddyfile`）：配合指定的独立域名（如 `relay.example.com`），通过 `# BEGIN claude-remote-relay v1` 托管块追加独立站点，保留原有全部站点，原生校验并平滑重载。
+- 通过 bind mount 挂载 Caddyfile **所在目录**的 Docker Caddy，或宿主机 systemd `caddy.service`（`/etc/caddy/Caddyfile`）：配合指定的独立域名（如 `relay.example.com`），通过 `# BEGIN claude-remote-relay v1` 托管块追加独立站点，保留原有站点与配置文件的所有者、属组和权限，原生校验并平滑重载。Docker 仅挂载单个 Caddyfile 时，追加独立站点请走手动接入。
 
-脚本会核验实际挂载、启动参数与 `caddy adapt` 路由；无法可靠识别、域名或路径冲突、候选不唯一时，会说明原因并返回菜单，供你选择停止冲突服务或手动接入。
+脚本会核验实际挂载、启动参数与 `caddy adapt` 路由。无法可靠识别、域名或路径冲突、候选不唯一时，会说明原因并返回菜单。已被现有通配域名覆盖的地址也属于域名冲突。
 
 选择自动接入后，下载阶段会立即显示提示，每次连接最多等 5 秒、每次下载最多等 20 秒，最多尝试两次。若未定义代理或 `NO_PROXY` 等环境变量（包括空值），也没有默认 curl 配置文件，且首次下载因网络错误失败，脚本会提示并仅为这次下载尝试本机 HTTP 代理 `127.0.0.1:7890` 一次。HTTP 错误、证书验证失败和空响应不会触发换路由；下载失败会清理临时文件并返回菜单。此行为不修改系统或 Docker 的代理配置。
 

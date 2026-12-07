@@ -108,6 +108,8 @@ class Snapshot:
     device: int
     mode: int
     digest: str
+    uid: int
+    gid: int
 
 
 @dataclasses.dataclass
@@ -234,6 +236,19 @@ def collect_adapted_hosts(value: object, hosts: set[str]) -> None:
                             hosts.add(host.lower())
         for child in value.values():
             collect_adapted_hosts(child, hosts)
+
+
+def adapted_host_conflicts(adapted: dict, domain: str) -> bool:
+    hosts: set[str] = set()
+    for server in adapted.get("apps", {}).get("http", {}).get("servers", {}).values():
+        collect_adapted_hosts(server.get("routes", []), hosts)
+    labels = domain.lower().rstrip(".").split(".")
+    for host in hosts:
+        # A Caddy host wildcard matches exactly one DNS label.
+        pattern = host.rstrip(".").split(".")
+        if len(pattern) == len(labels) and all(part in ("*", label) for part, label in zip(pattern, labels)):
+            return True
+    return False
 
 
 # This is deliberately a small supported grammar, not a general Caddyfile editor.
@@ -489,7 +504,8 @@ class AutoProxy:
                 text = data.decode("utf-8")
             except UnicodeDecodeError as error:
                 raise Unsupported("配置文件不是可识别的 UTF-8 文本") from error
-            return text, Snapshot(info.st_ino, info.st_dev, stat.S_IMODE(info.st_mode), digest(data))
+            return text, Snapshot(info.st_ino, info.st_dev, stat.S_IMODE(info.st_mode), digest(data),
+                                  info.st_uid, info.st_gid)
         finally:
             os.close(fd)
 
@@ -727,23 +743,14 @@ class AutoProxy:
         parent_dest = str(config_path.parent)
         exact_mounts = [mount for mount in mounts if mount.get("Destination") == caddy_config]
         parent_mounts = [mount for mount in mounts if mount.get("Destination") == parent_dest]
-        if len(exact_mounts) == 1:
-            if exact_mounts[0].get("Type") != "bind":
-                raise Unsupported("Caddyfile 必须使用 bind mount 才能安全自动接入")
-            selected = exact_mounts[0]
-            root = Path(selected["Source"])
-        elif len(exact_mounts) == 0 and len(parent_mounts) == 1:
-            if parent_mounts[0].get("Type") != "bind":
-                raise Unsupported("Caddy 配置目录必须使用 bind mount 才能安全自动接入")
-            selected = parent_mounts[0]
-            root = Path(selected["Source"]) / config_path.name
-        else:
+        if exact_mounts:
+            raise Unsupported("Caddyfile 单文件挂载无法在容器运行时原子更新；请改用配置目录 bind mount 或手动接入")
+        if len(parent_mounts) != 1 or parent_mounts[0].get("Type") != "bind":
             raise Unsupported("无法唯一确定 Docker Caddy 的宿主机 Caddyfile bind mount")
+        selected = parent_mounts[0]
+        root = Path(selected["Source"]) / config_path.name
         for mount in mounts:
-            if mount is selected:
-                continue
-            destination = mount.get("Destination", "")
-            if destination == caddy_config or (selected in parent_mounts and destination.startswith(caddy_config + "/")):
+            if mount.get("Destination", "").startswith(caddy_config + "/"):
                 raise Unsupported("额外挂载遮蔽 Caddyfile 入口")
         self.safe(root)
         return root
@@ -775,10 +782,7 @@ class AutoProxy:
             adapted = json.loads(self.runner.run(["docker", "exec", caddy["Id"], "caddy", "adapt", "--config", caddy_config, "--adapter", "caddyfile"]))
         except ValueError as error:
             raise Unsupported("Caddy adapt 没有返回有效配置") from error
-        hosts: set[str] = set()
-        for server in adapted.get("apps", {}).get("http", {}).get("servers", {}).values():
-            collect_adapted_hosts(server.get("routes", []), hosts)
-        if not managed_present and domain.lower() in hosts:
+        if not managed_present and adapted_host_conflicts(adapted, domain):
             raise Unsupported(f"已有 Docker Caddy 已配置站点 {domain}；请改用独立子域名（例如 relay.{domain}）或选择手动接入")
         return Plan(caddy, network, root, None, None, domain, port, connect_host,
                     "https://" + domain + (f":{port}" if port != 443 else ""), backend, secret,
@@ -817,10 +821,7 @@ class AutoProxy:
             adapted = json.loads(self.runner.run([caddy_bin, "adapt", "--config", str(root), "--adapter", "caddyfile"], timeout=20))
         except ValueError as error:
             raise Unsupported("宿主机 Caddy adapt 没有返回有效配置") from error
-        hosts: set[str] = set()
-        for server in adapted.get("apps", {}).get("http", {}).get("servers", {}).values():
-            collect_adapted_hosts(server.get("routes", []), hosts)
-        if not managed_present and domain.lower() in hosts:
+        if not managed_present and adapted_host_conflicts(adapted, domain):
             raise Unsupported(f"宿主机 Caddy 已配置站点 {domain}；请改用独立子域名（例如 relay.{domain}）或选择手动接入")
         return Plan(None, None, root, None, None, domain, 443, "127.0.0.1",
                     f"https://{domain}", backend, secret, snapshots, (), None, None,
@@ -1011,7 +1012,7 @@ class AutoProxy:
 
     def atomic_replace_root(self, plan: Plan, new_text: str) -> Snapshot:
         self.safe(plan.root)
-        target_mode = plan.snapshots[plan.root].mode
+        snapshot = plan.snapshots[plan.root]
         tmp_path = plan.root.parent / f".claude-remote-relay.{self.transaction}.{uuid.uuid4().hex[:8]}.tmp"
         fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
@@ -1019,8 +1020,9 @@ class AutoProxy:
             with os.fdopen(fd, "wb", closefd=False) as stream:
                 stream.write(encoded)
                 stream.flush()
+                os.fchown(fd, snapshot.uid, snapshot.gid)
+                os.fchmod(fd, snapshot.mode)
                 os.fsync(fd)
-            os.fchmod(fd, target_mode)
         except BaseException:
             os.close(fd)
             try:
@@ -1087,7 +1089,8 @@ class AutoProxy:
                 raise Failure("备份前源配置发生变化")
             filename = f"source-{number}.backup"
             self.write_new(self.backup / filename, text)
-            manifest["files"].append({"path": str(path), "backup": filename, "sha256": snapshot.digest, "mode": snapshot.mode})
+            manifest["files"].append({"path": str(path), "backup": filename, "sha256": snapshot.digest,
+                                      "mode": snapshot.mode, "uid": snapshot.uid, "gid": snapshot.gid})
         self.write_new(self.backup / "manifest.json", json.dumps(manifest, indent=2) + "\n")
 
     def caddy_command(self, verb: str) -> None:
