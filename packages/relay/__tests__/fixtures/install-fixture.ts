@@ -21,8 +21,15 @@ const ptyRunner = String.raw`
 import errno, fcntl, json, os, pty, select, signal, subprocess, sys, termios, threading, time
 script, args, answers = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
 master, slave = pty.openpty()
+# Reproduce a test runner that starts its descendants with SIGINT ignored.
+if os.environ.get('TEST_PTY_IGNORE_SIGINT') == '1':
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 def setup():
     os.setsid()
+    # A noninteractive Bash cannot trap SIGINT inherited as SIG_IGN.
+    # Start this foreground terminal session with normal signal semantics.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     fcntl.ioctl(1, termios.TIOCSCTTY, 0)
 proc = subprocess.Popen(['/bin/bash', '-s', '--'] + args, stdin=subprocess.PIPE, stdout=slave, stderr=slave, preexec_fn=setup)
 os.close(slave)
