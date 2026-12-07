@@ -20,6 +20,20 @@ relay 不保存会话数据；手机带的 token 由 Mac 上的 daemon 校验。
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
 ```
 
+### 下载受限时使用镜像入口
+
+镜像站运营者可提供一个完整安装入口，示例地址如下（请替换为运营者给出的真实地址）：
+
+```bash
+curl -fsSL https://mirror.example.com/relay-downloads/install.sh | sudo bash
+```
+
+该入口包含安装脚本、接入程序和配置模板，交互期间不再从 GitHub 二次下载这些文件。它还固定镜像清单的 SHA-256，按本机 Docker daemon 的 amd64 / arm64 架构，从同一 HTTPS 镜像站下载官方 Relay `0.1.1` 与 Caddy `2` 的归档，验证文件大小、哈希、镜像配置、标签与架构后自动导入。已匹配的本机缓存会复用，配置了镜像源后不会悄悄回退到外网仓库。
+
+自动接入已有 Caddy 时，只在确认方案后导入 Relay 镜像；独占部署导入 Relay 和 Caddy，随后以 `--pull never` 启动。既有健康后端沿用原容器和密钥。此流程不修改 Docker daemon 的代理配置。镜像入口需要 Python 3.9 或更新版本；Docker/Compose 尚未安装时，其首次准备仍使用原有系统或官方软件源。
+
+原 GitHub 入口和参数仍可使用。镜像模式仅支持默认官方镜像及 `latest` 入口，不与自定义 `--image` / `--version` 混用。
+
 ### 2. 填写访问地址
 
 在全新服务器的终端中首次安装时，脚本会显示域名与 IPv4 的填写示例（包括探测到的公网 IP）并询问访问地址：
@@ -309,6 +323,38 @@ cr relay status
 ```
 
 这里使用新后端密钥文件中的 `RELAY_SECRET`。公网检查与 Mac 接入成功后，才表示整条链路已打通。
+
+## HTTPS 下载镜像站（运营者）
+
+下载站发布固定版本的公开安装文件和镜像归档，不转发任意仓库请求，也不包含服务器的 `.env`、证书私钥或用户数据。当前包包含官方 Relay `0.1.1` 与 Caddy `2` 的 amd64 / arm64 镜像，每个组件单独归档，便于已有 Caddy 的环境只导入 Relay。
+
+[镜像打包工作流](../../.github/workflows/relay-mirror-package.yml) 从官方仓库拉取指定架构，保存、校验并重新导入归档。amd64 还运行健康检查；arm64 校验导入后的镜像身份与架构，不在 amd64 runner 上执行 ARM 容器。构建机需支持 Docker `save --platform`；使用该工作流无需在本地准备 Docker daemon。
+
+1. 运行 `relay-mirror-package` 工作流，下载 `relay-mirror-amd64` 和 `relay-mirror-arm64` 两个产物。
+2. 使用同版本源码中的 [构建工具](build-mirror.py) 组装一个不可变发布目录。实际地址只传给构建命令，不写入公开仓库。
+
+```bash
+python3 deploy/relay/build-mirror.py assemble \
+  --artifacts ./artifacts/relay-mirror-amd64 ./artifacts/relay-mirror-arm64 \
+  --output ./mirror-release \
+  --release release-001 \
+  --base-url https://mirror.example.com/relay-downloads/releases/release-001
+```
+
+产物只有 `install.sh`、固定清单和四个镜像归档。入口内置五个安装文件并固定该发布的 HTTPS 地址和清单摘要；无需在客户端配置镜像环境变量。每次更新使用新的发布编号，旧发布目录保持不变。
+
+3. 把产物与同版本的部署工具送到服务器的 root 私有目录，先用 [发布工具](publish-mirror.py) 预览，再应用。发布工具依赖同目录的构建、镜像校验及自动接入程序；请保留完整的同版本部署文件。
+
+```bash
+sudo python3 deploy/relay/publish-mirror.py \
+  --bundle /srv/private/mirror-release \
+  --base-url https://mirror.example.com/relay-downloads \
+  --container '<现有Caddy容器ID>'
+
+# 核对预览后，在同一命令末尾加 --apply 执行发布。
+```
+
+发布工具要求已有单站点 Docker Caddy，配置使用 `/etc/caddy/sites/*.caddy` 导入且该目录通过 bind mount 映射到宿主机。它只新增固定的下载片段和独立目录，保留原根配置、Compose 和其它业务片段；原生验证后平滑重载，HTTPS 字节校验通过后才切换最新安装入口。Docker daemon 不重启，目录列表不开放。已托管的下载片段也能被自动 Relay 接入安全识别。
 
 ## 不用 Docker 部署
 

@@ -1,0 +1,159 @@
+name: relay-mirror-package
+
+on:
+  pull_request:
+    paths:
+      - "deploy/relay/build-mirror.py"
+      - "deploy/relay/publish-mirror.py"
+      - "deploy/relay/install.sh"
+      - "deploy/relay/auto-proxy.py"
+      - "deploy/relay/image-bundle.py"
+      - "deploy/relay/Caddyfile"
+      - "deploy/relay/docker-compose.yml"
+      - "packages/relay/__tests__/mirror-package.test.ts"
+      - "packages/relay/__tests__/mirror-publish.test.ts"
+      - "packages/relay/__tests__/mirror-docker.test.ts"
+      - "packages/relay/__tests__/fixtures/mirror-package*.py"
+      - "packages/relay/__tests__/fixtures/mirror-publish*.py"
+      - "packages/relay/__tests__/fixtures/mirror-docker*.py"
+      - ".github/workflows/relay-mirror-package.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.33.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Test offline package assembly and installer safety
+        run: |
+          pnpm exec tsx --test --test-timeout=20000 packages/relay/__tests__/mirror-package.test.ts
+          pnpm --filter @claude-remote/relay typecheck
+
+      - name: Pull official images, save one image per archive, verify and load
+        run: |
+          docker info >/dev/null
+          python3 deploy/relay/build-mirror.py images \
+            --arch '${{ matrix.arch }}' --relay-version 0.1.1 \
+            --output '${{ runner.temp }}/relay-mirror-${{ matrix.arch }}'
+
+      - name: Run amd64 official Relay health check with owned cleanup
+        if: matrix.arch == 'amd64'
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          label = 'io.claude-remote.relay-mirror-check.owner'
+          owner = secrets.token_hex(16)
+          name = 'relay-mirror-check-' + owner
+          container = None
+          def docker(*args):
+              return subprocess.check_output(['docker', *args], text=True, timeout=30).strip()
+          try:
+              # The generated test secret stays out of command arguments and logs.
+              with tempfile.TemporaryDirectory(prefix='relay-mirror-health-') as directory:
+                  envfile = Path(directory) / 'relay.env'
+                  envfile.write_text('RELAY_SECRET=' + secrets.token_hex(32) + '\nRELAY_HOST=0.0.0.0\nRELAY_PORT=8790\n')
+                  envfile.chmod(0o600)
+                  container = docker('run', '-d', '--name', name, '--label', label + '=' + owner,
+                                     '--env-file', str(envfile), '-p', '127.0.0.1::8790',
+                                     'ghcr.io/xuzihan0823/claude-remote-relay:0.1.1')
+              port = docker('container', 'inspect', '--format', '{{(index (index .NetworkSettings.Ports "8790/tcp") 0).HostPort}}', container)
+              assert port.isdigit()
+              opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+              for attempt in range(60):
+                  try:
+                      with opener.open('http://127.0.0.1:' + port + '/healthz', timeout=2) as response:
+                          body = json.load(response)
+                          assert response.status == 200 and body == {'ok': True, 'version': '0.1.1'}
+                      print('Official amd64 Relay image returned health version 0.1.1.')
+                      break
+                  except (urllib.error.URLError, TimeoutError, ConnectionError):
+                      time.sleep(0.5)
+              else:
+                  raise RuntimeError('Relay health check did not become ready')
+          finally:
+              # Even a failed docker run may have created the named container.
+              # Remove only the exact random owner label and container ID.
+              candidates = docker('container', 'ls', '-aq', '--filter', 'label=' + label + '=' + owner).splitlines()
+              for candidate in candidates:
+                  info = json.loads(docker('container', 'inspect', candidate))[0]
+                  if info['Config']['Labels'].get(label) == owner and info['Name'] == '/' + name:
+                      docker('container', 'rm', '-f', info['Id'])
+          PY
+
+      - name: Upload verified architecture archives and metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: relay-mirror-${{ matrix.arch }}
+          path: ${{ runner.temp }}/relay-mirror-${{ matrix.arch }}/
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0
+
+  mirror-docker:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "10.33.0"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Download both verified architecture artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: relay-mirror-*
+          path: ${{ runner.temp }}/artifacts
+          merge-multiple: false
+
+      - name: Test pinned HTTPS download, runtime Docker import and native Caddy validation
+        env:
+          RELAY_MIRROR_DOCKER_INTEGRATION: "1"
+          RELAY_MIRROR_ARTIFACTS: ${{ runner.temp }}/artifacts
+        run: |
+          docker info >/dev/null
+          pnpm exec tsx --test --test-timeout=600000 \
+            packages/relay/__tests__/mirror-docker.test.ts
