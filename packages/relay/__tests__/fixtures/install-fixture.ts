@@ -45,6 +45,8 @@ output = b''
 sent = 0
 timed_out = False
 diagnostics = []
+term_attempts = 0
+term_at = 0.0
 def process_state(pid):
     state = {'pid': pid, 'available': os.path.isdir('/proc/%d' % pid)}
     try:
@@ -107,8 +109,8 @@ def capture_diagnostic(phase):
 deadline = time.monotonic() + 8
 
 def wait_for_terminal_read():
-    # Bash prints the prompt before it enters read. Send SIGINT once the shell
-    # starts reading the control TTY, so the test exercises cancellation of read.
+    # Bash prints the prompt before it enters read. Send terminal signals once
+    # the shell reads the control TTY, so the test exercises cancellation of read.
     if not sys.platform.startswith('linux') or output.rstrip().endswith(b'HELPER_CONFIRM [y/N]:'):
         return
     ready_deadline = min(deadline, time.monotonic() + 0.5)
@@ -117,6 +119,30 @@ def wait_for_terminal_read():
         if state.get('syscall', {}).get('readFd') == 3 or 'syscallError' in state:
             return
         time.sleep(0.005)
+
+def prompts_seen():
+    return (output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode())
+            + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode())
+            + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
+            + output.count('确认停止以上服务'.encode()) + output.count('请输入接入域名'.encode())
+            + output.count('是否现在安装并启动 Docker'.encode()))
+def dispatch():
+    global sent, term_attempts, term_at
+    if sent >= len(answers) or prompts_seen() <= sent:
+        return
+    answer = answers[sent]
+    if answer == '<SIGTERM>':
+        wait_for_terminal_read()
+        capture_diagnostic('before-sigterm')
+        term_at = time.monotonic()
+        term_attempts = 1
+        os.killpg(proc.pid, signal.SIGTERM)
+    else:
+        if chr(3) in answer:
+            wait_for_terminal_read()
+            capture_diagnostic('before-ctrl-c')
+        os.write(master, answer.encode())
+    sent += 1
 
 try:
     while True:
@@ -134,22 +160,17 @@ try:
             if not chunk:
                 break
             output += chunk
-            prompts = (output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode())
-                       + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode())
-                       + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
-                       + output.count('确认停止以上服务'.encode()) + output.count('请输入接入域名'.encode())
-                       + output.count('是否现在安装并启动 Docker'.encode()))
-            if prompts > sent and sent < len(answers):
-                if answers[sent] == '<SIGTERM>':
-                    os.killpg(proc.pid, signal.SIGTERM)
-                else:
-                    if chr(3) in answers[sent]:
-                        wait_for_terminal_read()
-                        capture_diagnostic('before-ctrl-c')
-                    os.write(master, answers[sent].encode())
-                sent += 1
         elif proc.poll() is not None:
             break
+        dispatch()
+        # A signal sent while the shell was still entering read can be lost with
+        # the cancelled command. Retry a bounded number of times, then fail.
+        if (term_attempts and term_attempts < 3 and proc.poll() is None
+                and time.monotonic() - term_at > 1):
+            capture_diagnostic('sigterm-retry')
+            term_attempts += 1
+            term_at = time.monotonic()
+            os.killpg(proc.pid, signal.SIGTERM)
 finally:
     try:
         # PTY EOF/EIO can arrive before waitpid observes a normal Darwin exit.

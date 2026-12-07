@@ -112,6 +112,24 @@ for (const archive of ["oci", "oci-nested", "oci-tags"]) {
     assert.equal(run({ archive, components: ["relay", "caddy"] }).error, null);
   });
 }
+for (const options of [{ attestation: true }, { attestation: true, components: ["relay", "caddy"] }]) {
+  test(`image bundle: accepts buildx attestation evidence ${JSON.stringify(options)}`, () => {
+    assert.equal(run(options).error, null);
+  });
+}
+test("image bundle: rejects attestation evidence for another image", () => {
+  rejectedBeforeLoad({ attestation: "bad-subject" });
+});
+test("image bundle: classic image store accepts the config digest after load", () => {
+  const result = run({ store: "classic" });
+  assert.equal(result.error, null);
+  assert.equal(result.loaded.length, 1);
+});
+test("image bundle: classic store cache misses the manifest digest and reloads", () => {
+  const result = run({ store: "classic", cache: true });
+  assert.equal(result.error, null);
+  assert.equal(result.loaded.length, 1);
+});
 test("image bundle: complete cache avoids large downloads and import", () => {
   const result = run({ cache: true });
   assert.equal(result.error, null);

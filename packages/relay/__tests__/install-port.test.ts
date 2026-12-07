@@ -220,9 +220,10 @@ for (const [answer, expected] of [["9443\n", 0], ["bad\n", 0], ["0\n", 0], ["g\n
     const f = fixture(t, { realTty: true });
     const answers = ["relay.example.com\n", answer, ...(answer === "bad\n" ? ["9443\n"] : [])];
     const result = f.pipe(answers, [], { TEST_BUSY_PORT: "443", ...(answer === "\u0003" ? { TEST_PTY_DIAGNOSTICS: "1" } : {}) });
-    assert.equal(result.timedOut, false, result.output);
-    assert.equal(result.sent, answers.length, result.output);
-    assert.equal(result.status, expected, result.output);
+    const detail = `${result.output}\nsent=${result.sent} timedOut=${result.timedOut}`;
+    assert.equal(result.timedOut, false, detail);
+    assert.equal(result.sent, answers.length, detail);
+    assert.equal(result.status, expected, detail);
     if (answer === "9443\n" || answer === "bad\n") {
       assert.match(f.config(), /^RELAY_HTTPS_PORT=9443$/m);
       assert.match(result.output, /PIPE_SCRIPT_FINISHED/);

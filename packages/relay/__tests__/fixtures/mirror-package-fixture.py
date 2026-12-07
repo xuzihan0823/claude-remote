@@ -29,17 +29,51 @@ def image_config(arch):
         "type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(LAYER).hexdigest()]}})
 
 
-def archive(path, arch, tags):
+IMAGE_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+CONFIG_MEDIA = "application/vnd.oci.image.config.v1+json"
+LAYER_MEDIA = "application/vnd.oci.image.layer.v1.tar+gzip"
+
+
+def image_files(arch, tags):
+    """Build a Docker-29-style save: manifest.json plus OCI index and blobs."""
     config = image_config(arch)
-    image_id = "sha256:" + hashlib.sha256(config).hexdigest()
-    manifest = builder.canonical([{"Config": image_id[7:] + ".json", "RepoTags": tags, "Layers": ["layer.tar"]}])
+    config_digest = "sha256:" + hashlib.sha256(config).hexdigest()
+    layer_digest = "sha256:" + hashlib.sha256(LAYER).hexdigest()
+    image = {"schemaVersion": 2, "mediaType": IMAGE_MANIFEST,
+             "config": {"mediaType": CONFIG_MEDIA, "digest": config_digest, "size": len(config)},
+             "layers": [{"mediaType": LAYER_MEDIA, "digest": layer_digest, "size": len(LAYER)}]}
+    body = builder.canonical(image)
+    manifest_digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    config_path = "blobs/sha256/" + config_digest[7:]
+    layer_path = "blobs/sha256/" + layer_digest[7:]
+    files = {
+        config_path: config,
+        layer_path: LAYER,
+        "blobs/sha256/" + manifest_digest[7:]: body,
+        "manifest.json": builder.canonical([{"Config": config_path, "RepoTags": list(tags), "Layers": [layer_path]}]),
+        "oci-layout": builder.canonical({"imageLayoutVersion": "1.0.0"}),
+    }
+    descriptors = []
+    for tag in tags:
+        full = "docker.io/library/" + tag if tag == "caddy:2" else tag
+        descriptors.append({"mediaType": IMAGE_MANIFEST, "digest": manifest_digest, "size": len(body),
+                            "platform": {"architecture": arch, "os": "linux"},
+                            "annotations": {"io.containerd.image.name": full,
+                                            "org.opencontainers.image.ref.name": tag.rsplit(":", 1)[1]}})
+    files["index.json"] = builder.canonical({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+                                             "manifests": descriptors})
+    return files, config_digest, manifest_digest
+
+
+def archive(path, arch, tags):
+    files, config_digest, manifest_digest = image_files(arch, tags)
     path.parent.mkdir(parents=True, exist_ok=True)
     with tarfile.open(path, "w:gz") as tar:
-        for name, data in [(image_id[7:] + ".json", config), ("manifest.json", manifest), ("layer.tar", LAYER)]:
+        for name, data in files.items():
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
             tar.addfile(entry, io.BytesIO(data))
-    return image_id
+    return config_digest, manifest_digest
 
 
 def artifacts(root):
@@ -50,11 +84,11 @@ def artifacts(root):
         for component in builder.COMPONENTS:
             file = f"images/{component}-linux-{arch}.tar.gz"
             path = folder / file
-            image_id = archive(path, arch, builder.tags_for(component))
+            config_digest, manifest_digest = archive(path, arch, builder.tags_for(component))
             sha, size = builder.hash_file(path)
-            images[component] = {"file": file, "sha256": sha, "size": size, "id": image_id,
-                                 "tags": builder.tags_for(component), "expectedImageId": image_id,
-                                 "platform": "linux/" + arch,
+            images[component] = {"file": file, "sha256": sha, "size": size, "id": manifest_digest,
+                                 "tags": builder.tags_for(component), "expectedImageId": manifest_digest,
+                                 "configDigest": config_digest, "platform": "linux/" + arch,
                                  "digests": [f"{builder.RELAY_IMAGE if component == 'relay' else 'caddy'}@sha256:" + "d" * 64]}
         metadata = {"schema": 1, "arch": arch, "relay_version": "0.1.1", "images": images}
         (folder / "partial-metadata.json").write_bytes(builder.canonical(metadata))
@@ -143,23 +177,30 @@ def reject_checks(root):
     for release in ["../bad", "$(touch injected)", "bad;exit", "-bad", "a/b", "a\nb"]:
         fails(lambda: builder.assemble(inputs, root / "invalid-release", "https://mirror.example.com/releases/" + release, release, source_dir=src))
     fails(lambda: builder.build_images("amd64", root / "version", "0.1.1;touch injected"))
-    for mutation in ["tags", "arch", "two-images", "traversal", "symlink", "repositories", "oci-index"]:
+    for mutation in ["tags", "arch", "two-images", "traversal", "symlink", "repositories", "oci-index", "manifest-digest"]:
         changed = artifacts(root / ("archive-" + mutation))
         meta_path = changed[0] / "partial-metadata.json"
         meta = json.loads(meta_path.read_bytes())
         entry = meta["images"]["relay"]
         tarpath = changed[0] / entry["file"]
-        config = image_config("arm64" if mutation == "arch" else "amd64")
-        image_id = "sha256:" + hashlib.sha256(config).hexdigest()
-        image = {"Config": image_id[7:] + ".json", "RepoTags": ["evil:latest"] if mutation == "tags" else builder.tags_for("relay"), "Layers": ["layer.tar"]}
-        content = [(image["Config"], config), ("layer.tar", LAYER),
-                   ("manifest.json", builder.canonical([image, image] if mutation == "two-images" else [image]))]
+        files, config_digest, manifest_digest = image_files("arm64" if mutation == "arch" else "amd64", builder.tags_for("relay"))
+        layer_path = "blobs/sha256/" + hashlib.sha256(LAYER).hexdigest()
+        if mutation == "tags":
+            files["manifest.json"] = builder.canonical([{"Config": "blobs/sha256/" + config_digest[7:], "RepoTags": ["evil:latest"],
+                                                         "Layers": [layer_path]}])
+        if mutation == "two-images":
+            item = json.loads(files["manifest.json"])
+            files["manifest.json"] = builder.canonical([item[0], dict(item[0])])
         if mutation == "repositories":
-            content.append(("repositories", builder.canonical({"evil": {"latest": "a" * 64}})))
+            files["repositories"] = builder.canonical({"evil": {"latest": "a" * 64}})
         if mutation == "oci-index":
-            content.append(("index.json", builder.canonical({"schemaVersion": 2, "manifests": []})))
+            files["index.json"] = builder.canonical({"schemaVersion": 2, "manifests": []})
+        if mutation == "manifest-digest":
+            index = json.loads(files["index.json"])
+            index["manifests"][0]["digest"] = "sha256:" + "0" * 64
+            files["index.json"] = builder.canonical(index)
         with tarfile.open(tarpath, "w:gz") as tar:
-            for name, data in content:
+            for name, data in files.items():
                 member = tarfile.TarInfo(name)
                 member.size = len(data)
                 tar.addfile(member, io.BytesIO(data))
@@ -167,9 +208,9 @@ def reject_checks(root):
                 member = tarfile.TarInfo("../escape" if mutation == "traversal" else "linked")
                 if mutation == "symlink":
                     member.type = tarfile.SYMTYPE
-                    member.linkname = "layer.tar"
+                    member.linkname = layer_path
                 tar.addfile(member)
-        entry.update(id=image_id, expectedImageId=image_id)
+        entry.update(id=manifest_digest, configDigest=config_digest, expectedImageId=manifest_digest)
         sha, size = builder.hash_file(tarpath)
         entry.update(sha256=sha, size=size)
         meta_path.write_bytes(builder.canonical(meta))
@@ -318,13 +359,13 @@ class FakeRunner:
         self.calls = []
         self.arch = "arm64"
         self.ids = {}
-    def run(self, argv, timeout=30):
+    def run(self, argv, timeout=30, label=None):
         self.calls.append(argv)
         if argv[:3] == ["docker", "image", "inspect"]:
             tag = argv[-1]
             component = "caddy" if tag == "caddy:2" else "relay"
-            image_id = self.ids.setdefault(component, "sha256:" + hashlib.sha256(image_config(self.arch)).hexdigest())
-            return json.dumps([{"Id": image_id, "Architecture": self.arch, "Os": "linux", "RepoTags": builder.tags_for(component), "RepoDigests": [f"{builder.RELAY_IMAGE if component == 'relay' else 'caddy'}@sha256:" + "d" * 64]}])
+            identity = self.ids.setdefault(component, image_files(self.arch, builder.tags_for(component))[2])
+            return json.dumps([{"Id": identity, "Architecture": self.arch, "Os": "linux", "RepoTags": builder.tags_for(component), "RepoDigests": [f"{builder.RELAY_IMAGE if component == 'relay' else 'caddy'}@sha256:" + "d" * 64]}])
         return ""
     def save(self, tags, output, platform, timeout=600):
         assert platform == "linux/" + self.arch
@@ -351,8 +392,8 @@ def images_checks(root):
     bad.arch = "amd64"
     fails(lambda: builder.build_images("arm64", root / "wrong-arch", "0.1.1", runner=bad))
     class BadLoad(FakeRunner):
-        def run(self, argv, timeout=30):
-            result = super().run(argv, timeout)
+        def run(self, argv, timeout=30, label=None):
+            result = super().run(argv, timeout, label)
             if argv[:2] == ["docker", "load"]:
                 self.ids["relay"] = "sha256:" + "b" * 64
             return result
@@ -381,6 +422,43 @@ def runner_checks(root):
     finally:
         os.environ["PATH"] = old
 
+
+
+def diagnostics_checks(root):
+    docker = root / "docker"
+    docker.write_text("#!/bin/sh\\nprintf 'PRIVATE_ENV_MARKER\\n' >&2\\nexit 7\\n")
+    docker.chmod(0o700)
+    old = os.environ["PATH"]
+    os.environ["PATH"] = str(root) + os.pathsep + old
+    try:
+        try:
+            builder.Runner().run(["docker", "pull"], label="pull relay")
+        except builder.Failure as error:
+            message = str(error)
+        else:
+            raise AssertionError("failure expected")
+    finally:
+        os.environ["PATH"] = old
+    assert " at pull relay" in message and "PRIVATE_ENV_MARKER" not in message, message
+
+    class LabelRunner(FakeRunner):
+        def __init__(self, match):
+            super().__init__()
+            self.match = match
+
+        def run(self, argv, timeout=30, label=None):
+            if argv[:len(self.match)] == self.match:
+                raise builder.Failure("stage=" + str(label))
+            return super().run(argv, timeout, label)
+
+    for match, expected in ((["docker", "pull"], "pull relay"), (["docker", "tag"], "tag relay"),
+                            (["docker", "image"], "inspect relay"), (["docker", "load"], "load relay")):
+        try:
+            builder.build_images("arm64", root / ("diag-" + match[1]), "0.1.1", runner=LabelRunner(match))
+        except builder.Failure as error:
+            assert str(error) == "stage=" + expected, str(error)
+        else:
+            raise AssertionError("failure expected")
 
 with tempfile.TemporaryDirectory(prefix="relay-mirror-fixture-") as directory:
     globals()[sys.argv[1] + "_checks"](Path(directory))

@@ -34,7 +34,8 @@ HEX = re.compile(r"[0-9a-f]{64}\Z")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}\Z")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 ENTRY_FIELDS = {"file", "sha256", "size", "id", "tags"}
-EVIDENCE_FIELDS = {"expectedImageId", "platform", "digests"}
+IMAGE_MANIFEST_TYPES = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
+EVIDENCE_FIELDS = {"expectedImageId", "configDigest", "platform", "digests"}
 
 
 class Failure(Exception):
@@ -157,24 +158,25 @@ def reap(process):
 
 
 class Runner:
-    def run(self, argv, timeout=60):
+    def run(self, argv, timeout=60, label=None):
         # Disk-backed diagnostics avoid buffering Docker load/pull output in RAM.
+        stage = f" at {label}" if label else ""
         with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
             try:
                 process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
             except OSError as error:
-                raise Failure("required build command is unavailable") from error
+                raise Failure(f"required build command{stage} is unavailable") from error
             try:
                 if process.wait(timeout=timeout):
-                    raise Failure("build command failed (private diagnostics suppressed)")
+                    raise Failure(f"build command failed{stage} (private diagnostics suppressed)")
                 if stdout.tell() > 4 * 1024 * 1024:
-                    raise Failure("build command metadata exceeds limit")
+                    raise Failure(f"build command metadata exceeds limit{stage}")
                 stdout.seek(0)
                 return stdout.read().decode("utf-8")
             except BaseException as error:
                 reap(process)
                 if isinstance(error, subprocess.TimeoutExpired):
-                    raise Failure("build command timed out") from error
+                    raise Failure(f"build command timed out{stage}") from error
                 raise
 
     def save(self, tags, output, platform, timeout=600):
@@ -223,7 +225,8 @@ def inspect_image(runner, tag, arch, component):
     # Request only identity fields. Config.Env and other private runtime fields
     # are never emitted by Docker, retained, or printed by this builder.
     template = '{"Id":{{json .Id}},"Architecture":{{json .Architecture}},"Os":{{json .Os}},"RepoTags":{{json .RepoTags}},"RepoDigests":{{json .RepoDigests}}}'
-    raw = strict_json(runner.run(["docker", "image", "inspect", "--format", template, tag]))
+    raw = strict_json(runner.run(["docker", "image", "inspect", "--platform", "linux/" + arch, "--format", template, tag],
+                                 label=f"inspect {component}"))
     info = raw[0] if isinstance(raw, list) and len(raw) == 1 else raw
     if not isinstance(info, dict) or not IMAGE_ID.fullmatch(str(info.get("Id", ""))) or info.get("Architecture") != arch or info.get("Os") != "linux":
         raise Failure("Docker image identity or platform mismatch")
@@ -233,15 +236,12 @@ def inspect_image(runner, tag, arch, component):
     return info
 
 
-def validate_archive(path, arch, entry):
-    actual_sha, actual_size = hash_file(path)
-    if (actual_sha, actual_size) != (entry["sha256"], entry["size"]):
-        raise Failure("archive checksum or size mismatch")
+def inspect_archive(path, arch):
+    """Read Docker-save metadata without extracting layers; return both identities."""
     manifest = None
-    config = None
-    config_name = None
+    index = None
+    blobs = {}
     seen = set()
-    expected_hex = entry["id"][7:]
     try:
         with tarfile.open(path, "r|gz") as archive:
             for member in archive:
@@ -249,37 +249,72 @@ def validate_archive(path, arch, entry):
                 if member.name in seen or len(seen) >= 100000 or not (member.isfile() or member.isdir()):
                     raise Failure("duplicate, linked, or unsupported archive entry")
                 seen.add(member.name)
-                if member.name == "manifest.json" or member.name in (expected_hex + ".json", "blobs/sha256/" + expected_hex):
-                    if not member.isfile() or member.size > 4 * 1024 * 1024:
-                        raise Failure("invalid Docker archive metadata")
-                    data = archive.extractfile(member).read()
-                    if member.name == "manifest.json":
-                        manifest = strict_json(data)
-                    else:
-                        config, config_name = data, member.name
+                if member.isdir() or not (member.name in ("manifest.json", "index.json")
+                                          or member.name.startswith("blobs/sha256/")):
+                    continue
+                # Layers are skipped by size; only Docker metadata is parsed.
+                if not member.isfile() or member.size > 4 * 1024 * 1024:
+                    continue
+                data = archive.extractfile(member).read()
+                if member.name == "manifest.json":
+                    manifest = strict_json(data)
+                elif member.name == "index.json":
+                    index = strict_json(data)
+                else:
+                    blobs[member.name] = data
         if not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict):
             raise Failure("archive must contain exactly one image")
         image = manifest[0]
         tags = image.get("RepoTags")
-        layers = image.get("Layers")
-        if (not isinstance(tags, list) or len(tags) != len(entry["tags"]) or set(tags) != set(entry["tags"])
-                or image.get("Config") != config_name or config is None
-                or hashlib.sha256(config).hexdigest() != expected_hex
-                or not isinstance(layers, list) or not all(isinstance(layer, str) and layer in seen for layer in layers)):
+        config_name = image.get("Config")
+        if (not isinstance(tags, list) or not tags or not all(isinstance(tag, str) for tag in tags)
+                or not isinstance(config_name, str) or config_name not in blobs):
             raise Failure("archive image identity or tags mismatch")
-        info = strict_json(config)
+        config_digest = "sha256:" + hashlib.sha256(blobs[config_name]).hexdigest()
+        info = strict_json(blobs[config_name])
         if not isinstance(info, dict) or info.get("os") != "linux" or info.get("architecture") != arch:
             raise Failure("archive platform mismatch")
-        # Use the installer's own Docker/OCI graph validator too. A successful
-        # build must never deliver an archive the pinned runtime would reject.
-        # run_path loads this stdlib-only sibling without creating bytecode files.
-        runtime = runpy.run_path(str(Path(__file__).resolve().with_name("image-bundle.py")), run_name="mirror_image_validator")
-        try:
-            runtime["validate_archive"](path, entry, arch)
-        except runtime["ImageBundleError"] as error:
-            raise Failure("archive is incompatible with the pinned mirror runtime") from error
+        if not isinstance(index, dict) or type(index.get("schemaVersion")) is not int or index["schemaVersion"] != 2:
+            raise Failure("invalid Docker archive metadata")
+        pending = index.get("manifests")
+        if not isinstance(pending, list):
+            raise Failure("invalid Docker archive metadata")
+        digests = set()
+        for descriptor in pending:
+            if not isinstance(descriptor, dict) or descriptor.get("mediaType") not in IMAGE_MANIFEST_TYPES:
+                raise Failure("unsupported archive manifest")
+            labels = descriptor.get("annotations") if isinstance(descriptor.get("annotations"), dict) else {}
+            if descriptor.get("artifactType") is not None or labels.get("io.containerd.manifest.subject") is not None:
+                continue
+            digest = descriptor.get("digest")
+            if not isinstance(digest, str) or not IMAGE_ID.fullmatch(digest):
+                raise Failure("invalid Docker archive metadata")
+            digests.add(digest)
+        if len(digests) != 1:
+            raise Failure("archive image identity or tags mismatch")
+        return {"id": digests.pop(), "configDigest": config_digest, "tags": tags}
     except (tarfile.TarError, EOFError, OSError) as error:
         raise Failure("invalid Docker archive") from error
+
+
+def validate_archive(path, arch, entry):
+    actual_sha, actual_size = hash_file(path)
+    if (actual_sha, actual_size) != (entry["sha256"], entry["size"]):
+        raise Failure("archive checksum or size mismatch")
+    identity = inspect_archive(path, arch)
+    if (identity["id"] != entry["id"] or identity["configDigest"] != entry["configDigest"]
+            or identity["tags"] != entry["tags"]):
+        raise Failure("archive image identity or tags mismatch")
+    # Use the installer's own Docker/OCI graph validator too. A successful
+    # build must never deliver an archive the pinned runtime would reject.
+    # run_path loads this stdlib-only sibling without creating bytecode files.
+    runtime = runpy.run_path(str(Path(__file__).resolve().with_name("image-bundle.py")), run_name="mirror_image_validator")
+    try:
+        config_digest = runtime["validate_archive"](path, entry, arch)
+    except runtime["ImageBundleError"] as error:
+        raise Failure("archive is incompatible with the pinned mirror runtime") from error
+    if config_digest != entry["configDigest"]:
+        raise Failure("archive config digest mismatch")
 
 
 def build_images(arch, output, relay_version=RELAY_VERSION, runner=None):
@@ -292,25 +327,31 @@ def build_images(arch, output, relay_version=RELAY_VERSION, runner=None):
     images = {}
     for component in COMPONENTS:
         tags = tags_for(component)
-        runner.run(["docker", "pull", "--platform", "linux/" + arch, tags[0]], timeout=600)
+        runner.run(["docker", "pull", "--platform", "linux/" + arch, tags[0]], timeout=600, label=f"pull {component}")
         if component == "relay":
-            runner.run(["docker", "tag", tags[0], tags[1]])
+            runner.run(["docker", "tag", tags[0], tags[1]], label="tag relay")
         info = inspect_image(runner, tags[0], arch, component)
         file = f"images/{component}-linux-{arch}.tar.gz"
         archive = output / file
         # Docker's containerd store can retain an index with other variants;
         # select the platform again at save time rather than trusting pull alone.
         runner.save(tags, archive, "linux/" + arch)
+        identity = inspect_archive(archive, arch)
+        if identity["tags"] != tags:
+            raise Failure("archive image identity or tags mismatch")
+        if info["Id"] not in (identity["id"], identity["configDigest"]):
+            raise Failure("Docker image ID differs from the saved archive")
         sha, size = hash_file(archive)
-        entry = {"file": file, "sha256": sha, "size": size, "id": info["Id"], "tags": tags,
-                 "expectedImageId": info["Id"], "platform": "linux/" + arch, "digests": sorted(info["RepoDigests"])}
+        entry = {"file": file, "sha256": sha, "size": size, "id": identity["id"], "tags": tags,
+                 "expectedImageId": info["Id"], "configDigest": identity["configDigest"],
+                 "platform": "linux/" + arch, "digests": sorted(info["RepoDigests"])}
         validate_archive(archive, arch, entry)
         # A real load round trip, even on the non-native architecture. Never run
         # arm64 containers on amd64 or claim that inspect exercised their runtime.
-        runner.run(["docker", "load", "--input", str(archive)], timeout=600)
+        runner.run(["docker", "load", "--input", str(archive)], timeout=600, label=f"load {component}")
         for tag in tags:
             loaded = inspect_image(runner, tag, arch, component)
-            if loaded["Id"] != info["Id"]:
+            if loaded["Id"] not in (identity["id"], identity["configDigest"]):
                 raise Failure("loaded image ID differs from saved image")
         images[component] = entry
     (output / "partial-metadata.json").write_bytes(canonical({"schema": 1, "arch": arch, "relay_version": RELAY_VERSION, "images": images}))
@@ -334,7 +375,9 @@ def validate_partial(folder):
                 or not isinstance(entry["sha256"], str) or not HEX.fullmatch(entry["sha256"])
                 or type(entry["size"]) is not int or entry["size"] <= 0
                 or not isinstance(entry["id"], str) or not IMAGE_ID.fullmatch(entry["id"])
-                or entry["tags"] != tags_for(component) or entry["expectedImageId"] != entry["id"]
+                or not isinstance(entry["configDigest"], str) or not IMAGE_ID.fullmatch(entry["configDigest"])
+                or entry["tags"] != tags_for(component)
+                or entry["expectedImageId"] not in (entry["id"], entry["configDigest"])
                 or entry["platform"] != "linux/" + arch):
             raise Failure("invalid image entry or build evidence")
         digest_evidence(entry["digests"], component)
@@ -527,8 +570,9 @@ def main():
     except KeyboardInterrupt:
         print("Relay mirror build interrupted.", file=sys.stderr)
         return 130
-    except (Failure, OSError, ValueError, TypeError, KeyError):
-        print("Relay mirror build failed validation or execution (private diagnostics suppressed).", file=sys.stderr)
+    except (Failure, OSError, ValueError, TypeError, KeyError) as error:
+        detail = str(error) if isinstance(error, Failure) and error.args else "unexpected validation error"
+        print(f"Relay mirror build failed: {detail} (private diagnostics suppressed).", file=sys.stderr)
         return 1
 
 

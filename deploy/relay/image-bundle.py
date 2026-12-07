@@ -28,6 +28,9 @@ TAGS = {"relay": ["ghcr.io/xuzihan0823/claude-remote-relay:0.1.1",
                   "ghcr.io/xuzihan0823/claude-remote-relay:latest"], "caddy": ["caddy:2"]}
 ARCHES = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
 HEX = re.compile(r"[0-9a-f]{64}")
+IMAGE_MANIFEST_TYPES = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
+INDEX_TYPES = {"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"}
+ATTESTATION_TYPES = {"application/vnd.docker.attestation.manifest.v1+json"}
 
 
 class ImageBundleError(Exception):
@@ -130,21 +133,36 @@ def _docker(runner) -> tuple[list[str], str]:
     return command, ARCHES[info["Architecture"]]
 
 
-def _matches(runner, docker, entry, arch, *, required=False):
+def _matches(runner, docker, entry, arch, *, required=False, alternatives=()):
+    accepted = {entry["id"], *alternatives}
+    observed = None
     for tag in entry["tags"]:
         try:
             images = _json(_run(runner, docker + ["image", "inspect", tag]).encode())
         except ImageBundleError:
             if required:
                 raise ImageBundleError("导入后的官方镜像标签不可读取") from None
-            return False
-        if (not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict)
-                or images[0].get("Id") != entry["id"] or images[0].get("Os") != "linux"
-                or images[0].get("Architecture") != arch):
+            return None
+        if not isinstance(images, list) or len(images) != 1 or not isinstance(images[0], dict):
             if required:
                 raise ImageBundleError("导入后的镜像 ID、标签或架构不匹配")
-            return False
-    return True
+            return None
+        image = images[0]
+        identifier = image.get("Id")
+        descriptor = image.get("Descriptor")
+        descriptor_digest = descriptor.get("digest") if isinstance(descriptor, dict) else None
+        if (not isinstance(identifier, str) or image.get("Os") != "linux" or image.get("Architecture") != arch
+                or (identifier not in accepted and descriptor_digest not in accepted)):
+            if required:
+                raise ImageBundleError("导入后的镜像 ID、标签或架构不匹配")
+            return None
+        if observed is None:
+            observed = identifier
+        elif identifier != observed:
+            if required:
+                raise ImageBundleError("导入后的镜像 ID、标签或架构不匹配")
+            return None
+    return observed
 
 
 def _download(runner, url, target, limit, seconds):
@@ -220,17 +238,16 @@ def validate_archive(path: Path, entry: dict, arch: str) -> None:
         if config_path not in metadata or any(layer not in files for layer in layers) or len(set(layers)) != len(layers):
             raise ImageBundleError("镜像归档缺少 config 或 layer")
         config_data = metadata[config_path]
-        if "sha256:" + hashlib.sha256(config_data).hexdigest() != entry["id"]:
-            raise ImageBundleError("镜像归档 config SHA 与预期 image ID 不匹配")
+        config_digest = "sha256:" + hashlib.sha256(config_data).hexdigest()
         config = _json(config_data)
         if not isinstance(config, dict) or config.get("os") != "linux" or config.get("architecture") != arch:
             raise ImageBundleError("镜像归档 config 的系统或架构不匹配")
-        # Modern docker save may carry OCI metadata as well. Docker can prefer
-        # this index, so verify its complete descriptor graph matches this image.
-        if "index.json" in members:
-            _validate_oci(metadata, entry, config_path, layers, arch)
-        elif "oci-layout" in members:
-            raise ImageBundleError("镜像归档 OCI layout 缺少 index")
+        # The manifest id is the platform image-manifest digest reported by the
+        # containerd image store. Classic stores report this config digest
+        # instead, so acquire_images accepts either after this check.
+        if "index.json" not in members:
+            raise ImageBundleError("镜像归档缺少 OCI index，无法核对 image manifest 摘要")
+        _validate_oci(metadata, entry, config_digest, config_path, layers, arch)
         if "repositories" in members:
             repositories = _json(metadata["repositories"])
             allowed = {}
@@ -247,15 +264,17 @@ def validate_archive(path: Path, entry: dict, arch: str) -> None:
     except (OSError, tarfile.TarError, EOFError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
         raise ImageBundleError("镜像归档损坏或元数据不受支持") from None
 
+    return config_digest
 
-def _validate_oci(metadata, entry, config_path, layers, arch):
-    index_types = {"application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"}
-    image_types = {"application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"}
-    expected_config = entry["id"]
+
+def _validate_oci(metadata, entry, config_digest, config_path, layers, arch):
+    expected_manifest = entry["id"]
     allowed_names = set(entry["tags"])
     if entry["tags"] == TAGS["caddy"]:
         allowed_names.add("docker.io/library/caddy:2")
     visited = 0
+    image_digests = set()
+    artifacts = 0
 
     def annotations(value):
         labels = value.get("annotations", {})
@@ -271,50 +290,83 @@ def _validate_oci(metadata, entry, config_path, layers, arch):
                 and not (isinstance(name, str) and reference == name.rsplit(":", 1)[1])):
             raise ImageBundleError("镜像归档 OCI 标签不匹配")
 
-    def descriptors(index, depth=0):
-        nonlocal visited
-        if (not isinstance(index, dict) or type(index.get("schemaVersion")) is not int
-                or index["schemaVersion"] != 2 or depth > 4):
-            raise ImageBundleError("镜像归档 OCI index 无效或嵌套过深")
-        annotations(index)
-        pending = index.get("manifests")
-        if not isinstance(pending, list) or not 1 <= len(pending) <= len(entry["tags"]):
-            raise ImageBundleError("镜像归档 OCI index 含非预期 image")
-        for descriptor in pending:
-            visited += 1
-            if (not isinstance(descriptor, dict) or visited > 16 or "urls" in descriptor
-                    or descriptor.get("mediaType") not in index_types | image_types):
-                raise ImageBundleError("镜像归档 OCI descriptor 不受支持")
-            annotations(descriptor)
-            platform = descriptor.get("platform")
-            if platform is not None and (not isinstance(platform, dict) or platform.get("os") != "linux" or platform.get("architecture") != arch):
-                raise ImageBundleError("镜像归档 OCI 架构不匹配")
-            digest = descriptor.get("digest", "")
-            if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise ImageBundleError("镜像归档 OCI digest 无效")
-            data = metadata.get("blobs/sha256/" + digest[7:])
-            if (data is None or hashlib.sha256(data).hexdigest() != digest[7:]
-                    or type(descriptor.get("size")) is not int or descriptor["size"] != len(data)):
-                raise ImageBundleError("镜像归档 OCI manifest 摘要不匹配")
-            manifest = _json(data)
-            if descriptor["mediaType"] in index_types:
-                descriptors(manifest, depth + 1)
-                continue
+    def descriptor(value, depth=0):
+        nonlocal visited, image_digests, artifacts
+        visited += 1
+        if (not isinstance(value, dict) or visited > 24 or depth > 4 or "urls" in value
+                or value.get("mediaType") not in INDEX_TYPES | IMAGE_MANIFEST_TYPES):
+            raise ImageBundleError("镜像归档 OCI descriptor 不受支持")
+        platform = value.get("platform")
+        if platform is not None and (not isinstance(platform, dict) or platform.get("os") != "linux"
+                                     or platform.get("architecture") != arch):
+            raise ImageBundleError("镜像归档 OCI 架构不匹配")
+        digest = value.get("digest", "")
+        if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ImageBundleError("镜像归档 OCI digest 无效")
+        data = metadata.get("blobs/sha256/" + digest[7:])
+        if (data is None or hashlib.sha256(data).hexdigest() != digest[7:]
+                or type(value.get("size")) is not int or value["size"] != len(data)):
+            raise ImageBundleError("镜像归档 OCI manifest 摘要不匹配")
+        manifest = _json(data)
+        if value["mediaType"] in INDEX_TYPES:
             if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 2:
-                raise ImageBundleError("镜像归档 OCI image manifest 无效")
+                raise ImageBundleError("镜像归档 OCI index 无效或嵌套过深")
             annotations(manifest)
-            config = manifest.get("config", {})
-            if (not isinstance(config, dict) or config.get("digest") != expected_config or "urls" in config
-                    or config_path != "blobs/sha256/" + expected_config[7:]):
-                raise ImageBundleError("镜像归档 OCI 指向非预期 config")
-            references = manifest.get("layers")
-            if (not isinstance(references, list) or len(references) != len(layers)
-                    or any(not isinstance(item, dict) or "urls" in item or not isinstance(item.get("digest"), str)
-                           or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["digest"]) for item in references)
-                    or ["blobs/sha256/" + item["digest"][7:] for item in references] != layers):
-                raise ImageBundleError("镜像归档 OCI layers 不匹配")
+            pending = manifest.get("manifests")
+            if not isinstance(pending, list) or not 1 <= len(pending) <= 6:
+                raise ImageBundleError("镜像归档 OCI index 含非预期 image")
+            for item in pending:
+                descriptor(item, depth + 1)
+            return
+        if not isinstance(manifest, dict) or manifest.get("schemaVersion") != 2:
+            raise ImageBundleError("镜像归档 OCI image manifest 无效")
+        annotations(value)
+        annotations(manifest)
+        labels = value.get("annotations") if isinstance(value.get("annotations"), dict) else {}
+        attached = value.get("artifactType") is not None or labels.get("io.containerd.manifest.subject") is not None
+        if attached:
+            # Buildx attaches in-toto/SBOM evidence as artifact manifests beside
+            # the image. They carry no image config or layers; the digest/size
+            # checks above still cover their blobs. Bound the count and require
+            # every subject link to name the expected image manifest.
+            artifact_type = value.get("artifactType") or manifest.get("artifactType")
+            if artifact_type is not None and artifact_type not in ATTESTATION_TYPES:
+                raise ImageBundleError("镜像归档 OCI 附加 manifest 不受支持")
+            links = [labels.get("io.containerd.manifest.subject"), (manifest.get("subject") or {}).get("digest")
+                     if isinstance(manifest.get("subject"), dict) else None]
+            if any(link is not None and link != expected_manifest for link in links):
+                raise ImageBundleError("镜像归档 OCI 附加 manifest 归属不匹配")
+            if not isinstance(manifest.get("config"), dict) or not isinstance(manifest.get("layers"), list):
+                raise ImageBundleError("镜像归档 OCI 附加 manifest 无效")
+            artifacts += 1
+            if artifacts > 2:
+                raise ImageBundleError("镜像归档 OCI 附加 manifest 超过上限")
+            return
+        if digest != expected_manifest:
+            raise ImageBundleError("镜像归档 OCI 指向非预期 image manifest")
+        config = manifest.get("config", {})
+        if (not isinstance(config, dict) or config.get("digest") != config_digest or "urls" in config
+                or config_path != "blobs/sha256/" + config_digest[7:]):
+            raise ImageBundleError("镜像归档 OCI 指向非预期 config")
+        references = manifest.get("layers")
+        if (not isinstance(references, list) or len(references) != len(layers)
+                or any(not isinstance(item, dict) or "urls" in item or not isinstance(item.get("digest"), str)
+                       or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["digest"]) for item in references)
+                or ["blobs/sha256/" + item["digest"][7:] for item in references] != layers):
+            raise ImageBundleError("镜像归档 OCI layers 不匹配")
+        image_digests.add(digest)
 
-    descriptors(_json(metadata.get("index.json", b"")))
+    index = _json(metadata.get("index.json", b""))
+    if not isinstance(index, dict) or type(index.get("schemaVersion")) is not int or index["schemaVersion"] != 2:
+        raise ImageBundleError("镜像归档 OCI index 无效或嵌套过深")
+    annotations(index)
+    pending = index.get("manifests")
+    if not isinstance(pending, list) or not 1 <= len(pending) <= 6:
+        raise ImageBundleError("镜像归档 OCI index 含非预期 image")
+    for item in pending:
+        descriptor(item)
+    if len(image_digests) != 1:
+        raise ImageBundleError("镜像归档 OCI index 含非预期 image")
 
 
 def acquire_images(runner, base_url, manifest_sha256, components=("relay",), output=print) -> dict[str, str]:
@@ -336,7 +388,8 @@ def acquire_images(runner, base_url, manifest_sha256, components=("relay",), out
         result = {}
         for component in components:
             entry = manifest["images"][arch][component]
-            if _matches(runner, docker, entry, arch):
+            matched = _matches(runner, docker, entry, arch)
+            if matched:
                 output("复用已核验的本机官方镜像缓存。")
             else:
                 output("正在下载并校验官方镜像包（单包最长600秒）。")
@@ -344,11 +397,13 @@ def acquire_images(runner, base_url, manifest_sha256, components=("relay",), out
                 _download(runner, base_url + "/" + entry["file"], archive, entry["size"], 600)
                 if archive.stat().st_size != entry["size"] or _sha(archive) != entry["sha256"]:
                     raise ImageBundleError("镜像包大小或 SHA-256 不匹配，未导入")
-                validate_archive(archive, entry, arch)
+                config_digest = validate_archive(archive, entry, arch)
                 _run(runner, docker + ["image", "load", "--input", str(archive)], timeout=180)
-                _matches(runner, docker, entry, arch, required=True)
+                matched = _matches(runner, docker, entry, arch, required=True, alternatives=(config_digest,))
+                if matched is None:
+                    raise ImageBundleError("导入后的镜像 ID、标签或架构不匹配")
                 archive.unlink()
-            result[component] = entry["id"]
+            result[component] = matched
         return result
 
 
