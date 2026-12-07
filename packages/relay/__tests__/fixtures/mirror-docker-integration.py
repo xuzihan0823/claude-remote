@@ -44,7 +44,7 @@ def docker(*args, timeout=180):
     if process.returncode:
         # CI-only diagnostics: commands here carry generated paths and labels
         # only. The Relay secret is passed through an env file, never argv.
-        detail = process.stderr.strip().splitlines()[-1][:400] if process.stderr.strip() else ''
+        detail = process.stderr.strip()[-600:] if process.stderr.strip() else ''
         raise AssertionError('Isolated Docker integration command failed: ' + args[0] + (': ' + detail if detail else ''))
     return process.stdout.strip()
 
@@ -148,10 +148,17 @@ with tempfile.TemporaryDirectory(prefix='relay-mirror-docker-') as directory:
         sites.mkdir()
         (native / 'Caddyfile').write_text('example.com {\n import /etc/caddy/sites/*.caddy\n respond "business" 200\n}\n')
         (sites / publisher.FRAGMENT_NAME).write_text(publisher.FRAGMENT)
-        adapted = json.loads(docker('run', '--pull', 'never', '--rm', '--name', adapt_name,
-                                    '--label', label + '=' + owner, '--network', 'none',
-                                    '--mount', 'type=bind,src=' + str(native) + ',dst=/etc/caddy,readonly',
-                                    'caddy:2', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'))
+        try:
+            caddy_state = docker('image', 'inspect', '--format', '{{.Id}} {{.Architecture}} {{json .RepoTags}}', 'caddy:2')
+        except AssertionError as error:
+            caddy_state = str(error)
+        try:
+            adapted = json.loads(docker('run', '--pull', 'never', '--rm', '--name', adapt_name,
+                                        '--label', label + '=' + owner, '--network', 'none',
+                                        '--mount', 'type=bind,src=' + str(native) + ',dst=/etc/caddy,readonly',
+                                        'caddy:2', 'adapt', '--config', '/etc/caddy/Caddyfile', '--adapter', 'caddyfile'))
+        except AssertionError as error:
+            raise AssertionError(str(error) + ' | caddy:2=' + caddy_state) from None
         routes = []
         def collect(value):
             if isinstance(value, dict):
