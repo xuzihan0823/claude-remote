@@ -43,9 +43,9 @@ cleanup_auto_proxy() {
   fi
   auto_proxy_tmp=""
 }
-trap cleanup_auto_proxy EXIT
-trap 'cleanup_auto_proxy; warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
-trap 'cleanup_auto_proxy; if [ "$auto_proxy_running" -eq 1 ]; then warn "自动接入已中断，请检查上方回滚结果与备份路径。"; else warn "安装已终止；修正当前阶段的问题后可重新执行。"; fi; exit 143' TERM
+trap 'cleanup_auto_proxy; exec 3<&-' EXIT
+trap 'cleanup_auto_proxy; exec 3<&-; warn "安装已中断；修正当前阶段的问题后可重新执行。"; exit 130' INT
+trap 'cleanup_auto_proxy; exec 3<&-; if [ "$auto_proxy_running" -eq 1 ]; then warn "自动接入已中断，请检查上方回滚结果与备份路径。"; else warn "安装已终止；修正当前阶段的问题后可重新执行。"; fi; exit 143' TERM
 
 run_auto_proxy() {
   local helper="" local_dir="" status
@@ -579,17 +579,10 @@ port_in_use() {
   fi
 }
 
-# IP 证书只能走 HTTP-01；域名证书在 443 上可用 TLS-ALPN-01，不需要 80。
-need_http01=0
-[ "$tls_mode" = ip ] && need_http01=1
-[ "$tls_mode" = acme ] && [ "$https_port" != 443 ] && need_http01=1
-if [ "$need_http01" -eq 1 ] && [ "$https_port" -eq 80 ]; then
-  die "自动申请证书需要独立的 80 端口，HTTPS 不能同时使用 80；请用 --https-port 443 或其它端口"
-fi
-printf '请在云厂商安全组和服务器防火墙放行 TCP %s' "$https_port"
-[ "$need_http01" -eq 0 ] || printf ' 和 80（证书签发与续期需要）'
-printf '。这里只检查本地占用，不验证公网可达性。\n'
-[ "$tls_mode" != ip ] || echo "IP 证书约 6 天有效，Caddy 自动续期需要 80 端口持续开放。"
+# 所有候选和最终配置共用此判断：IP 必须 HTTP-01，域名仅在 443 可用 TLS-ALPN-01。
+http01_required() {
+  [ "$tls_mode" = ip ] || { [ "$tls_mode" = acme ] && [ "$1" != 443 ]; }
+}
 if ! command -v ss >/dev/null && ! command -v lsof >/dev/null; then
   die "无法检查本地端口，请先安装 iproute2（ss）或 lsof 后重试"
 fi
@@ -608,15 +601,101 @@ relay_owns_port() {
   return 1
 }
 # 只豁免运行中 Relay 已绑定的实际端口，修改端口/证书模式后的新增端口仍检查。
-if port_in_use "$https_port" && ! relay_owns_port "$https_port" 443; then
-  die "端口 $https_port 已被占用，请用 --https-port 换一个端口；脚本不会修改现有反代或防火墙"
-fi
-if [ "$need_http01" -eq 1 ] && port_in_use 80 && ! relay_owns_port 80 80; then
-  if [ "$tls_mode" = ip ]; then
-    die "IP 证书签发和续期需要 80 端口，但已被占用；请用 --domain 选择域名，或用 --cert/--key 提供已有证书"
+https_port_busy() { port_in_use "$1" && ! relay_owns_port "$1" 443; }
+http_port_busy() { port_in_use 80 && ! relay_owns_port 80 80; }
+
+choose_https_port() {
+  local choice recommended="" candidate http_busy=0 allow_port=1
+  [ "$is_upgrade" -eq 0 ] && [ "$non_interactive" -eq 0 ] || return 1
+  # 独立 FD 不消费 curl 管道中的脚本；EXIT/INT/TERM trap 均会关闭它。
+  { exec 3</dev/tty; } 2>/dev/null || return 1
+  warn "所需端口已被占用；保留现有服务和配置，不停止服务或修改防火墙。"
+  if [ "$tls_mode" != files ] && http_port_busy; then
+    http_busy=1
+    printf '公网 TCP 80 已被其他服务占用。IP 证书和非 443 域名自动证书都需要 80；只换 HTTPS 端口不能解决此冲突。\n' >&2
+    allow_port=0
+    # 仅域名的 443 可以在不占用 80 的情况下自动签证书。
+    if ! http01_required 443 && ! https_port_busy 443; then
+      recommended=443
+      allow_port=1
+    fi
+  elif [ "$tls_mode" != files ]; then
+    printf 'IP 证书和非 443 域名自动证书需要公网 TCP 80 持续开放；换 HTTPS 端口也不能省略。\n' >&2
   fi
-  die "非 443 端口自动申请证书需要 80 端口，但已被占用；请用 --https-port 443，或用 --cert/--key 提供已有证书"
+  while :; do
+    if [ "$allow_port" -eq 1 ] && [ "$http_busy" -eq 0 ]; then
+      # 仅检查少量固定候选，不扫描端口范围；重试时刷新，避免推荐刚被占用的端口。
+      recommended=""
+      for candidate in 8443 9443 10443; do
+        if ! https_port_busy "$candidate"; then
+          recommended=$candidate
+          break
+        fi
+      done
+    fi
+    if [ -n "$recommended" ]; then
+      printf 'HTTPS 端口选择 [%s]（回车采用已检查空闲的推荐值；手填端口，g 查看复用代理指南，0 退出）：' "$recommended" >&2
+    elif [ "$allow_port" -eq 1 ]; then
+      printf 'HTTPS 端口选择（固定候选均忙，请手填端口；g 查看复用代理指南，0 退出）：' >&2
+    else
+      printf 'HTTPS 端口选择（80 冲突，请输入 g 查看复用代理指南，或 0 退出）：' >&2
+    fi
+    if ! IFS= read -r -u 3 choice; then
+      exec 3<&-
+      die "未收到完整端口输入，已取消安装；保留现有服务和配置"
+    fi
+    case "$choice" in
+      0) exec 3<&-; printf '已退出，保留现有服务和配置。\n'; exit 0 ;;
+      g) exec 3<&-; proxy_guide; exit 0 ;;
+      '') choice=$recommended ;;
+    esac
+    if [ "$allow_port" -eq 0 ]; then
+      warn "80 端口冲突尚未解决；请输入 g 或 0"
+      continue
+    fi
+    if ! [[ "$choice" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$choice" -gt 65535 ]; then
+      warn "请输入 1-65535 的整数，不能有前导零；也可输入 g 或 0"
+      continue
+    fi
+    if http01_required "$choice" && [ "$choice" -eq 80 ]; then
+      warn "自动申请证书需要独立的 80 端口，HTTPS 不能同时使用 80"
+      continue
+    fi
+    if [ "$http_busy" -eq 1 ] && http01_required "$choice"; then
+      warn "该 HTTPS 端口仍需要已被占用的 80；请选择 443、g 或 0"
+      continue
+    fi
+    if https_port_busy "$choice"; then
+      warn "端口 $choice 已被占用，请重新选择；保留现有服务"
+      continue
+    fi
+    https_port=$choice
+    exec 3<&-
+    return 0
+  done
+}
+
+if https_port_busy "$https_port"; then
+  choose_https_port || die "端口 $https_port 已被占用，请用 --https-port 换一个端口；脚本不会修改现有反代或防火墙"
 fi
+if http01_required "$https_port" && http_port_busy; then
+  choose_https_port || {
+    if [ "$tls_mode" = ip ]; then
+      die "IP 证书签发和续期需要 80 端口，但已被占用；请用 --domain 选择域名，或用 --cert/--key 提供已有证书"
+    fi
+    die "非 443 端口自动申请证书需要 80 端口，但已被占用；请用 --https-port 443，或用 --cert/--key 提供已有证书"
+  }
+fi
+# 端口重选完成后统一计算，预检、放行提示和 Compose override 使用同一结果。
+need_http01=0
+if http01_required "$https_port"; then need_http01=1; fi
+if [ "$need_http01" -eq 1 ] && [ "$https_port" -eq 80 ]; then
+  die "自动申请证书需要独立的 80 端口，HTTPS 不能同时使用 80；请用 --https-port 443 或其它端口"
+fi
+printf '请在云厂商安全组和服务器防火墙放行 TCP %s' "$https_port"
+[ "$need_http01" -eq 0 ] || printf ' 和 80（证书签发与续期需要）'
+printf '。这里只检查本地占用，不验证公网可达性。\n'
+[ "$tls_mode" != ip ] || echo "IP 证书约 6 天有效，Caddy 自动续期需要 80 端口持续开放。"
 
 # ---------- Docker 与配置 ----------
 

@@ -14,7 +14,9 @@ const standardCaddy = readFileSync(fileURLToPath(new URL("../../../deploy/relay/
 const standardCompose = readFileSync(fileURLToPath(new URL("../../../deploy/relay/docker-compose.yml", import.meta.url)), "utf8");
 const python = ["python3", "python"].map((candidate) => spawnSync(candidate, ["-c", "import pty, termios, sys; print(sys.executable)"], { encoding: "utf8" })).find((result) => result.status === 0)?.stdout.trim();
 const ptyAvailable = !!python && spawnSync(python, ["-c", "import os, pty; m, s = pty.openpty(); os.close(m); os.close(s)"], { encoding: "utf8" }).status === 0;
-const ptySkip = !ptyAvailable && "Python stdlib pty or OS pseudoterminal unavailable";
+// Linux CI must exercise the real pipe + controlling TTY path, never silently skip it.
+if (process.platform === "linux") assert.ok(ptyAvailable, "Linux installer tests require Python stdlib pty and a usable pseudoterminal");
+const ptySkip = !ptyAvailable && "Python stdlib pty or OS pseudoterminal unavailable on this host";
 const ptyRunner = String.raw`
 import errno, fcntl, json, os, pty, select, signal, subprocess, sys, termios, threading, time
 script, args, answers = sys.argv[1], json.loads(sys.argv[2]), json.loads(sys.argv[3])
@@ -51,21 +53,35 @@ try:
             if not chunk:
                 break
             output += chunk
-            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode()) + output.count('HELPER_CONFIRM [y/N]'.encode())
+            prompts = output.count('访问地址 ['.encode()) + output.count('访问地址（'.encode()) + output.count('relay 域名（'.encode()) + output.count('请选择操作'.encode()) + output.count('HELPER_CONFIRM [y/N]'.encode()) + output.count('HTTPS 端口选择'.encode())
             if prompts > sent and sent < len(answers):
-                os.write(master, answers[sent].encode())
+                if answers[sent] == '<SIGTERM>':
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    os.write(master, answers[sent].encode())
                 sent += 1
         elif proc.poll() is not None:
             break
 finally:
-    if proc.poll() is None:
+    try:
+        # PTY EOF/EIO can arrive before waitpid observes a normal Darwin exit.
+        # Allow bounded natural termination before treating the child as stuck.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    proc.wait()
-    os.close(master)
-    thread.join(timeout=1)
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                # Accept an exit race only after observing and reaping the child.
+                if proc.poll() is None:
+                    raise
+            proc.wait(timeout=1)
+    finally:
+        os.close(master)
+        thread.join(timeout=1)
 print(json.dumps({'status': proc.returncode, 'output': output.decode(errors='replace'), 'sent': sent, 'timedOut': timed_out}))
 `;
 
@@ -76,7 +92,7 @@ interface RunResult {
   timedOut?: boolean;
 }
 
-function fixture(t: TestContext, options: { docker?: boolean; tty?: string; realTty?: boolean; python3?: boolean; installName?: string; portTool?: "ss" | "lsof" | "none" } = {}) {
+function fixture(t: TestContext, options: { docker?: boolean; tty?: string; portTty?: string; realTty?: boolean; python3?: boolean; installName?: string; portTool?: "ss" | "lsof" | "none" } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "relay-install-test-")));
   const bin = join(root, "bin");
   const installDir = join(root, options.installName ?? "installation");
@@ -141,7 +157,7 @@ exit "@@{TEST_HELPER_STATUS:-0}"`.replaceAll("@@", "$"));
   mock("od", `printf '%s' '${TEST_SECRET}'`);
   mock("realpath", '[ -f "$1" ] && printf "%s\\n" "$1"');
   if (options.portTool === undefined || options.portTool === "ss") {
-    mock("ss", 'case "$*" in *":${TEST_BUSY_PORT:-none}") echo LISTEN ;; esac');
+    mock("ss", 'port=${!#}; port=${port##*:}; for busy in ${TEST_BUSY_PORTS:-${TEST_BUSY_PORT:-}}; do [ "$port" != "$busy" ] || { echo LISTEN; break; }; done; exit 0');
   } else if (options.portTool === "lsof") {
     mock("lsof", "exit 1");
   }
@@ -190,6 +206,15 @@ esac`.replaceAll("@@", "$"));
     // A nonexistent fixture path guarantees no accidental reads from the developer's terminal.
     const ttyInput = join(root, "tty-input");
     if (options.tty !== undefined) writeFileSync(ttyInput, options.tty);
+    if (options.portTty !== undefined) {
+      // Reopening an actual TTY continues the input stream. Regular-file stand-ins need
+      // separate address/port input files so reopening does not replay the address.
+      const portTtyInput = join(root, "port-tty-input");
+      writeFileSync(portTtyInput, options.portTty);
+      const portOpen = "{ exec 3</dev/tty; } 2>/dev/null || return 1";
+      assert.equal(isolatedSource.split(portOpen).length, 2);
+      isolatedSource = isolatedSource.replace(portOpen, `{ exec 3<'${portTtyInput}'; } 2>/dev/null || return 1`);
+    }
     isolatedSource = isolatedSource.replaceAll("/dev/tty", ttyInput);
   }
   writeFileSync(script, isolatedSource);
@@ -754,6 +779,232 @@ test("files 模式保留已有证书并只检查 HTTPS 端口", (t) => {
   assert.doesNotMatch(f.calls(), /sport = :80\n/);
   assert.match(result.output, /cr relay add https:\/\/relay\.example\.com:8443/);
 });
+
+test("端口重选：pipe 独立 FD 首次 443 忙后接受推荐继续安装", (t) => {
+  const f = fixture(t, { tty: "\n" });
+  const result = f.stdinPipe([], { TEST_BUSY_PORT: "443" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(f.config(), /^RELAY_HTTPS_PORT=8443$/m);
+  assert.match(result.output, /cr relay add https:\/\/203\.0\.113\.10:8443 /);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+test("端口重选：真实 pipe 首次输入 IP 后 443 忙，回车推荐 8443 直接完成安装", { skip: ptySkip }, (t) => {
+  const f = fixture(t, { realTty: true });
+  const result = f.pipe(["\n", "\n"], [], { TEST_BUSY_PORT: "443" });
+  assert.equal(result.timedOut, false, result.output);
+  assert.equal(result.status, 0, result.output);
+  assert.equal(result.sent, 2, result.output);
+  assert.match(result.output, /HTTPS 端口选择.*8443/);
+  assert.match(result.output, /保留现有服务/);
+  assert.match(f.config(), /^RELAY_HTTPS_PORT=8443$/m);
+  assert.match(f.config(), /^RELAY_TLS_MODE=ip$/m);
+  assert.match(readFileSync(join(f.installDir, "docker-compose.override.yml"), "utf8"), /80:80/);
+  assert.match(result.output, /放行 TCP 8443 和 80/);
+  assert.match(result.output, /cr relay add https:\/\/203\.0\.113\.10:8443 /);
+  assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+});
+
+function assertPortCancelled(f: ReturnType<typeof fixture>, result: RunResult) {
+  assert.ok(!existsSync(f.installDir), result.output);
+  assert.doesNotMatch(f.calls(), /^(systemctl|install|mkdir|mktemp|cp|chmod|mv|rm|od|python3)$/m);
+  assert.doesNotMatch(f.calls(), /compose pull|compose up|get\.docker/);
+  assert.doesNotMatch(result.output, /PIPE_SCRIPT_FINISHED|a{64}|服务器端已就绪|Mac 尚需接入/);
+}
+
+for (const [answers, busy, expected] of [
+  ["9443\n", "443", "9443"],
+  ["\n", "443 8443", "9443"],
+  ["\n", "443 8443 9443", "10443"],
+  ["\n12443\n", "443 8443 9443 10443", "12443"],
+  ["abc\n65536\n000443\n-1\n80\n443\n9443\n", "443", "9443"],
+] as const) {
+  test(`端口重选：独立 FD 自定义/推荐/重试 ${JSON.stringify(answers)}，忙端口 ${busy}`, (t) => {
+    const f = fixture(t, { tty: "relay.example.com\n", portTty: answers });
+    const result = f.stdinPipe([], { TEST_BUSY_PORTS: busy });
+    assert.equal(result.status, 0, result.output);
+    assert.match(f.config(), new RegExp(`^RELAY_HTTPS_PORT=${expected}$`, "m"));
+    assert.match(f.config(), /^RELAY_TLS_MODE=acme$/m);
+    assert.match(readFileSync(join(f.installDir, "docker-compose.override.yml"), "utf8"), /80:80/);
+    assert.ok(result.output.includes(`放行 TCP ${expected} 和 80`));
+    assert.ok(result.output.includes(`cr relay add https://relay.example.com:${expected} `));
+    assert.ok(f.calls().includes(`--connect-to relay.example.com:${expected}:127.0.0.1:${expected}`));
+    assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+    // Every port probe must precede the first mutating stage.
+    assert.ok(f.calls().lastIndexOf("\nss\n") < f.calls().indexOf("\nsystemctl\n"));
+    assert.doesNotMatch(f.calls(), /sport = :(?:1|65535)\n/);
+    if (answers.startsWith("abc")) {
+      assert.equal(result.output.match(/HTTPS 端口选择/g)?.length, 7);
+      assert.match(result.output, /前导零/);
+      assert.match(result.output, /HTTPS 不能同时使用 80/);
+      assert.match(result.output, /端口 443 已被占用/);
+    }
+    if (busy.endsWith("10443")) {
+      assert.match(result.output, /固定候选均忙/);
+      assert.doesNotMatch(result.output, /HTTPS 端口选择 \[/);
+    }
+  });
+}
+
+for (const [answer, expected] of [["0\n", 0], ["g\n", 0], ["", 1], ["9443", 1]] as const) {
+  test(`端口重选：退出/指南/EOF ${JSON.stringify(answer)} 零变更`, (t) => {
+    const f = fixture(t, { tty: "relay.example.com\n", portTty: answer, docker: false });
+    const result = f.stdinPipe([], { TEST_BUSY_PORT: "443" });
+    assert.equal(result.status, expected, result.output);
+    assertPortCancelled(f, result);
+    if (answer === "g\n") assertProxyGuide(result.output);
+    else assert.match(result.output, /已退出|已取消安装/);
+  });
+}
+
+for (const address of ["203.0.113.10", "relay.example.com"]) {
+  for (const busy of ["443 80", ...(address === "203.0.113.10" ? ["80"] : [])]) {
+    test(`端口重选：${address} 在 ${busy} 占用时仅给安全退出选项`, (t) => {
+      const f = fixture(t, { tty: `${address}\n`, portTty: "\n8443\ng\n" });
+      const result = f.stdinPipe([], { TEST_BUSY_PORTS: busy });
+      assert.equal(result.status, 0, result.output);
+      assertPortCancelled(f, result);
+      assertProxyGuide(result.output);
+      assert.match(result.output, /只换 HTTPS 端口不能解决/);
+      assert.match(result.output, /IP 证书和非 443 域名自动证书都需要 80/);
+      assert.equal(result.output.match(/HTTPS 端口选择/g)?.length, 3);
+      assert.doesNotMatch(result.output, /HTTPS 端口选择 \[/);
+      assert.doesNotMatch(f.calls(), /sport = :(8443|9443|10443)\n/);
+    });
+  }
+}
+
+for (const address of ["203.0.113.10", "relay.example.com"]) {
+  test(`端口重选：真实 pipe + PTY ${address} 的 80 冲突不给无效推荐`, { skip: ptySkip }, (t) => {
+    const f = fixture(t, { realTty: true });
+    const result = f.pipe([`${address}\n`, "8443\n", "0\n"], [], { TEST_BUSY_PORTS: "443 80" });
+    assert.equal(result.timedOut, false, result.output);
+    assert.equal(result.sent, 3, result.output);
+    assert.equal(result.status, 0, result.output);
+    assert.match(result.output, /只换 HTTPS 端口不能解决/);
+    assert.doesNotMatch(result.output, /HTTPS 端口选择 \[/);
+    assertPortCancelled(f, result);
+  });
+}
+
+test("端口重选：80 忙但域名 443 恢复空闲时，仅允许 443 避免 HTTP-01", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "8443\n\n" });
+  const probed = join(f.root, "443-probed");
+  f.mock("ss", 'case "$*" in *:80) echo LISTEN ;; *:443) if [ ! -f "$TEST_PROBED" ]; then printf x > "$TEST_PROBED"; echo LISTEN; fi ;; esac');
+  const result = f.stdinPipe([], { TEST_PROBED: probed });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /HTTPS 端口选择 \[443\]/);
+  assert.match(result.output, /该 HTTPS 端口仍需要已被占用的 80/);
+  assert.match(f.config(), /^RELAY_HTTPS_PORT=443$/m);
+  assert.match(result.output, /放行 TCP 443。/);
+  assert.ok(!existsSync(join(f.installDir, "docker-compose.override.yml")));
+});
+
+test("端口重选：域名 443 空闲时 80 忙仍使用 TLS-ALPN，不进入菜单", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "0\n" });
+  const result = f.stdinPipe([], { TEST_BUSY_PORT: "80" });
+  assert.equal(result.status, 0, result.output);
+  assert.doesNotMatch(result.output, /HTTPS 端口选择|TCP 443 和 80/);
+  assert.ok(!existsSync(join(f.installDir, "docker-compose.override.yml")));
+});
+
+for (const args of [[], ["--https-port", "443"], ["--domain", "relay.example.com"], ["--non-interactive"], ["--version", "fixture"]]) {
+  test(`端口重选：无 TTY 或显式 flags ${JSON.stringify(args)} 继续 fail closed`, (t) => {
+    const f = fixture(t, args.length ? { tty: "relay.example.com\n", portTty: "9443\n" } : {});
+    const result = f.stdinPipe(args, { TEST_BUSY_PORT: "443" });
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, /端口 443 已被占用/);
+    assert.doesNotMatch(result.output, /HTTPS 端口选择/);
+    assertPortCancelled(f, result);
+  });
+}
+
+test("端口重选：已有 Relay 自有 Caddy 的 80/443 升级不询问", (t) => {
+  const f = fixture(t, { tty: "ignored.example.com\n", portTty: "0\n" });
+  f.seed({ RELAY_DOMAIN: "203.0.113.10", RELAY_TLS_MODE: "ip" });
+  writeFileSync(join(f.installDir, "docker-compose.override.yml"), 'services:\n  caddy:\n    ports:\n      - "80:80"\n');
+  const result = f.stdinPipe([], { TEST_RUNNING: "1", TEST_OLD_HTTP: "1", TEST_BUSY_PORTS: "443 80" });
+  assert.equal(result.status, 0, result.output);
+  assert.doesNotMatch(result.output, /HTTPS 端口选择|访问地址 \[/);
+  assert.match(f.config(), /^RELAY_SECRET=b{64}$/m);
+});
+
+test("端口重选：非自有端口的标准升级即使有 TTY 也不询问且不变更", (t) => {
+  const f = fixture(t, { tty: "ignored.example.com\n", portTty: "9443\n" });
+  f.seed();
+  const before = sharedSnapshot(f);
+  const result = f.stdinPipe([], { TEST_BUSY_PORT: "443" });
+  assert.notEqual(result.status, 0, result.output);
+  assert.deepEqual(sharedSnapshot(f), before);
+  assert.doesNotMatch(result.output, /HTTPS 端口选择/);
+  assert.doesNotMatch(f.calls(), /systemctl|compose pull/);
+});
+
+test("端口重选：共享 Compose 保护在端口菜单前生效", (t) => {
+  const f = sharedFixture(t, { tty: "0\n", portTty: "9443\n" });
+  const before = sharedSnapshot(f);
+  const result = f.stdinPipe([], { TEST_BUSY_PORT: "443" });
+  assert.equal(result.status, 0, result.output);
+  assertGuideReadOnly(f, before, result);
+  assert.doesNotMatch(result.output, /HTTPS 端口选择/);
+  assert.doesNotMatch(f.calls(), /^ss$/m);
+});
+
+for (const signal of ["INT", "TERM"] as const) {
+  test(`端口重选：独立终端 FD 打开时 ${signal} 取消且零变更`, (t) => {
+    const f = fixture(t, { tty: "relay.example.com\n", portTty: "9443\n" });
+    // ss runs inside a command substitution: its PPID is that subshell, not the installer.
+    // A replacement callback preserves Bash's $$ instead of JS replace interpreting it as $.
+    writeFileSync(f.script, readFileSync(f.script, "utf8").replace("set -euo pipefail", () => "set -euo pipefail\nexport TEST_INSTALL_PID=$$"));
+    f.mock("ss", `case "$*" in *:443) echo LISTEN ;; *:8443) kill -${signal} "$TEST_INSTALL_PID"; exit 1 ;; esac`);
+    const result = f.stdinPipe();
+    assert.equal(result.status, signal === "INT" ? 130 : 143, result.output + f.calls());
+    assertPortCancelled(f, result);
+  });
+}
+
+for (const tool of ["ss", "lsof"] as const) {
+  test(`端口重选：推荐候选 ${tool} 检查异常直接失败，不能误当空闲`, (t) => {
+    const f = fixture(t, { tty: "relay.example.com\n", portTty: "\n", portTool: tool });
+    f.mock(tool, tool === "ss"
+      ? 'case "$*" in *:443) echo LISTEN ;; *:80) exit 0 ;; *) exit 2 ;; esac'
+      : 'case "$*" in *iTCP:443*) echo 123 ;; *iTCP:80*) exit 1 ;; *) exit 2 ;; esac');
+    const result = f.stdinPipe();
+    assert.notEqual(result.status, 0, result.output);
+    assert.match(result.output, /无法检查本地端口 8443/);
+    assertPortCancelled(f, result);
+  });
+}
+
+test("端口重选：推荐展示后被抢占，拒绝旧推荐并刷新到 9443", (t) => {
+  const f = fixture(t, { tty: "relay.example.com\n", portTty: "\n\n" });
+  const probed = join(f.root, "8443-probed");
+  f.mock("ss", 'case "$*" in *:443) echo LISTEN ;; *:8443) if [ -f "$TEST_PROBED" ]; then echo LISTEN; else printf x > "$TEST_PROBED"; fi ;; esac');
+  const result = f.stdinPipe([], { TEST_PROBED: probed });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /HTTPS 端口选择 \[8443\]/);
+  assert.match(result.output, /端口 8443 已被占用/);
+  assert.match(result.output, /HTTPS 端口选择 \[9443\]/);
+  assert.match(f.config(), /^RELAY_HTTPS_PORT=9443$/m);
+});
+
+for (const [answer, expected] of [["9443\n", 0], ["bad\n", 0], ["0\n", 0], ["g\n", 0], ["\u0004", 1], ["\u0003", 130], ["<SIGTERM>", 143]] as const) {
+  test(`端口重选：真实 pipe + PTY ${JSON.stringify(answer)} 保留脚本输入和退出语义`, { skip: ptySkip }, (t) => {
+    const f = fixture(t, { realTty: true });
+    const answers = ["relay.example.com\n", answer, ...(answer === "bad\n" ? ["9443\n"] : [])];
+    const result = f.pipe(answers, [], { TEST_BUSY_PORT: "443" });
+    assert.equal(result.timedOut, false, result.output);
+    assert.equal(result.sent, answers.length, result.output);
+    assert.equal(result.status, expected, result.output);
+    if (answer === "9443\n" || answer === "bad\n") {
+      assert.match(f.config(), /^RELAY_HTTPS_PORT=9443$/m);
+      assert.match(result.output, /PIPE_SCRIPT_FINISHED/);
+    } else {
+      assertPortCancelled(f, result);
+      if (answer === "g\n") assertProxyGuide(result.output);
+    }
+  });
+}
 
 test("本地 HTTPS 端口冲突在 Docker 安装和写配置前早停", (t) => {
   const f = fixture(t, { docker: false });
