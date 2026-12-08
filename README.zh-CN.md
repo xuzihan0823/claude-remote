@@ -1,121 +1,171 @@
+<div align="center">
+
+<img src="docs/images/icon.png" alt="claude-remote" width="88" />
+
 # claude-remote
+
+**在 iPhone 上远程查看、续聊与审批 Mac / Linux 主机上的 Claude Code 会话。**
 
 [English](README.md) · **简体中文**
 
-Claude Code 主机端与自建 Relay。本页介绍如何部署公网 Relay，并让运行 Claude Code 的 Mac / Linux 主机接入。
+[连接方式](#连接方式) · [快速开始](#快速开始) · [cr 控制台与排障](#cr-控制台与排障) · [安全说明](#安全说明)
 
-主机主动连接 Relay，手机通过 Relay 访问主机；运行 Claude Code 的主机不需要公网 IP，也不需要开放公网入站端口。Relay 不保存会话数据。请使用自己控制的服务器：Relay 会终止 HTTPS，能够看到转发的 HTTP 请求、访问令牌及未加密的内容。
+<img src="docs/images/hero.webp" alt="Claude Remote 界面预览：侧边栏、对话与主页" width="94%" />
 
-[部署 Relay](#部署-relay) · [配置主机](#配置主机) · [配对与连接](#配对与连接) · [日常管理](#日常管理) · [常见问题](#常见问题)
+</div>
 
-## 准备环境
+<details>
+<summary>展开查看其余界面截图（工作区 / 设置 / 搜索）</summary>
 
-| 位置 | 要求 |
-| --- | --- |
-| Relay 服务器 | 公网 Linux 服务器，主要验证 Debian / Ubuntu；支持 amd64 / arm64，需要 root 或 sudo 权限。安装脚本会按需准备 Docker 和 Compose。 |
-| Claude Code 主机 | macOS / Linux，Node.js ≥ 22.13.0，已安装并登录 Claude Code CLI。 |
-| 网络 | 手机和主机均能访问 Relay 的 HTTPS 地址；证书签发与续期所需端口见下文。 |
+<br />
 
-Relay 服务器与 Claude Code 主机可以是不同机器。主机或 daemon 离线时，Relay 无法代替主机运行会话。
+<table>
+<tr>
+<td width="33%" align="center" valign="top">
+<img src="docs/images/workspace.png" alt="工作区 Bento 磁贴" width="220" /><br />
+<sub>工作区：Git 变更、项目文件、MCP、Skills、产物与上下文</sub>
+</td>
+<td width="33%" align="center" valign="top">
+<img src="docs/images/settings.png" alt="应用设置" width="220" /><br />
+<sub>设置：已配对设备、外观、语言、模型、规则与权限模式</sub>
+</td>
+<td width="33%" align="center" valign="top">
+<img src="docs/images/search.png" alt="对话搜索" width="220" /><br />
+<sub>搜索：在侧栏快速检索历史会话</sub>
+</td>
+</tr>
+</table>
 
-## 部署 Relay
+查看完整 6 页高清预览见 [屏幕截图](docs/screenshots.md)。
 
-### 1. 准备地址并放行端口
+</details>
 
-选择服务器的公网 IPv4 或自己的域名；使用域名时，先把 DNS A 记录指向服务器。在运行安装命令前，请在云安全组和服务器防火墙中放行对应端口；安装脚本不会代为修改这些规则。
+- **实时镜像与续聊**：直接读取主机 `~/.claude/projects/**/*.jsonl`，在手机上实时查看流式输出、思考过程、工具调用与工作区状态，选择模型并附带图片或文件继续对话。
+- **终端与手机接力**：两端共享同一份本地会话历史。在 `cr` 控制台内可随时切回终端用 `claude --resume` 接管；终端占用会话期间，手机端自动避让。
+- **Fail-closed 审批与通知**：工具授权与提问请求推送到手机处理；超时（默认 300 秒）、取消或 daemon 重启均默认拒绝。支持 Bark、ntfy 通知。
+- **多通道自动选路**：支持局域网直连、Tailscale（无需服务器）与自建公网 Relay，可同时启用；「自动」模式下优先直连，直连不可用时自动切换 Relay。
 
-| 证书方式 | 需要放行的 TCP 端口 |
-| --- | --- |
-| 域名，默认 HTTPS 端口 | 443 |
-| 公网 IP，自动申请 IP 证书 | HTTPS 端口（默认 443）和 80；80 用于签发和每次续期，需持续开放 |
-| 域名，自定义 HTTPS 端口，自动申请证书 | 自定义端口和 80 |
-| 使用已有证书 | 所选 HTTPS 端口；证书续期由你自己的签发流程负责 |
+## 连接方式
 
-独占部署需要这些本地端口空闲。首次在终端无参数安装遇到 80 / 443 端口占用时，脚本会自动识别占用服务，并支持自动接入受支持的 Docker / systemd Caddy（含配置备份与失败回滚）、经二次确认后停止冲突服务，或改用空闲 HTTPS 端口（如 `8443`）。详见[检测到已有配置时](deploy/relay/README.md#检测到已有配置时)与[复用已有反向代理](deploy/relay/README.md#复用已有反向代理)。
+| 方案 | 适用场景 | 额外服务器 | 说明 |
+| --- | --- | --- | --- |
+| **Tailscale** | 跨 Wi-Fi 远程使用，零运维成本 | 不需要 | 主机和 iPhone 登录同一 tailnet，`cr` 内一键配置 |
+| **自建公网 Relay** | 不装 Tailscale，或需要自控公网中转 | 公网 Linux 服务器 | 主机主动连出，无需公网 IP 或入站端口；支持无域名自动 IP 证书与多节点容灾 |
+| **局域网直连** | 仅在同一 Wi-Fi 下使用 | 不需要 | 将主机监听地址设为 `0.0.0.0` 即可直连 |
 
-### 2. 在公网 Linux 服务器安装
+主机和 Relay 可以是不同机器；主机休眠或 daemon 退出时，Relay 无法代替主机运行会话。
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
-```
+## 快速开始
 
-首次在终端无参数安装时，脚本会展示探测到的公网 IPv4，并询问访问地址：
+**前置条件**：Mac 或 Linux 主机需已安装 **Node.js ≥ 22.13.0** 与已登录的 **Claude Code CLI**；手机端使用 iPhone 客户端。
 
-- **没有域名**：核对 IP 后按回车；探测不准时手动填写正确的公网 IPv4。
-- **有域名**：输入已解析到服务器的域名，例如 `relay.example.com`。
-
-脚本会检查本地端口、准备 Docker、启动 Relay 与 Caddy，并配置自动续期的 HTTPS。独占部署目录是 `/opt/claude-remote-relay/`（自动接入已有 Caddy 时独立后端目录为 `/opt/claude-remote-relay-backend/`）。服务就绪后，会打印 Relay 地址与密钥供主机接入。
-
-### 3. 按需指定地址或证书
-
-已知域名时，可直接指定，跳过地址询问：
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash -s -- --domain relay.example.com
-```
-
-自动化部署可用 `--non-interactive` 禁用询问，也可用 `--proxy-guide` 只读查看复用现有代理的接入步骤；其他参数包括 `--https-port`、`--cert` / `--key`、`--auto-cert`、`--version` 和 `--image`。参数省略时沿用已有配置。
-
-已有证书、自定义端口、IP 证书续期及非 Docker 部署，见[完整 Relay 配置教程](deploy/relay/README.md)。
-
-## 配置主机
-
-以下命令在**运行 Claude Code 的 Mac / Linux 主机**上执行。
-
-### 1. 安装并打开控制台
+### 1. 在主机安装并启动 `cr`
 
 ```sh
 npm install -g @anyyu/claude-remote
 cr
 ```
 
-首次运行 `cr` 会自动完成初始化并进入交互控制台。默认 daemon 随 `cr` 启停，关闭控制台或终端会停止其托管的 daemon；macOS 如需后台常驻与开机自启，可在控制台打开「配置设置 → 开机自启」开启。Linux 可在 `tmux` / `screen` 中保持 `cr` 运行。
+首次运行 `cr` 会自动初始化 `BRIDGE_TOKEN`（写入 `~/.claude-remote/config.env`）并探测 `claude` 路径。
 
-### 2. 在控制台添加 Relay
+- 默认模式下 daemon 随 `cr` 启停（关闭控制台或终端即停止）。
+- **macOS** 如需后台常驻与开机自启，在 `cr` 的 **配置设置** 中开启开机自启（由 `launchd` 托管）即可。
+- **Linux** 建议在 `tmux` / `screen` 中保持 `cr` 运行，或用 `cr up` 在前台托管 daemon。
 
-在 `cr` 首页打开「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」，填入服务器安装完成后打印的 Relay 根地址（例如 `https://relay.example.com`）和密钥。控制台会掩码显示密钥、热加载配置并立即报告连接结果。
+### 2. 在 `cr` 中打通连接通道（可同时启用）
 
-这里填写的是 Relay 根地址，例如 `https://relay.example.com`。带 `/d/<deviceId>` 的手机访问地址由系统生成，不要用它代替 Relay 根地址。
+- **Tailscale（无需服务器）**：主机与 iPhone 加入同一 tailnet，在 `cr` 首页打开 **配置设置 → 一键配置 Tailscale**。若提示需要浏览器授权启用 HTTPS Serve，按链接授权后重试。
+- **同一 Wi-Fi 局域网**：在 `cr` 的 **配置设置** 中将监听地址改为 `0.0.0.0`（未开启开机自启时重开 `cr` 生效）。
+- **自建公网 Relay**：先在公网 Linux 服务器（主要验证 Debian / Ubuntu，支持 amd64 / arm64）的云安全组与防火墙放行所需端口（绑定域名默认放行 TCP `443`；不配域名自动申请 IP 证书或自定义端口自动申请证书需同时持续放行 TCP `80`），再运行一键脚本：
 
-npm 安装的主机配置保存在 `~/.claude-remote/config.env`；源码安装使用仓库根目录的 `.env`，可参考[配置示例](.env.example)。`RELAY_SECRET` 是服务器接入密钥，手机配对使用的 `BRIDGE_TOKEN` 是另一份凭据。
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
+  ```
 
-## 配对与连接
+  已知域名时可追加 `-s -- --domain relay.example.com`。首次交互安装若遇 80 / 443 端口占用，脚本会自动识别占用服务，支持自动接入已有 Docker / systemd Caddy（含备份与回滚）、确认后停止冲突服务或改用空闲端口（如 `8443`）。安装完成后，在 `cr` 首页进入 **配置设置 → 管理 Relay 节点 → 添加 Relay 节点** 填入地址与密钥，配置热加载生效。自定义端口、已有证书、国内未备案服务器及复用 Nginx / Caddy 见 [自建 Relay 完整教程](deploy/relay/README.md)，完整主机配置说明见 [详细部署文档](docs/deployment.md)。
 
-保持主机的 daemon 在线，在 `cr` 首页选择「手机配对」，在已安装的 Claude Remote 客户端中扫码（或在页面内直接复制连接地址和访问令牌）。已配对设备在新增 Relay 后会同步地址；若尚未出现，重新连接一次。旧版 daemon 需要在已有通道可用时完成同步，或重新扫码。
+通道就绪后，在 `cr` 首页打开 **手机配对** 扫码连接，随时可在 **连接检测** 中验证链路状态。
 
-手机要经 Relay 连接时，在设备详情将「通道偏好」设为「Relay」；「自动」会优先尝试可用的 Tailscale 或局域网地址。多个 Relay 同时配置时，手机选择最先探测成功的一个，当前通道失败后重新选路。
+<details>
+<summary><strong>让终端 AI Agent 一键代劳部署（复制给 Claude Code / Codex）</strong></summary>
 
-## 日常管理
+```markdown
+请帮我部署并配对 claude-remote（https://github.com/xuzihan0823/claude-remote）。
+全程优先使用非交互 CLI 命令，不要在非交互终端里直接启动全屏 TUI（`cr`）。遇到需要我授权、登录、放行端口、打开浏览器链接或确认风险操作时先停下来等我。不要在回复中完整回显 `BRIDGE_TOKEN` 或 `RELAY_SECRET`，也不要改动或提交仓库中的 `.env`。
 
-主机端的日常操作都可以直接在 `cr` 控制台内完成：
-
-| 控制台入口 | 用途 |
-| --- | --- |
-| 配置设置 → 管理 Relay 节点 | 添加、诊断节点、启停或移除单个 Relay 节点（支持热加载） |
-| 手机配对 | 查看配对二维码、候选地址与一键复制访问令牌 |
-| 连接检测 | 检查本机服务、手机通道、Claude CLI、Relay 与查看 daemon 日志 |
-| 重启 daemon | 原地重启本机后台服务 |
-| 配置设置 | 一键配置 Tailscale、开关「开机自启」、修改监听地址/端口或重置 token |
-
-新版本 daemon 支持 Relay 配置热加载，不会中断正在运行的会话。如需脚本化或非交互调用，可执行 `cr --help` 查看对应子命令。
-
-**升级主机程序：**
-
-```sh
-npm install -g @anyyu/claude-remote@latest
+1. **确认目标主机**：先问我部署在本机还是远程 macOS / Linux 主机；远程主机先确认 SSH 别名或地址并测试连通性，后续主机步骤都在目标机执行。
+2. **环境预检**：检查 `uname -s`（当前支持 macOS / Linux）、`node -v`（需 ≥ 22.13.0）和 `claude --version`（需已登录）。缺少依赖时明确告诉我怎么安装或升级，不要擅自替换我的系统 Node.js。
+3. **安装与保活 daemon**：
+   - 未安装或版本过旧时执行 `npm install -g @anyyu/claude-remote@latest`（仅当我明确要求源码安装时才用 `pnpm install` + `node packages/cli/bin/cr.mjs setup`）。
+   - 执行 `cr setup` 初始化 token 并探测 `claude` 路径。
+   - **macOS**：询问是否开启后台常驻与开机自启；同意则执行 `cr config set autostart on` 并 `cr up`，否则提示我在独立终端运行 `cr` 或 `cr up`。
+   - **Linux**：检查是否有 `tmux` / `screen`，经我确认后在其中启动 `cr up` 托管 daemon。
+   - 运行 `cr status` 确认 daemon 在线后再进入下一步。
+4. **打通连接通道（可单选，也可 Tailscale + Relay 同时启用）**：问我偏好哪种方式：
+   - **Tailscale（无需服务器）**：确认主机与 iPhone 已登录同一 tailnet，运行 `cr pair --tailscale`；若提示浏览器授权启用 HTTPS Serve，把链接发我，等我授权后再重试。
+   - **仅同一 Wi-Fi 局域网**：运行 `cr config set host 0.0.0.0`（未开启 launchd 时提醒我重开 daemon）。
+   - **自建公网 Relay**：
+     1) 先问我服务器 SSH，以及**是否准备绑定自己的域名**：
+        - **不配域名（直接用公网 IP，国内未备案服务器也可用）**：确认服务器公网 IPv4，提醒并在云安全组与防火墙放行 **TCP 443 和 TCP 80**（80 用于短期 IP 证书签发和每次续期，需持续开放）。
+        - **绑定域名**：先确认域名 DNS A 记录已指向服务器；默认 HTTPS 端口放行 **TCP 443**（若为国内未备案服务器坚持用域名，提醒我 80/443 会被拦截，需改走 DNS 验证签证书 + 高位端口，或改回直接用公网 IP，详见 `deploy/relay/README.md`）。
+     2) 确认上述前提后，经我同意在服务器执行：
+        `curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash -s -- --domain <域名或IP> --non-interactive`
+     3) 拿到脚本输出的地址与密钥后，在 Claude Code 主机执行 `cr relay add <RELAY_URL> '<RELAY_SECRET>'`（不要在聊天总结中回显完整密钥），再用 `cr relay status` 验证连接成功。
+5. **最终验收与手机配对**：
+   - 在主机执行 `cr status` 确认 daemon、Claude CLI 与所选通道均已就绪。
+   - 给我最新 iOS 客户端下载页（https://github.com/xuzihan0823/claude-remote/releases/latest）提醒我自签安装 `.ipa`。
+   - 运行 `cr pair`（或提示我在交互终端打开 `cr` 的「手机配对」）让我用 iPhone 扫码完成配对。
 ```
 
-升级后重新打开 `cr`。**升级 Relay 服务器：** 在服务器重复运行安装命令，脚本会保留已有密钥和证书配置、拉取镜像并重启服务。共享反向代理的升级与卸载步骤见[完整教程](deploy/relay/README.md#升级)。
+</details>
 
-## 常见问题
+## `cr` 控制台与排障
 
-- **Relay 地址不可达**：核对域名解析、公网地址、安全组、防火墙和 HTTPS 证书；服务器检查 `cd /opt/claude-remote-relay && sudo docker compose ps`。
-- **服务器在线，但主机接入失败**：在 `cr` 中打开「配置设置 → 管理 Relay 节点 → 诊断节点」或首页「连接检测」查看日志，确认地址、端口和密钥与安装脚本输出一致，且 daemon 正在运行。
-- **手机显示设备离线**：Relay 本身在线不等于主机在线。检查主机是否休眠、daemon 是否退出，以及主机到 Relay 的连接状态。
-- **浏览器打开主机根地址返回 404**：daemon 提供 API 和 WebSocket，根地址不提供网页客户端。请使用客户端配对连接。
+日常配置、手机配对、链路诊断与日志查看都在 `cr` 全屏控制台内一站完成，无需手敲一堆零散命令。在首页按 `1`–`7` 或方向键进入对应功能，按 `/` 打开命令菜单，按 `?` 查看快捷键：
 
-更多配置细节见[Relay 部署教程](deploy/relay/README.md)和[主机部署教程](docs/deployment.md)。
+| 控制台入口 | 做什么 |
+| --- | --- |
+| **聊天接管** | 查看和筛选会话、发消息、处理工具调用，或直接切回本地终端接管（`claude --resume`） |
+| **配置设置** | 一键配置 Tailscale、管理与诊断 Relay 节点，修改监听地址、开机自启（macOS）与通知参数 |
+| **手机配对** | 查看二维码、分类候选地址与一键复制访问令牌 |
+| **连接检测** | 一站式检查本机 daemon、Claude CLI、Tailscale 与 Relay 链路状态（诊断与测试统一入口） |
+| **待审批** | 在终端直接批准或拒绝待授权的工具调用与提问请求 |
+| **`/` 命令菜单** | 随时调用 `/check`（连接检测）、`/logs`（实时日志）、`/relay`、`/pair`、`/search`、`/restart` 等 |
+
+<details>
+<summary><strong>展开查看命令行子命令（供脚本与无交互环境使用）</strong></summary>
+
+| 命令 | 用途 |
+| --- | --- |
+| `cr` / `cr setup` | 打开全屏控制台 / 重新探测 `claude` 路径与初始化状态 |
+| `cr status` / `cr logs` | 查看 daemon、通道与会话状态 / 实时跟随 daemon 日志 |
+| `cr pair [--tailscale]` | 打印配对二维码与候选地址；加 `--tailscale` 自动检测或配置 Serve |
+| `cr relay add \| status \| on \| off \| remove` | 添加节点、查看连接状态、启停或移除自建 Relay（支持热加载） |
+| `cr ls` / `cr search <词> [--full]` / `cr open <id>` | 列出、搜索会话，或在当前终端用 `claude --resume` 接管 |
+| `cr up` / `cr down` / `cr restart` / `cr config` | 管理 daemon 启停与修改配置（`host`、`port`、`autostart`、`bark`、`ntfy` 等） |
+
+</details>
+
+**升级方式**：主机端运行 `npm install -g @anyyu/claude-remote@latest` 后重开 `cr`；自建 Relay 在服务器重跑安装脚本即可（自动保留已有密钥与证书）。
+
+**常见问题：**
+- **连不上或通道异常**：直接在 `cr` 首页打开 **连接检测**（或按 `/` 执行 `/check`）一键排查；需要看详细运行日志时按 `/` 执行 `/logs`。
+- **单个 Relay 接入异常**：在 `cr` 的 **配置设置 → 管理 Relay 节点 → 诊断节点** 中查看分阶段诊断结果；服务器侧检查 `cd /opt/claude-remote-relay && sudo docker compose ps`，并核对域名解析、公网地址、安全组与防火墙端口。
+- **手机显示设备离线**：Relay 在线不等于主机在线，请确认主机未休眠、daemon 正在运行且到 Relay 的连接已建立。
+- **浏览器打开主机根地址返回 404**：符合预期。daemon 只提供 API、WebSocket 与本机配对接口，不提供网页客户端。
+
+## 安全说明
+
+- **本地优先，不篡改历史**：会话数据留在主机本地，daemon 对 `~/.claude/projects/**/*.jsonl` 只读，Relay 不保存任何会话内容。
+- **默认拒绝与本机配对**：工具审批超时、断连或重启均自动拒绝；配对接口仅限本机访问，经公网或 Relay 无法获取配对信息。
+- **自建 Relay 信任前提**：Relay 会终止 HTTPS，能看到转发的请求与未加密内容，**请只使用自己控制的服务器**。
+
+架构与协议设计细节见 [架构说明](docs/architecture.md)。
 
 ## 许可
 
-本仓库中的 CLI、daemon 和 Relay 使用 [MIT 许可证](LICENSE)。iOS 客户端闭源；此前按 MIT 发布的版本保留原许可。Claude Agent SDK 适用 [Anthropic 条款](https://code.claude.com/docs/en/legal-and-compliance)。
+本仓库中的 CLI、daemon 和 Relay 采用 [MIT 许可证](LICENSE)。iOS 客户端闭源；此前按 MIT 发布的版本保留原许可。Claude Agent SDK 由 npm 单独安装，适用 [Anthropic 条款](https://code.claude.com/docs/en/legal-and-compliance)。
+
+## Friends
+
+[Linux.Do](https://linux.do/) — A new ideal community

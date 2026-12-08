@@ -1,6 +1,6 @@
 # 详细部署文档
 
-本文档说明如何手动完成主机端（macOS / Linux）初始化、网络通道打通与 iPhone 客户端安装。自建 Relay 的简明安装与主机接入步骤见 [README](../README.zh-CN.md#部署-relay)。
+本文档说明如何手动完成主机端（macOS / Linux）初始化、网络通道打通与 iPhone 客户端安装。自建 Relay 的完整参数与配置说明见 [deploy/relay/README.md](../deploy/relay/README.md)。
 
 ---
 
