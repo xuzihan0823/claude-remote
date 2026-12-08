@@ -112,7 +112,9 @@ run_auto_proxy() {
       auto_proxy_tmp=""
       return 2
     fi
-    log "正在下载自动接入工具（连接上限 5 秒，每次下载上限 20 秒；最多尝试 2 次）"
+    if [[ " $* " != *" --list-sites "* ]]; then
+      log "正在下载自动接入工具（连接上限 5 秒，每次下载上限 20 秒；最多尝试 2 次）"
+    fi
     status=0
     # 不输出 curl 的原始错误，避免代理地址或凭据进入安装日志。
     curl_to_file_with_local_proxy_fallback "$RAW_BASE/auto-proxy.py" "$auto_proxy_tmp" "下载" || status=$?
@@ -1029,14 +1031,20 @@ choose_https_port() {
                 if [ -n "$sites_json" ] && command -v python3 >/dev/null 2>&1; then
                   while IFS= read -r site_line; do
                     [ -n "$site_line" ] && sites_list+=("$site_line")
-                  done < <(printf '%s' "$sites_json" | python3 -c 'import json,sys
-try:
-  data=json.load(sys.stdin)
-  for s in data.get("sites", []):
-    if isinstance(s, str) and s:
-      print(s)
-except Exception:
-  pass' 2>/dev/null || true)
+                  done < <(printf '%s\n' "$sites_json" | python3 -c 'import json,sys
+for line in reversed(sys.stdin.read().splitlines()):
+  line = line.strip()
+  if not line.startswith("{"):
+    continue
+  try:
+    data = json.loads(line)
+  except Exception:
+    continue
+  if isinstance(data, dict) and isinstance(data.get("sites"), list):
+    for s in data["sites"]:
+      if isinstance(s, str) and s:
+        print(s)
+    break' 2>/dev/null || true)
                 fi
               fi
               if [ "${#sites_list[@]}" -gt 0 ]; then

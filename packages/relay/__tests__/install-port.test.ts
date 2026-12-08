@@ -455,3 +455,38 @@ esac`);
   ]);
   assert.ok(!existsSync(f.installDir));
 });
+
+test("端口冲突解决：pipe 下载模式（stdout 含下载日志）仍可正确解析 --list-sites 并完成 --reuse-site", (t) => {
+  const f = fixture(t, { tty: "\n", portTty: "a\n\n1\n" });
+  f.helper(true);
+  f.mock("docker", String.raw`
+case "$*" in
+  ${localDockerContext}
+  '${dockerPortList}')
+    printf '${conflictContainer}|web-caddy|caddy:2|0.0.0.0:80->80/tcp, 0.0.0.0:443->443/tcp\n' ;;
+  *) exit 0 ;;
+esac`);
+  f.mock("python3", String.raw`
+if [ "$1" = -c ]; then
+  case "$2" in
+    *json.loads*) exec '${process.execPath}' -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{for(const line of s.split(/\r?\n/).reverse()){const t=line.trim();if(!t.startsWith("{"))continue;try{const d=JSON.parse(t);if(d&&Array.isArray(d.sites)){for(const x of d.sites)console.log(x);break;}}catch{}}})' ;;
+    *) exit 0 ;;
+  esac
+fi
+printf '%s\n' "$@" >> "$TEST_HELPER_ARGS"
+case "$*" in
+  *"--list-sites"*)
+    printf '==> 模拟前置日志干扰\n{"sites":["panel.example.com","app.example.com"]}\n'
+    exit 0 ;;
+  *"--reuse-site"*)
+    printf 'HELPER_REUSE_SITE_DOWNLOAD_OK\n'
+    exit 0 ;;
+  *)
+    exit 2 ;;
+esac`);
+  const result = f.stdinPipe([], { TEST_BUSY_PORTS: "443 80" });
+  assert.equal(result.status, 0, result.output);
+  assert.match(result.output, /1\) panel\.example\.com/);
+  assert.match(result.output, /HELPER_REUSE_SITE_DOWNLOAD_OK/);
+  assert.ok(!existsSync(f.installDir));
+});
