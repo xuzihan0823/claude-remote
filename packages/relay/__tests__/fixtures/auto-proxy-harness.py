@@ -37,6 +37,17 @@ if options.get("root_text") is not None:
     root_text = options["root_text"]
 root_file.write_text(root_text)
 root_file.chmod(0o600)
+host_etc = root / "host-etc-caddy"
+host_etc.mkdir(mode=0o755)
+host_caddyfile = host_etc / "Caddyfile"
+host_caddy_text = options.get("host_caddy_text", "app.example.com {\n    reverse_proxy 127.0.0.1:3000\n}\n")
+host_caddyfile.write_text(host_caddy_text)
+host_caddyfile.chmod(0o644)
+if options.get("restricted_group"):
+    group = 12345 if os.geteuid() == 0 else next(group for group in os.getgroups() if group != os.getegid())
+    os.chown(host_caddyfile, -1, group)
+    host_caddyfile.chmod(0o640)
+original_host_caddy_group = host_caddyfile.stat().st_gid
 business_file = sites / "business.caddy"
 business_text = options.get("business", "handle / {\n reverse_proxy app:8080\n}\nhandle /app* {\n reverse_proxy app:8080\n}\nhandle_path /files* {\n reverse_proxy files:8080\n}\n")
 business_file.write_text(business_text)
@@ -93,6 +104,22 @@ class FakeRunner(module.Runner):
             self.caddy["Config"]["Env"] = []
         if options.get("bad_ports"):
             self.caddy["NetworkSettings"]["Ports"]["443/tcp"][1]["HostPort"] = "8443"
+        if options.get("external_docker_caddy"):
+            self.caddy["Name"] = "/web-caddy"
+            self.caddy["Config"]["Labels"] = {"com.docker.compose.service": "caddy", "com.docker.compose.project.working_dir": "/srv/web"}
+            self.caddy["Config"]["Image"] = "caddy:2"
+            self.caddy["Config"]["Env"] = []
+            if options.get("dir_mount"):
+                self.caddy["Mounts"] = [{"Type": "bind", "Source": str(legacy), "Destination": "/etc/caddy"}]
+            else:
+                self.caddy["Mounts"] = [{"Type": "bind", "Source": str(root_file), "Destination": module.CADDYFILE, "RW": not options.get("ro_mount")}]
+            if options.get("host_net"):
+                self.caddy["HostConfig"] = {"NetworkMode": "host"}
+                self.caddy["NetworkSettings"] = {"Networks": {"host": {"NetworkID": "h" * 64}}, "Ports": {}}
+            elif not options.get("no_port_80"):
+                self.caddy["NetworkSettings"]["Ports"]["80/tcp"] = [{"HostIp": "0.0.0.0", "HostPort": "80"}, {"HostIp": "::", "HostPort": "80"}]
+        self.docker_proxy_configured = False
+        self.proxy_prompt_seen = False
         self.networks = {NETWORK_ID: network()}
         if options.get("ambiguous_network"):
             self.caddy["NetworkSettings"]["Networks"]["other"] = {"NetworkID": SECOND_NETWORK_ID}
@@ -127,6 +154,9 @@ class FakeRunner(module.Runner):
 
     def check_loopback_port(self, port):
         return not options.get("port_busy")
+
+    def check_local_proxy(self, port=7890):
+        return bool(options.get("local_proxy_available"))
 
     def fail(self, stage):
         count = self.failures.get(stage, 0)
@@ -167,8 +197,32 @@ class FakeRunner(module.Runner):
             return json.dumps({"ok": True, "version": "0.1.1"})
         if argv[:3] == ["docker", "context", "inspect"]:
             return json.dumps([{"Endpoints": {"docker": {"Host": "unix:///var/run/docker.sock"}}}])
+        if argv[:3] == ["docker", "info", "--format"]:
+            return "http://127.0.0.1:7890|http://127.0.0.1:7890\n" if self.docker_proxy_configured else "|\n"
+        if argv[:2] == ["systemctl", "is-active"]:
+            if options.get("host_caddy_active"):
+                return "active\n"
+            raise module.Failure("inactive")
+        if argv[:2] == ["systemctl", "daemon-reload"]:
+            return ""
+        if argv[:2] == ["systemctl", "restart"] and argv[2] == "docker":
+            self.docker_proxy_configured = True
+            return ""
+        if argv[:2] == ["systemctl", "reload"]:
+            self.fail("reload")
+            return ""
+        if argv[0] == "/fake/caddy":
+            verb = argv[1]
+            if verb == "adapt":
+                existing_hosts = options.get("host_adapted_hosts", ["app.example.com"])
+                routes = [{"match": [{"host": [h]}], "handle": []} for h in existing_hosts]
+                return json.dumps({"apps": {"http": {"servers": {"srv0": {"listen": [":443"], "routes": routes}}}}})
+            self.fail(verb)
+            return ""
         if argv[:2] == ["docker", "ps"]:
-            return "" if options.get("no_candidate") else CADDY_ID + ("\n" + "a" * 64 if options.get("multiple_candidates") else "")
+            if options.get("no_candidate") or options.get("host_caddy_active"):
+                return ""
+            return CADDY_ID + ("\n" + "a" * 64 if options.get("multiple_candidates") else "")
         if argv[:3] == ["docker", "container", "ls"]:
             return self.backend["Id"] if self.backend else ""
         if argv[:3] == ["docker", "container", "inspect"]:
@@ -185,8 +239,15 @@ class FakeRunner(module.Runner):
         if argv[:3] == ["docker", "network", "inspect"]:
             return json.dumps([self.networks[argv[3]]])
         if argv[:2] == ["docker", "exec"]:
-            verb = argv[4]
+            idx = 3 if argv[2] == "-i" else 2
+            verb = argv[idx + 2]
             if verb == "adapt":
+                if options.get("external_docker_caddy"):
+                    if options.get("docker_adapted") is not None:
+                        return json.dumps(options["docker_adapted"])
+                    existing_hosts = options.get("docker_adapted_hosts", ["app.example.com"])
+                    routes = [{"match": [{"host": [h]}], "handle": []} for h in existing_hosts]
+                    return json.dumps({"apps": {"http": {"servers": {"srv0": {"listen": [":443"], "routes": routes}}}}})
                 routes = [{"match": [{"host": ["example.com"]}], "handle": []}]
                 if options.get("adapted_conflict"):
                     routes[0]["handle"] = [{"match": [{"path": ["/agent*"]}]}]
@@ -203,6 +264,9 @@ class FakeRunner(module.Runner):
                     apps["tls"] = {"certificates": {"load_files": [{"certificate": "/certs/fullchain.pem",
                                                                       "key": "/certs/privkey.pem", "tags": ["cert0"]}]}}
                 return json.dumps({"apps": apps})
+            if argv[2] == "-i" and verb == "validate":
+                self.fail("pre_validate")
+                return ""
             self.fail(verb)
             if verb == "validate" and options.get("mutate_validate") and self.failures[verb] == 1:
                 fragment = sites / module.FRAGMENT_NAME
@@ -211,20 +275,27 @@ class FakeRunner(module.Runner):
                 fragment.chmod(0o600)
             return ""
         if argv[:2] == ["docker", "pull"]:
-            self.fail("pull")
+            if options.get("timeout_pull") and not self.docker_proxy_configured:
+                raise module.CommandTimeout("本机命令执行超时（已安全终止子进程）")
+            if not (options.get("retry_pull_succeeds") and self.docker_proxy_configured):
+                self.fail("pull")
             if options.get("mutate_pull"):
                 business_file.write_text(business_text + "# external change during pull\n")
             return ""
         if argv[:2] == ["docker", "create"]:
             secret = dict(line.split("=", 1) for line in (backend_dir / "relay.env").read_text().splitlines())["RELAY_SECRET"]
             labels = {}
+            has_network = False
             for index, word in enumerate(argv):
                 if word == "--label":
                     key, value = argv[index + 1].split("=", 1)
                     labels[key] = value
-            self.backend = container_backend(secret, labels)
+                if word == "--network":
+                    has_network = True
+            self.backend = container_backend(secret, labels, connected=has_network)
             self.backend["State"]["Running"] = False
-            self.networks[NETWORK_ID]["Containers"][BACKEND_ID] = {"Name": module.BACKEND}
+            if has_network:
+                self.networks[NETWORK_ID]["Containers"][BACKEND_ID] = {"Name": module.BACKEND}
             self.fail("create")
             return BACKEND_ID
         if argv[:2] == ["docker", "start"]:
@@ -278,26 +349,41 @@ class Terminal:
             self.runner.caddy["Args"].append("--watch")
         if options.get("signal") == "confirmation":
             signal.raise_signal(signal.SIGTERM)
+        if "确认配置 Docker 代理并重启重试" in self.output:
+            return options.get("proxy_answer", "n\n")
         return options.get("answer", "y\n")
 
 
 runner = FakeRunner()
 terminal = Terminal(runner)
 output = io.StringIO()
-original_sources = {str(path.relative_to(root)): path.read_text() for path in [root_file, business_file]}
+original_root_inode = root_file.stat().st_ino
+original_sources = {str(path.relative_to(root)): path.read_text() for path in [root_file, business_file, host_caddyfile]}
+docker_proxy_dropin = root / "systemd" / "docker.service.d" / "http-proxy.conf"
 
 
 def create_engine():
     return module.AutoProxy(legacy, runner=runner, backend_dir=backend_dir, backup_root=backup_root,
-                            safety_root=root, tty_factory=lambda: terminal, output=output, health_timeout=0)
+                            safety_root=root, tty_factory=lambda: terminal, output=output, health_timeout=0,
+                            mode=options.get("mode", "legacy"),
+                            requested_domain=options.get("requested_domain"),
+                            host_caddyfile=host_caddyfile,
+                            caddy_bin="/fake/caddy" if options.get("host_caddy_active") else None,
+                            reuse_site=bool(options.get("reuse_site")),
+                            docker_proxy_dropin=docker_proxy_dropin)
 
 
-status = create_engine().execute()
-statuses = [status]
-first_secret = (backend_dir / "relay.env").read_text() if (backend_dir / "relay.env").exists() else None
-first_id = runner.backend["Id"] if runner.backend else None
-if options.get("repeat") and status == 0:
-    statuses.append(create_engine().execute())
+if options.get("list_sites"):
+    listed_sites = create_engine().list_reusable_sites()
+    statuses = [0]
+else:
+    listed_sites = None
+    status = create_engine().execute()
+    statuses = [status]
+    first_secret = (backend_dir / "relay.env").read_text() if (backend_dir / "relay.env").exists() else None
+    first_id = runner.backend["Id"] if runner.backend else None
+    if options.get("repeat") and status == 0:
+        statuses.append(create_engine().execute())
 
 tty_read = tty_written = tty_error = None
 tty_fd_closed = None
@@ -343,7 +429,7 @@ if options.get("runner_cleanup"):
     runner_timed_out = False
     try:
         module.Runner().run([sys.executable, "-c", parent_script], timeout=0.15)
-    except subprocess.TimeoutExpired:
+    except module.CommandTimeout:
         runner_timed_out = True
     time.sleep(0.9)
     marker_exists = marker.exists()
@@ -357,10 +443,13 @@ for path in root.rglob("*"):
 
 print(json.dumps({"statuses": statuses, "output": output.getvalue(), "terminal": terminal.output,
                   "calls": calls, "files": files, "permissions": permissions, "original_sources": original_sources,
+                  "hostCaddyGroup": host_caddyfile.stat().st_gid, "originalHostCaddyGroup": original_host_caddy_group,
+                  "rootFileInode": root_file.stat().st_ino, "originalRootFileInode": original_root_inode,
+                  "listedSites": listed_sites,
                   "backendExists": runner.backend is not None,
                   "backendId": runner.backend["Id"] if runner.backend else None,
                   "backendNetworks": list(runner.backend["NetworkSettings"]["Networks"]) if runner.backend else [],
-                  "firstSecretFile": first_secret, "firstBackendId": first_id,
+                  "firstSecretFile": locals().get("first_secret"), "firstBackendId": locals().get("first_id"),
                   "backupExists": backup_root.exists(), "runnerTimedOut": runner_timed_out, "markerExists": marker_exists,
                   "ttyRead": tty_read, "ttyWritten": tty_written, "ttyError": tty_error, "ttyFdClosed": tty_fd_closed,
                   "runnerDiagnostic": runner.captured_diagnostic, "runnerFailureMessage": runner.failure_message}))

@@ -68,6 +68,24 @@ can_retry_helper_via_local_proxy() {
   return 0
 }
 
+# 使用局部回退代理下载指定 URL 到目标安全临时文件（不输出原始 curl 错误）。
+curl_to_file_with_local_proxy_fallback() {
+  local url=$1 dest=$2 label=$3 status=0
+  curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 "$url" -o "$dest" </dev/null 3<&- 2>/dev/null || status=$?
+  case "$status" in
+    5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)
+      if can_retry_helper_via_local_proxy && [ -f "$dest" ] && [ ! -L "$dest" ] && [ -O "$dest" ]; then
+        if : > "$dest"; then
+          warn "${label}遇到网络错误（curl ${status}）；仅本次下载通过 http://127.0.0.1:7890 重试（上限 20 秒）"
+          status=0
+          curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 --proxy http://127.0.0.1:7890 "$url" -o "$dest" </dev/null 3<&- 2>/dev/null || status=$?
+        fi
+      fi
+      ;;
+  esac
+  return "$status"
+}
+
 run_auto_proxy() {
   local helper="" local_dir="" status
   local -a helper_command
@@ -94,22 +112,12 @@ run_auto_proxy() {
       auto_proxy_tmp=""
       return 2
     fi
-    log "正在下载自动接入工具（连接上限 5 秒，每次下载上限 20 秒；最多尝试 2 次）"
+    if [[ " $* " != *" --list-sites "* ]]; then
+      log "正在下载自动接入工具（连接上限 5 秒，每次下载上限 20 秒；最多尝试 2 次）"
+    fi
     status=0
     # 不输出 curl 的原始错误，避免代理地址或凭据进入安装日志。
-    curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- 2>/dev/null || status=$?
-    case "$status" in
-      5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56)
-        if can_retry_helper_via_local_proxy && valid_auto_proxy_tmp "$auto_proxy_tmp"; then
-          # 再次核验归属与非软链后丢弃首请求的部分内容，不执行残缺 helper。
-          if : > "$auto_proxy_tmp"; then
-            warn "下载遇到网络错误（curl ${status}）；仅本次下载通过 http://127.0.0.1:7890 重试（上限 20 秒）"
-            status=0
-            curl -fsSL --connect-timeout 5 --max-time 20 --retry 0 --proxy http://127.0.0.1:7890 "$RAW_BASE/auto-proxy.py" -o "$auto_proxy_tmp" </dev/null 3<&- 2>/dev/null || status=$?
-          fi
-        fi
-        ;;
-    esac
+    curl_to_file_with_local_proxy_fallback "$RAW_BASE/auto-proxy.py" "$auto_proxy_tmp" "下载" || status=$?
     if [ "$status" -ne 0 ] || ! valid_auto_proxy_tmp "$auto_proxy_tmp" || [ ! -s "$auto_proxy_tmp" ]; then
       cleanup_auto_proxy
       warn "下载自动接入工具失败；可选择 2 查看手动步骤"
@@ -117,7 +125,7 @@ run_auto_proxy() {
     fi
     helper=$auto_proxy_tmp
   fi
-  helper_command=(python3 "$helper" --legacy-dir "$INSTALL_DIR")
+  helper_command=(python3 "$helper" --legacy-dir "$INSTALL_DIR" "$@")
   # helper 自行打开 /dev/tty 确认；不得继承 curl 管道或父菜单的输入 FD。
   status=0
   auto_proxy_running=1
@@ -278,9 +286,10 @@ while [ $# -gt 0 ]; do
     -h | --help)
       cat <<'HELP'
 用法：sudo bash install.sh [参数]（重复执行即升级）
-首次无参数安装询问访问地址；检测到非标准/共享配置时可自动接入已有 Caddy、查看指南或退出。
+首次无参数安装会提示填写域名（附示例）或回车使用公网 IPv4；
+遇到 80/443 端口占用或已有 Caddy 服务时，可直接自动接入、确认后停止冲突服务或改用其他端口。
 带参数、标准升级或无控制终端时不询问；未指定地址时沿用已有地址或探测公网 IPv4。
-  --domain <域名或 IPv4>  指定访问地址
+  --domain <域名或 IPv4>  指定访问地址（例如 relay.example.com 或 203.0.113.10）
   --non-interactive      明确关闭交互，适用于自动化
   --proxy-guide          只读显示复用现有代理的接入步骤，无需 root 或环境检查
   --https-port <端口>     HTTPS 端口，默认 443
@@ -548,7 +557,7 @@ valid_address() {
   done
 }
 
-address_error="请输入合法域名或 IPv4；地址不能带端口、路径、空格或空的点号段（端口用 --https-port 指定）"
+address_error="请输入合法域名或 IPv4（例如 relay.example.com 或 203.0.113.10）；地址不能带端口、路径、空格或空的点号段（端口用 --https-port 指定）"
 detect_public_ip() {
   local url ip
   for url in https://api.ipify.org https://4.ipw.cn https://ifconfig.me/ip; do
@@ -565,11 +574,20 @@ if [ -z "$domain" ]; then
   detected_ip=$(detect_public_ip || true)
   # stdin 可能是 bash 尚未执行的脚本文本，任何交互读取都只能用独立的控制终端 FD。
   if [ "$is_upgrade" -eq 0 ] && [ "$non_interactive" -eq 0 ] && { exec 3</dev/tty; } 2>/dev/null; then
+    if [ -n "$detected_ip" ]; then
+      printf '\n配置 Relay 域名或 IP（推荐填写已解析到本机的域名，无域名可直接回车使用公网 IPv4）：\n' >&2
+      printf '  域名示例：relay.example.com（请先将 DNS A 记录指向 %s；勿带端口）\n' "$detected_ip" >&2
+      printf '  IPv4 示例：%s（回车默认采用；使用短期 IP 证书，需 80 端口开放）\n' "$detected_ip" >&2
+    else
+      printf '\n配置 Relay 域名或 IP（公网 IPv4 探测失败，请手动输入域名或公网 IPv4）：\n' >&2
+      printf '  域名示例：relay.example.com（请先将 DNS A 记录指向本机公网 IP；勿带端口）\n' >&2
+      printf '  IPv4 示例：203.0.113.10（使用短期 IP 证书，需 80 端口开放）\n' >&2
+    fi
     while :; do
       if [ -n "$detected_ip" ]; then
-        printf '访问地址 [%s]（有域名填域名，无域名回车；也可手填 IPv4）：' "$detected_ip" >&2
+        printf '访问地址 [%s]（填域名如 relay.example.com，无域名直接回车）：' "$detected_ip" >&2
       else
-        printf '访问地址（公网 IPv4 探测失败，请填域名或 IPv4）：' >&2
+        printf '访问地址（公网 IPv4 探测失败，请填域名如 relay.example.com 或 IPv4）：' >&2
       fi
       IFS= read -r -u 3 answer || die "未收到完整地址输入，已取消安装；请重新执行，或用 --domain 明确指定地址"
       domain=$(normalize_address "$answer")
@@ -581,7 +599,7 @@ if [ -z "$domain" ]; then
   else
     [ -z "$cert_file" ] || die "使用 --cert/--key 时必须同时指定 --domain"
     domain=$detected_ip
-    [ -n "$domain" ] || die "探测公网 IPv4 失败，请用 --domain 指定域名或 IPv4"
+    [ -n "$domain" ] || die "探测公网 IPv4 失败，请用 --domain 指定域名或 IPv4（例如 --domain relay.example.com）"
     log "使用探测到的公网 IPv4 ${domain}（可用 --domain 更正）"
   fi
 fi
@@ -641,14 +659,280 @@ relay_owns_port() {
 https_port_busy() { port_in_use "$1" && ! relay_owns_port "$1" 443; }
 http_port_busy() { port_in_use 80 && ! relay_owns_port 80 80; }
 
+conflict_summaries=()
+conflict_systemd_units=()
+conflict_docker_ids=()
+conflict_docker_names=()
+conflict_docker_host=""
+conflict_caddy_detected=0
+conflict_stoppable=0
+
+array_contains() {
+  local needle=$1 item
+  shift
+  for item in "$@"; do
+    [ "$item" != "$needle" ] || return 0
+  done
+  return 1
+}
+
+unit_from_pid() {
+  local pid=$1 cg_line
+  local system_service='^[^:]*:[^:]*:/system\.slice/([A-Za-z0-9@._-]+\.slice/)*([A-Za-z0-9@._-]+\.service)($|/)'
+  if [ -f "/proc/$pid/cgroup" ] && [ -r "/proc/$pid/cgroup" ]; then
+    while IFS= read -r cg_line || [ -n "$cg_line" ]; do
+      if [[ "$cg_line" =~ $system_service ]]; then
+        printf '%s' "${BASH_REMATCH[2]}"
+        return 0
+      fi
+    done < "/proc/$pid/cgroup"
+  fi
+  return 1
+}
+
+record_port_occupant() {
+  local port=$1 proc_name=$2 pid=$3 unit="" summary=""
+  case "$proc_name" in
+    docker-proxy | dockerd | rootlesskit) return 0 ;;
+  esac
+  unit=$(unit_from_pid "$pid" || true)
+  if [ -n "$unit" ]; then
+    summary="TCP ${port}：systemd 服务 ${unit}"
+    if [ "$unit" = caddy.service ] && [ -f /etc/caddy/Caddyfile ]; then
+      summary="${summary}（/etc/caddy/Caddyfile）"
+    fi
+    if [ "${#conflict_systemd_units[@]}" -eq 0 ] || ! array_contains "$unit" "${conflict_systemd_units[@]}"; then
+      conflict_systemd_units+=("$unit")
+    fi
+    if [ "$unit" = caddy.service ] || [ "$proc_name" = caddy ]; then
+      conflict_caddy_detected=1
+    fi
+  else
+    summary="TCP ${port}：进程 ${proc_name}（PID ${pid}）"
+    if [ "$proc_name" = caddy ]; then
+      conflict_caddy_detected=1
+    fi
+  fi
+  if [ "${#conflict_summaries[@]}" -eq 0 ] || ! array_contains "$summary" "${conflict_summaries[@]}"; then
+    conflict_summaries+=("$summary")
+  fi
+}
+
+inspect_port_processes() {
+  local port=$1 out="" line rest proc_name pid cur_pid=""
+  if command -v ss >/dev/null; then
+    out=$(ss -Hltpn "sport = :$port" 2>/dev/null || true)
+    while IFS= read -r line; do
+      rest=$line
+      while [[ "$rest" =~ \"([^\"]+)\",pid=([0-9]+) ]]; do
+        proc_name=${BASH_REMATCH[1]}
+        pid=${BASH_REMATCH[2]}
+        record_port_occupant "$port" "$proc_name" "$pid"
+        rest=${rest#*"${BASH_REMATCH[0]}"}
+      done
+    done <<< "$out"
+  elif command -v lsof >/dev/null; then
+    out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -F pc 2>/dev/null || true)
+    while IFS= read -r line; do
+      case "$line" in
+        p*) cur_pid=${line#p} ;;
+        c*)
+          proc_name=${line#c}
+          if [ -n "$cur_pid" ] && [ -n "$proc_name" ]; then
+            record_port_occupant "$port" "$proc_name" "$cur_pid"
+          fi
+          ;;
+      esac
+    done <<< "$out"
+  fi
+}
+
+local_docker_host() {
+  local endpoint
+  command -v docker >/dev/null || return 1
+  if [ -z "${DOCKER_CONTEXT:-}" ] && [ -n "${DOCKER_HOST:-}" ]; then
+    endpoint=$DOCKER_HOST
+  else
+    endpoint=$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null) || return 1
+  fi
+  [[ "$endpoint" == unix:///* && "$endpoint" != *$'\n'* ]] || return 1
+  printf '%s' "$endpoint"
+}
+
+conflict_docker() {
+  DOCKER_HOST="$conflict_docker_host" DOCKER_CONTEXT= docker "$@"
+}
+
+publishes_tcp_port() {
+  local port=$1 mapping first last
+  local pattern=':([0-9]+)(-([0-9]+))?->[0-9]+(-[0-9]+)?/tcp[[:space:]]*$'
+  local -a mappings=()
+  IFS=, read -r -a mappings <<< "$2"
+  for mapping in "${mappings[@]}"; do
+    if [[ "$mapping" =~ $pattern ]]; then
+      first=${BASH_REMATCH[1]}
+      last=${BASH_REMATCH[3]:-$first}
+      if (( 10#$first <= port && port <= 10#$last )); then
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+inspect_docker_port_containers() {
+  local port=$1 rows=$2 cid cname cimage cports summary
+  while IFS='|' read -r cid cname cimage cports; do
+    [[ "$cid" =~ ^[a-f0-9]{64}$ ]] || continue
+    if [ -n "$running" ] && { [[ "$running" == "$cid"* ]] || [[ "$cid" == "$running"* ]]; }; then
+      continue
+    fi
+    if publishes_tcp_port "$port" "$cports"; then
+      summary="TCP ${port}：Docker 容器 ${cname}（镜像 ${cimage}）"
+      if [ "${#conflict_summaries[@]}" -eq 0 ] || ! array_contains "$summary" "${conflict_summaries[@]}"; then
+        conflict_summaries+=("$summary")
+      fi
+      if [ "${#conflict_docker_ids[@]}" -eq 0 ] || ! array_contains "$cid" "${conflict_docker_ids[@]}"; then
+        conflict_docker_ids+=("$cid")
+        conflict_docker_names+=("$cname")
+      fi
+      if [[ "$cimage" =~ (^|/)caddy([:@]|$) ]] || [ "$cname" = caddy ]; then
+        conflict_caddy_detected=1
+      fi
+    fi
+  done <<< "$rows"
+}
+
+inspect_port_conflicts() {
+  local p docker_rows=""
+  conflict_summaries=()
+  conflict_systemd_units=()
+  conflict_docker_ids=()
+  conflict_docker_names=()
+  conflict_docker_host=$(local_docker_host || true)
+  conflict_caddy_detected=0
+  conflict_stoppable=0
+  if [ -n "$conflict_docker_host" ]; then
+    docker_rows=$(conflict_docker ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Ports}}' 2>/dev/null || true)
+  fi
+  for p in "$@"; do
+    port_in_use "$p" || continue
+    inspect_port_processes "$p"
+    inspect_docker_port_containers "$p" "$docker_rows"
+  done
+  if [ "${#conflict_systemd_units[@]}" -gt 0 ] || [ "${#conflict_docker_ids[@]}" -gt 0 ]; then
+    conflict_stoppable=1
+  fi
+}
+
+print_conflict_details() {
+  local item
+  [ "${#conflict_summaries[@]}" -gt 0 ] || return 0
+  printf '检测到以下端口占用：\n' >&2
+  for item in "${conflict_summaries[@]}"; do
+    printf '  - %s\n' "$item" >&2
+  done
+}
+
+stop_conflicting_services() {
+  local confirm unit idx cid attempt
+  local confirmed_units="${conflict_systemd_units[*]:-}" confirmed_ids="${conflict_docker_ids[*]:-}"
+  local confirmed_names="${conflict_docker_names[*]:-}" confirmed_host=$conflict_docker_host
+  [ "$conflict_stoppable" -eq 1 ] || return 2
+  printf '\n即将停止以下占用端口的服务以释放端口：\n' >&2
+  for unit in ${conflict_systemd_units[@]+"${conflict_systemd_units[@]}"}; do
+    printf '  - systemd 服务：%s（执行 systemctl disable --now -- %s）\n' "$unit" "$unit" >&2
+  done
+  for idx in ${conflict_docker_ids[@]+"${!conflict_docker_ids[@]}"}; do
+    printf '  - Docker 容器：%s（%s；取消自动重启并停止）\n' "${conflict_docker_names[$idx]}" "${conflict_docker_ids[$idx]}" >&2
+  done
+  warn "停止这些服务会中断它们当前代理的网站或业务。"
+  printf '确认停止以上服务并释放端口？[y/N]：' >&2
+  if ! IFS= read -r -u 3 confirm; then
+    exec 3<&-
+    die "未收到完整确认输入，已取消安装；保留现有服务和配置"
+  fi
+  case "$confirm" in
+    y | Y) ;;
+    *)
+      printf '已取消停止操作，保留现有服务。\n' >&2
+      return 2
+      ;;
+  esac
+  inspect_port_conflicts "$@"
+  if [ "$confirmed_units" != "${conflict_systemd_units[*]:-}" ] || [ "$confirmed_ids" != "${conflict_docker_ids[*]:-}" ] || \
+     [ "$confirmed_names" != "${conflict_docker_names[*]:-}" ] || [ "$confirmed_host" != "$conflict_docker_host" ]; then
+    warn "确认期间端口占用方已变化，未停止服务；请重新选择。"
+    print_conflict_details
+    return 2
+  fi
+  for unit in ${conflict_systemd_units[@]+"${conflict_systemd_units[@]}"}; do
+    log "停止并禁用 systemd 服务：${unit}"
+    systemctl disable --now -- "$unit" >/dev/null 2>&1 || warn "停止 systemd 服务 ${unit} 失败，请手动检查"
+  done
+  for idx in ${conflict_docker_ids[@]+"${!conflict_docker_ids[@]}"}; do
+    cid=${conflict_docker_ids[$idx]}
+    log "停止 Docker 容器：${conflict_docker_names[$idx]}（${cid}）"
+    if conflict_docker update --restart=no "$cid" >/dev/null 2>&1; then
+      conflict_docker stop "$cid" >/dev/null 2>&1 || warn "停止 Docker 容器 ${conflict_docker_names[$idx]} 失败，请手动检查"
+    else
+      warn "取消 Docker 容器 ${conflict_docker_names[$idx]} 的自动重启失败，请手动检查"
+    fi
+  done
+  for attempt in 1 2 3; do
+    if ! https_port_busy "$https_port" && { ! http01_required "$https_port" || ! http_port_busy; }; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+ensure_docker_for_auto_proxy() {
+  local confirm
+  if command -v docker >/dev/null; then
+    return 0
+  fi
+  printf '\n自动接入已有 Caddy 需要 Docker 运行独立的 Relay 后端容器。\n' >&2
+  printf '是否现在安装并启动 Docker？[y/N]：' >&2
+  if ! IFS= read -r -u 3 confirm; then
+    exec 3<&-
+    die "未收到完整确认输入，已取消安装；保留现有服务和配置"
+  fi
+  case "$confirm" in
+    y | Y)
+      log "正在安装 Docker"
+      curl -fsSL https://get.docker.com | sh || {
+        warn "Docker 安装失败；可先手动安装 Docker 后重试，或选择 g 查看手动步骤"
+        return 1
+      }
+      systemctl enable --now docker >/dev/null 2>&1 || true
+      command -v docker >/dev/null || {
+        warn "Docker 仍不可用；请检查安装状态"
+        return 1
+      }
+      return 0
+      ;;
+    *)
+      printf '已取消安装 Docker，保留现有服务。\n' >&2
+      return 1
+      ;;
+  esac
+}
+
 choose_https_port() {
-  local choice recommended="" candidate http_busy=0 allow_port=1
+  local choice recommended="" candidate http_busy=0 allow_port=1 status extra_hint="" stop_status target_domain candidate_domain reuse_flag="" sites_json="" site_line="" idx=0
+  local -a busy_ports=() sites_list=()
   [ "$is_upgrade" -eq 0 ] && [ "$non_interactive" -eq 0 ] || return 1
   # 独立 FD 不消费 curl 管道中的脚本；EXIT/INT/TERM trap 均会关闭它。
   { exec 3</dev/tty; } 2>/dev/null || return 1
   warn "所需端口已被占用；保留现有服务和配置，不停止服务或修改防火墙。"
+  if https_port_busy "$https_port"; then
+    busy_ports+=("$https_port")
+  fi
   if [ "$tls_mode" != files ] && http_port_busy; then
     http_busy=1
+    if http01_required "$https_port"; then busy_ports+=(80); fi
     printf '公网 TCP 80 已被其他服务占用。IP 证书和非 443 域名自动证书都需要 80；只换 HTTPS 端口不能解决此冲突。\n' >&2
     allow_port=0
     # 仅域名的 443 可以在不占用 80 的情况下自动签证书。
@@ -658,6 +942,17 @@ choose_https_port() {
     fi
   elif [ "$tls_mode" != files ]; then
     printf 'IP 证书和非 443 域名自动证书需要公网 TCP 80 持续开放；换 HTTPS 端口也不能省略。\n' >&2
+  fi
+  if [ "${#busy_ports[@]}" -gt 0 ]; then
+    inspect_port_conflicts "${busy_ports[@]}"
+    print_conflict_details
+  fi
+  if [ "$conflict_caddy_detected" -eq 1 ]; then
+    if [ "$conflict_stoppable" -eq 1 ]; then
+      printf '检测到已有 Caddy 服务；可输入 a 直接自动接入（保留原站点），或输入 s 确认后停止并释放端口。\n' >&2
+    else
+      printf '检测到已有 Caddy 服务；可输入 a 直接自动接入（保留原站点）。\n' >&2
+    fi
   fi
   while :; do
     if [ "$allow_port" -eq 1 ] && [ "$http_busy" -eq 0 ]; then
@@ -670,10 +965,19 @@ choose_https_port() {
         fi
       done
     fi
+    extra_hint=""
+    if [ "$conflict_caddy_detected" -eq 1 ]; then
+      extra_hint="${extra_hint}a 自动接入已有 Caddy，"
+    fi
+    if [ "$conflict_stoppable" -eq 1 ]; then
+      extra_hint="${extra_hint}s 停止冲突服务释放端口，"
+    fi
     if [ -n "$recommended" ]; then
-      printf 'HTTPS 端口选择 [%s]（回车采用已检查空闲的推荐值；手填端口，g 查看复用代理指南，0 退出）：' "$recommended" >&2
+      printf 'HTTPS 端口选择 [%s]（回车采用已检查空闲的推荐值；手填端口，%sg 查看复用代理指南，0 退出）：' "$recommended" "$extra_hint" >&2
     elif [ "$allow_port" -eq 1 ]; then
-      printf 'HTTPS 端口选择（固定候选均忙，请手填端口；g 查看复用代理指南，0 退出）：' >&2
+      printf 'HTTPS 端口选择（固定候选均忙，请手填端口；%sg 查看复用代理指南，0 退出）：' "$extra_hint" >&2
+    elif [ -n "$extra_hint" ]; then
+      printf 'HTTPS 端口选择（80 冲突，请输入 %sg 查看复用代理指南，或 0 退出）：' "$extra_hint" >&2
     else
       printf 'HTTPS 端口选择（80 冲突，请输入 g 查看复用代理指南，或 0 退出）：' >&2
     fi
@@ -683,11 +987,146 @@ choose_https_port() {
     fi
     case "$choice" in
       0) exec 3<&-; printf '已退出，保留现有服务和配置。\n'; exit 0 ;;
-      g) exec 3<&-; proxy_guide; exit 0 ;;
+      g | G) exec 3<&-; proxy_guide; exit 0 ;;
+      a | A)
+        if [ "$conflict_caddy_detected" -ne 1 ]; then
+          warn "当前未检测到可自动接入的 Caddy 服务；请重新选择"
+          continue
+        fi
+        if ! ensure_docker_for_auto_proxy; then
+          continue
+        fi
+        target_domain=$domain
+        reuse_flag=""
+        if is_ipv4 "$target_domain"; then
+          printf '\n向已有 Caddy 接入可使用新域名，或直接回车尝试以 IP 证书（%s）自动接入。\n' "$target_domain" >&2
+          printf '请输入接入域名（例如 relay.example.com；直接回车沿用 %s）：' "$target_domain" >&2
+          if ! IFS= read -r -u 3 candidate_domain; then
+            exec 3<&-
+            die "未收到完整域名输入，已取消安装；保留现有服务和配置"
+          fi
+          candidate_domain=$(normalize_address "$candidate_domain")
+          if [ -n "$candidate_domain" ]; then
+            if ! valid_address "$candidate_domain"; then
+              warn "$address_error"
+              continue
+            fi
+            target_domain=$candidate_domain
+          fi
+        fi
+        while :; do
+          status=0
+          if [ -n "$reuse_flag" ]; then
+            run_auto_proxy --mode auto --domain "$target_domain" "$reuse_flag" || status=$?
+          else
+            run_auto_proxy --mode auto --domain "$target_domain" || status=$?
+          fi
+          case "$status" in
+            0 | 3) exec 3<&-; exit 0 ;;
+            2)
+              sites_json=""
+              sites_list=()
+              if [ -z "$reuse_flag" ]; then
+                sites_json=$(run_auto_proxy --mode auto --list-sites 2>/dev/null || true)
+                if [ -n "$sites_json" ] && command -v python3 >/dev/null 2>&1; then
+                  while IFS= read -r site_line; do
+                    [ -n "$site_line" ] && sites_list+=("$site_line")
+                  done < <(printf '%s\n' "$sites_json" | python3 -c 'import json,sys
+for line in reversed(sys.stdin.read().splitlines()):
+  line = line.strip()
+  if not line.startswith("{"):
+    continue
+  try:
+    data = json.loads(line)
+  except Exception:
+    continue
+  if isinstance(data, dict) and isinstance(data.get("sites"), list):
+    for s in data["sites"]:
+      if isinstance(s, str) and s:
+        print(s)
+    break' 2>/dev/null || true)
+                fi
+              fi
+              if [ "${#sites_list[@]}" -gt 0 ]; then
+                printf '\n检测到以下已有 HTTPS 站点可直接挂载 Relay 路由（仅接管 /agent、/d/*、/healthz，保留原站点其它页面）：\n' >&2
+                for idx in "${!sites_list[@]}"; do
+                  printf '  %d) %s\n' "$((idx + 1))" "${sites_list[$idx]}" >&2
+                done
+                printf '请输入序号 [1-%d] 复用已有站点，输入新域名，或直接回车返回端口选择：' "${#sites_list[@]}" >&2
+                if ! IFS= read -r -u 3 candidate_domain; then
+                  exec 3<&-
+                  die "未收到完整输入，已取消安装；保留现有服务和配置"
+                fi
+                candidate_domain=$(printf '%s' "$candidate_domain" | tr -d '[:space:]')
+                if [ -z "$candidate_domain" ]; then
+                  break
+                elif [[ "$candidate_domain" =~ ^[1-9][0-9]*$ ]] && [ "$candidate_domain" -le "${#sites_list[@]}" ]; then
+                  target_domain=${sites_list[$((candidate_domain - 1))]}
+                  reuse_flag=--reuse-site
+                  continue
+                else
+                  candidate_domain=$(normalize_address "$candidate_domain")
+                  if ! valid_address "$candidate_domain"; then
+                    warn "$address_error"
+                    break
+                  fi
+                  target_domain=$candidate_domain
+                  reuse_flag=""
+                  continue
+                fi
+              fi
+              break
+              ;;
+            130 | 143) exec 3<&-; exit "$status" ;;
+            *) exec 3<&-; exit 1 ;;
+          esac
+        done
+        continue
+        ;;
+      s | S)
+        if [ "$conflict_stoppable" -ne 1 ]; then
+          warn "未能识别可安全停止的服务或容器；请手动停止占用进程，或改选其他端口 / g / 0"
+          continue
+        fi
+        stop_status=0
+        stop_conflicting_services "${busy_ports[@]}" || stop_status=$?
+        if [ "$stop_status" -eq 0 ]; then
+          log "冲突服务已停止，所需端口已释放，继续安装。"
+          exec 3<&-
+          return 0
+        elif [ "$stop_status" -eq 1 ]; then
+          warn "端口仍被占用，可能还有其他进程监听；请检查后重新选择。"
+          busy_ports=()
+          http_busy=0
+          allow_port=1
+          recommended=""
+          if https_port_busy "$https_port"; then
+            busy_ports+=("$https_port")
+          fi
+          if [ "$tls_mode" != files ] && http_port_busy; then
+            http_busy=1
+            if http01_required "$https_port"; then busy_ports+=(80); fi
+            allow_port=0
+            if ! http01_required 443 && ! https_port_busy 443; then
+              recommended=443
+              allow_port=1
+            fi
+          fi
+          if [ "${#busy_ports[@]}" -gt 0 ]; then
+            inspect_port_conflicts "${busy_ports[@]}"
+            print_conflict_details
+          fi
+        fi
+        continue
+        ;;
       '') choice=$recommended ;;
     esac
     if [ "$allow_port" -eq 0 ]; then
-      warn "80 端口冲突尚未解决；请输入 g 或 0"
+      if [ -n "$extra_hint" ]; then
+        warn "80 端口冲突尚未解决；请输入 ${extra_hint}g 或 0"
+      else
+        warn "80 端口冲突尚未解决；请输入 g 或 0"
+      fi
       continue
     fi
     if ! [[ "$choice" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$choice" -gt 65535 ]; then
@@ -713,10 +1152,16 @@ choose_https_port() {
 }
 
 if https_port_busy "$https_port"; then
-  choose_https_port || die "端口 $https_port 已被占用，请用 --https-port 换一个端口；脚本不会修改现有反代或防火墙"
+  choose_https_port || {
+    inspect_port_conflicts "$https_port"
+    print_conflict_details
+    die "端口 $https_port 已被占用，请用 --https-port 换一个端口；脚本不会修改现有反代或防火墙"
+  }
 fi
 if http01_required "$https_port" && http_port_busy; then
   choose_https_port || {
+    inspect_port_conflicts 80
+    print_conflict_details
     if [ "$tls_mode" = ip ]; then
       die "IP 证书签发和续期需要 80 端口，但已被占用；请用 --domain 选择域名，或用 --cert/--key 提供已有证书"
     fi
@@ -767,15 +1212,16 @@ if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
 fi
 
 fetch_file() {
-  local name=$1 tmp
+  local name=$1 tmp status=0
   tmp=$(mktemp "$INSTALL_DIR/.$name.XXXXXX")
   if [ -n "$script_dir" ] && [ -f "$script_dir/$name" ]; then
     cp "$script_dir/$name" "$tmp"
   else
-    curl -fsSL "$RAW_BASE/$name" -o "$tmp" || {
+    curl_to_file_with_local_proxy_fallback "$RAW_BASE/$name" "$tmp" "下载 $name " || status=$?
+    if [ "$status" -ne 0 ] || [ ! -s "$tmp" ]; then
       rm -f "$tmp"
       die "下载 $RAW_BASE/$name 失败"
-    }
+    fi
   fi
   chmod 644 "$tmp"
   mv "$tmp" "$INSTALL_DIR/$name"
@@ -824,9 +1270,61 @@ fi
 
 # ---------- 启动 ----------
 
+offer_docker_proxy_and_retry_compose_pull() {
+  local dropin_dir=/etc/systemd/system/docker.service.d
+  local dropin_file=$dropin_dir/http-proxy.conf
+  local proxies="" confirm=""
+  [ "$non_interactive" -eq 0 ] || return 1
+  can_retry_helper_via_local_proxy || return 1
+  command -v python3 >/dev/null 2>&1 || return 1
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [ ! -e "$dropin_file" ] && [ ! -L "$dropin_file" ] || return 1
+  proxies=$(docker info --format '{{.HTTPProxy}}|{{.HTTPSProxy}}' 2>/dev/null || true)
+  [ "$proxies" = "|" ] || return 1
+  python3 -c 'import socket, sys
+try:
+  with socket.create_connection(("127.0.0.1", 7890), timeout=0.5):
+    sys.exit(0)
+except OSError:
+  sys.exit(1)' </dev/null >/dev/null 2>&1 || return 1
+  if ! exec 3</dev/tty 2>/dev/null; then
+    return 1
+  fi
+  warn "镜像拉取失败，检测到本机代理 http://127.0.0.1:7890 可用但 Docker 守护进程未配置代理。"
+  printf '是否写入 %s 并重启 Docker 服务后重试拉取？\n' "$dropin_file" >&2
+  warn "重启 Docker 会短暂中断当前运行中的所有容器。"
+  printf '确认配置 Docker 代理并重启重试？[y/N]：' >&2
+  if ! IFS= read -r -u 3 confirm; then
+    exec 3<&-
+    return 1
+  fi
+  exec 3<&-
+  case "$confirm" in
+    y | Y) ;;
+    *) return 1 ;;
+  esac
+  if [ -L "$dropin_dir" ] || { [ -e "$dropin_dir" ] && [ ! -d "$dropin_dir" ]; }; then
+    warn "$dropin_dir 路径异常，未修改配置"
+    return 1
+  fi
+  mkdir -p -m 0755 "$dropin_dir"
+  cat >"$dropin_file" <<'PROXY_CONF'
+[Service]
+Environment="HTTP_PROXY=http://127.0.0.1:7890"
+Environment="HTTPS_PROXY=http://127.0.0.1:7890"
+Environment="NO_PROXY=localhost,127.0.0.1,::1,mirror.ccs.tencentyun.com,ccs.tencentyun.com,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+PROXY_CONF
+  chmod 0644 "$dropin_file"
+  systemctl daemon-reload
+  systemctl restart docker
+  docker compose pull
+}
+
 cd "$INSTALL_DIR"
 log "[3/4] 拉取镜像并启动服务"
-docker compose pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
+if ! docker compose pull; then
+  offer_docker_proxy_and_retry_compose_pull || die "镜像拉取失败，请检查网络或用 --image 指定镜像来源后重试"
+fi
 docker compose up -d --remove-orphans || die "服务启动失败，请在 $INSTALL_DIR 执行 docker compose logs --tail 50 caddy relay 检查日志"
 
 if [ "$https_port" = 443 ]; then
