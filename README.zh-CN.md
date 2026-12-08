@@ -31,7 +31,7 @@ Relay 服务器与 Claude Code 主机可以是不同机器。主机或 daemon �
 | 域名，自定义 HTTPS 端口，自动申请证书 | 自定义端口和 80 |
 | 使用已有证书 | 所选 HTTPS 端口；证书续期由你自己的签发流程负责 |
 
-这些端口需要可供本次部署使用。服务器已有 Nginx / Caddy 时，参考[复用已有反向代理](deploy/relay/README.md#不用-docker-部署)。
+独占部署需要这些本地端口空闲。首次在终端无参数安装遇到 80 / 443 端口占用时，脚本会自动识别占用服务，并支持自动接入受支持的 Docker / systemd Caddy（含配置备份与失败回滚）、经二次确认后停止冲突服务，或改用空闲 HTTPS 端口（如 `8443`）。详见[检测到已有配置时](deploy/relay/README.md#检测到已有配置时)与[复用已有反向代理](deploy/relay/README.md#复用已有反向代理)。
 
 ### 2. 在公网 Linux 服务器安装
 
@@ -44,7 +44,7 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 - **没有域名**：核对 IP 后按回车；探测不准时手动填写正确的公网 IPv4。
 - **有域名**：输入已解析到服务器的域名，例如 `relay.example.com`。
 
-脚本会检查本地端口、准备 Docker、启动 Relay 与 Caddy，并配置自动续期的 HTTPS。安装目录是 `/opt/claude-remote-relay/`。服务就绪后，会打印完整的 `cr relay add` 接入命令。
+脚本会检查本地端口、准备 Docker、启动 Relay 与 Caddy，并配置自动续期的 HTTPS。独占部署目录是 `/opt/claude-remote-relay/`（自动接入已有 Caddy 时独立后端目录为 `/opt/claude-remote-relay-backend/`）。服务就绪后，会打印完整的 `cr relay add` 接入命令。
 
 ### 3. 按需指定地址或证书
 
@@ -54,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash -s -- --domain relay.example.com
 ```
 
-自动化部署可用 `--non-interactive` 禁用询问；其他参数包括 `--https-port`、`--cert` / `--key`、`--auto-cert`、`--version` 和 `--image`。参数省略时沿用已有配置。
+自动化部署可用 `--non-interactive` 禁用询问，也可用 `--proxy-guide` 只读查看复用现有代理的接入步骤；其他参数包括 `--https-port`、`--cert` / `--key`、`--auto-cert`、`--version` 和 `--image`。参数省略时沿用已有配置。
 
 已有证书、自定义端口、IP 证书续期及非 Docker 部署，见[完整 Relay 配置教程](deploy/relay/README.md)。
 
@@ -89,7 +89,7 @@ cr relay add https://relay.example.com 'REPLACE_WITH_RELAY_SECRET'
 cr relay status
 ```
 
-也可以在 `cr` 首页打开「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」，分别输入地址和密钥，控制台会掩码显示密钥并报告连接结果。
+也可以在 `cr` 首页打开「配置设置 → 管理 Relay 节点」，直接添加、查看诊断状态、启停或移除 Relay 节点；添加时分别输入地址和密钥，控制台会掩码显示密钥并报告连接结果。
 
 这里填写的是 Relay 根地址，例如 `https://relay.example.com`。带 `/d/<deviceId>` 的手机访问地址由系统生成，不要用它代替 Relay 根地址。
 

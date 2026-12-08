@@ -31,7 +31,7 @@ Choose the server's public IPv4 address or your own domain. For a domain, point 
 | Domain with a custom HTTPS port and automatic certificates | The custom port and 80 |
 | Existing certificate | The chosen HTTPS port; renewal is handled by your own certificate process |
 
-The deployment needs these local ports to be available. If Nginx or Caddy already uses them, see [using an existing reverse proxy (Chinese)](deploy/relay/README.md#不用-docker-部署).
+For a standalone deployment, these local ports must be available. During an interactive first-time install, if port 80 or 443 is already in use, the installer identifies the occupying service and can automatically connect to a supported Docker or systemd Caddy setup (with backup and rollback), stop a conflicting service after confirmation, or switch to an available HTTPS port such as `8443`. See [existing proxy setups (Chinese)](deploy/relay/README.md#检测到已有配置时) and [reusing an existing reverse proxy (Chinese)](deploy/relay/README.md#复用已有反向代理).
 
 ### 2. Install on a public Linux server
 
@@ -44,7 +44,7 @@ On the first installation with no arguments and a controlling terminal, the scri
 - **Without a domain:** Check the IP and press Enter, or enter the correct public IPv4 address if detection is wrong.
 - **With a domain:** Enter the domain already pointing at the server, such as `relay.example.com`.
 
-The script checks local ports, prepares Docker, starts the Relay and Caddy, and configures HTTPS with automatic renewal. Files are installed under `/opt/claude-remote-relay/`. Once the service is ready, it prints a complete `cr relay add` command for the host.
+The script checks local ports, prepares Docker, starts the Relay and Caddy, and configures HTTPS with automatic renewal. Standalone files are installed under `/opt/claude-remote-relay/` (or `/opt/claude-remote-relay-backend/` when auto-connecting to an existing Caddy). Once the service is ready, it prints a complete `cr relay add` command for the host.
 
 ### 3. Specify an address or certificate when needed
 
@@ -54,7 +54,7 @@ To supply a known domain and skip the address prompt:
 curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash -s -- --domain relay.example.com
 ```
 
-Use `--non-interactive` to disable prompts in automation. Other options include `--https-port`, `--cert` / `--key`, `--auto-cert`, `--version`, and `--image`. Omitted options retain existing settings.
+Use `--non-interactive` to disable prompts in automation, or `--proxy-guide` to print read-only steps for reusing an existing reverse proxy. Other options include `--https-port`, `--cert` / `--key`, `--auto-cert`, `--version`, and `--image`. Omitted options retain existing settings.
 
 See the [full Relay configuration guide (Chinese)](deploy/relay/README.md) for existing certificates, custom ports, IP certificate renewal, and deployment without Docker.
 
@@ -89,7 +89,7 @@ cr relay add https://relay.example.com 'REPLACE_WITH_RELAY_SECRET'
 cr relay status
 ```
 
-You can also open **配置设置 → 管理 Relay 节点 → 添加 Relay 节点** (Settings → Manage Relay → Add Relay) in `cr`. Enter the address and secret separately; the console masks the secret and reports the connection result.
+You can also open **配置设置 → 管理 Relay 节点** (Settings → Manage Relay) in `cr` to add, inspect, toggle, or remove Relay nodes. When adding a node, enter the address and secret separately; the console masks the secret and reports the connection result.
 
 Use the Relay root URL, such as `https://relay.example.com`. The system generates the phone URL ending in `/d/<deviceId>`; do not use that phone URL as the Relay root URL.
 
