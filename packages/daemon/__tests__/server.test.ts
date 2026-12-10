@@ -31,6 +31,7 @@ import { DaemonServer, type RelayStatus } from "../src/server.js";
 import { resolveSessionFile } from "../src/session-files.js";
 import type { SubagentRoleCatalog } from "../src/subagent-roles.js";
 import { ActivityTracker, type ActivityTrackerOptions } from "../src/watch/activity.js";
+import type { EmbeddedTailscaleControl, EmbeddedTailscaleStatus } from "../src/tailscale/embedded.js";
 import { CliExitReleaser, readLiveCliSessions } from "../src/watch/cli-presence.js";
 import { SessionWatcher } from "../src/watch/watcher.js";
 import type { ProjectCatalog } from "../src/transcript/projects.js";
@@ -155,6 +156,7 @@ async function startHarness(
   sessionOperations?: SessionOperations,
   e2eePrivateKeyB64?: string,
   liveActivityFetch?: typeof fetch,
+  embeddedTailscale?: EmbeddedTailscaleControl,
 ): Promise<Harness> {
   const root = await mkdtemp(join(tmpdir(), "claude-remote-it-"));
   const settingsPath = join(root, "settings.json");
@@ -218,6 +220,7 @@ async function startHarness(
     ...(reloadRelays === undefined ? {} : { reloadRelays }),
     ...(tailscaleServeUrl === undefined ? {} : { tailscaleServeUrl }),
     ...(sessionOperations === undefined ? {} : { sessionOperations }),
+    ...(embeddedTailscale === undefined ? {} : { embeddedTailscale }),
     ...(pushDevices && liveActivityFetch ? {
       pushDevices, liveActivityPush: new LiveActivityPush(pushDevices, "https://push.example.com", liveActivityFetch),
     } : {}),
@@ -690,6 +693,7 @@ test("TCP loopback: all admin paths return 404, regardless of Bearer or proxy he
   for (const [method, path] of [
     ["GET", "/api/pair-info"], ["GET", "/api/pair-qr.svg"],
     ["POST", "/api/channels/refresh"], ["POST", "/api/relay/reload"],
+    ["GET", "/api/tailscale/status"], ["POST", "/api/tailscale/login"], ["POST", "/api/tailscale/off"],
   ] as const) {
     for (const init of [{ method }, authed({ method }), { method, headers: { "x-forwarded-for": "203.0.113.7" } }, { method: "OPTIONS" }]) {
       const res = await fetch(`${harness.base}${path}`, init);
@@ -780,6 +784,69 @@ test("配置 Serve 后在线手机收到 channels，同步新地址，代理无�
   assert.deepEqual(await res.json(), { bases: [serve], relays: [], daemonId: DAEMON_ID });
   const pair = await h.admin("/api/pair-info");
   assert.deepEqual(JSON.parse(pair.body.toString()), { bases: [serve], token: TOKEN, daemonId: DAEMON_ID });
+});
+
+test("内置 Tailscale：端点只在本机管理与 relay 拦截内，running 时同一地址进入配对码与 connect-info", async (t) => {
+  let status: EmbeddedTailscaleStatus = { state: "disabled", enabled: false };
+  // 真实的 EmbeddedTailscale 在地址变化时回调 server.notifyChannelsChanged()；这里用同样的接线。
+  let notify = (): void => {};
+  const control: EmbeddedTailscaleControl = {
+    status: () => ({ ...status }),
+    login: () => {
+      status = { state: "running", enabled: true, base: "http://100.101.102.103:8787", authURL: "https://login.tailscale.com/a/abc123" };
+      notify();
+      return { ...status };
+    },
+    disable: () => {
+      status = { state: "disabled", enabled: false };
+      notify();
+      return { ...status };
+    },
+  };
+  const h = await startHarness(undefined, {}, undefined, undefined, undefined, undefined, undefined, control);
+  t.after(() => h.dispose());
+  notify = () => h.server.notifyChannelsChanged();
+
+  // 未接线的 daemon 明确返回不支持；路径仍然只存在于本机管理 Socket。
+  assert.deepEqual(JSON.parse((await harness.admin("/api/tailscale/status")).body.toString()), { error: "not_supported" });
+
+  const initial = await h.admin("/api/tailscale/status");
+  assert.equal(initial.status, 200);
+  assert.deepEqual(JSON.parse(initial.body.toString()), { state: "disabled", enabled: false });
+  assert.equal((await h.admin("/api/tailscale/status", "GET", { "x-forwarded-for": "203.0.113.7" })).status, 403);
+  assert.equal((await h.admin("/api/tailscale/status", "POST")).status, 404);
+  assert.equal((await h.admin("/api/tailscale/login", "GET")).status, 404);
+
+  const sink = new FrameSink(h.wsUrl());
+  t.after(() => sink.close());
+  await sink.open();
+  const channelEvents = (): number => sink.frames.filter((frame) => frame.type === "channels").length;
+  const waitChannels = async (expected: number): Promise<void> => {
+    for (let attempt = 0; channelEvents() < expected && attempt < 300; attempt++) await delay(10);
+    assert.equal(channelEvents(), expected);
+  };
+
+  const login = await h.admin("/api/tailscale/login", "POST");
+  assert.equal(login.status, 200);
+  const payload = JSON.parse(login.body.toString()) as EmbeddedTailscaleStatus;
+  assert.equal(payload.base, "http://100.101.102.103:8787");
+  assert.equal(payload.authURL, "https://login.tailscale.com/a/abc123");
+  await waitChannels(1);
+
+  const info = await (await fetch(`${h.base}/api/connect-info`, authed())).json() as { bases: string[]; relays: unknown[] };
+  assert.equal(info.bases.includes("http://100.101.102.103:8787"), true);
+  assert.equal(JSON.stringify(info).includes("login.tailscale.com"), false);
+  const pair = JSON.parse((await h.admin("/api/pair-info")).body.toString()) as { bases: string[] };
+  assert.equal(pair.bases.includes("http://100.101.102.103:8787"), true);
+  const qr = (await h.admin("/api/pair-qr.svg")).body.toString();
+  assert.match(qr, /^<svg\b/);
+  assert.equal(qr.includes("login.tailscale.com"), false);
+
+  const off = await h.admin("/api/tailscale/off", "POST");
+  assert.deepEqual(JSON.parse(off.body.toString()), { state: "disabled", enabled: false });
+  await waitChannels(2);
+  const after = await (await fetch(`${h.base}/api/connect-info`, authed())).json() as { bases: string[] };
+  assert.equal(after.bases.includes("http://100.101.102.103:8787"), false);
 });
 
 test("session rename and fork use the official SDK and publish immediately readable summaries", async (t) => {

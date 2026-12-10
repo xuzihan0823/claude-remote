@@ -22,6 +22,7 @@ import {
 } from "./commands.js";
 import { ensureDaemon, makeContext, resumeInTerminal, type Context } from "./daemon-control.js";
 import { loadCliEnv } from "./env.js";
+import { cmdTailscale } from "./tailscale-embedded.js";
 import { App, type TuiExit, type View } from "./tui/App.js";
 import { realDeps } from "./tui/deps.js";
 import { createMouseScrollStdin } from "./tui/mouse-scroll.js";
@@ -124,6 +125,8 @@ export async function main(argv: string[], binPath: string): Promise<void> {
         return await cmdConfig(ctx, args);
       case "relay":
         return await cmdRelay(ctx, args);
+      case "tailscale":
+        return await cmdTailscale(ctx, args);
       case "ls":
         return await cmdLs(ctx, args);
       case "search":

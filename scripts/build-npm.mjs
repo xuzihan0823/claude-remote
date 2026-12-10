@@ -6,10 +6,11 @@
 // workspace 包（@claude-remote/*）打进 bundle；第三方依赖保持 external，作为 dependencies 由 npm 安装
 // （Ink/yoga 的 wasm、Agent SDK 自带的 claude CLI 都不适合打包）。
 //
-// 用法：node scripts/build-npm.mjs [--name <npm 包名>]
+// 用法：node scripts/build-npm.mjs [--name <npm 包名>] [--with-tailscale]
 //   发布：cd dist/npm && npm publish --access public
 
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -71,6 +72,39 @@ await build({
   logLevel: "warning",
   legalComments: "none",
 });
+if (process.argv.includes("--with-tailscale")) {
+  const cwd = join(root, "packages", "tailscale-helper");
+  const goRoot = execFileSync("go", ["env", "GOROOT"], { cwd, encoding: "utf8" }).trim();
+  const licenseSources = new Map([["go-stdlib", goRoot]]);
+  const moduleFormat = '{{with .Module}}{{if not .Main}}{{.Path}}{{"\t"}}{{.Dir}}{{end}}{{end}}';
+
+  for (const [nodeArch, goArch] of [["arm64", "arm64"], ["x64", "amd64"]]) {
+    const directory = join(out, "dist", "bin", `darwin-${nodeArch}`);
+    const env = { ...process.env, GOOS: "darwin", GOARCH: goArch, CGO_ENABLED: "0" };
+    mkdirSync(directory, { recursive: true });
+    execFileSync("go", ["build", "-mod=readonly", "-trimpath", "-o", join(directory, "cr-tailscale-helper"), "."], {
+      cwd, env, stdio: "inherit",
+    });
+    const modules = execFileSync("go", ["list", "-mod=readonly", "-deps", "-f", moduleFormat, "."], {
+      cwd, env, encoding: "utf8",
+    });
+    for (const line of modules.split("\n").filter(Boolean)) {
+      const [name, directory] = line.split("\t");
+      licenseSources.set(name, directory);
+    }
+  }
+
+  for (const [name, source] of licenseSources) {
+    const destination = join(out, "dist", "licenses", name);
+    const notices = readdirSync(source, { withFileTypes: true }).filter((file) => file.isFile()
+      && /^(licen[sc]e|copying|notice|patents|copyright)([._-]|$)/i.test(file.name));
+    if (!notices.some((file) => /^(licen[sc]e|copying)([._-]|$)/i.test(file.name))) {
+      throw new Error(`Go dependency license unavailable: ${name}`);
+    }
+    mkdirSync(destination, { recursive: true });
+    for (const file of notices) cpSync(join(source, file.name), join(destination, file.name));
+  }
+}
 
 
 const version = rootPkg.version;
