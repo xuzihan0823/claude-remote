@@ -82,10 +82,18 @@ export function enumeratePairBases(port: number): string[] {
   return [...new Set(addresses)].map((address) => `http://${address}:${port}`);
 }
 
-/** 配对和地址同步共用。Serve 已启用时，回环监听无需向手机发布无法直连的地址。 */
-export function pairBases(port: number, relayBases: string[] = [], serve?: { base: string; loopbackOnly: boolean }): string[] {
+/**
+ * 配对和地址同步共用。Serve 已启用时，回环监听无需向手机发布无法直连的地址。
+ * `embeddedBase` 是内置 Tailscale 节点在 running 时才存在的唯一地址，由 daemon 校验后传入。
+ */
+export function pairBases(port: number, relayBases: string[] = [], serve?: { base: string; loopbackOnly: boolean }, embeddedBase?: string): string[] {
   const direct = serve?.loopbackOnly ? [] : enumeratePairBases(port);
-  return [...new Set([...(serve === undefined ? [] : [serve.base]), ...direct, ...relayBases])];
+  return [...new Set([
+    ...(serve === undefined ? [] : [serve.base]),
+    ...(embeddedBase === undefined ? [] : [embeddedBase]),
+    ...direct,
+    ...relayBases,
+  ])];
 }
 
 export function pairPayload(info: PairInfo): string {

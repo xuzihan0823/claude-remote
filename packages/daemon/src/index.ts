@@ -11,6 +11,7 @@ import { mkdir } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 
 import { InteractionManager, InteractionStore } from "@claude-remote/interactions";
@@ -24,6 +25,7 @@ import { ApprovalBridge, LiveActivityPush, TurnRunner, createNotifier, type Acti
 import { createApnsNotifier } from "./run/apns-notifier.js";
 import { PushDevices } from "./run/push-devices.js";
 import { DaemonServer } from "./server.js";
+import { EmbeddedTailscale } from "./tailscale/embedded.js";
 import { ActivityTracker } from "./watch/activity.js";
 import { CliExitReleaser, readLiveCliSessions } from "./watch/cli-presence.js";
 import { SessionWatcher } from "./watch/watcher.js";
@@ -120,6 +122,16 @@ async function main(): Promise<void> {
   });
 
   const relays = new RelayManager();
+  // 先建好管理器，地址发布依赖 server 的实时状态；子进程等 listen() 之后才启动。
+  const embeddedTailscale = new EmbeddedTailscale({
+    dataDir: config.dataDir,
+    daemonId: config.daemonId,
+    listener: () => server.address(),
+    onBaseChange: () => server.notifyChannelsChanged(),
+    // 入口目录：打包后是 dist/，助手在 dist/bin/darwin-<arch>/ 下；源码运行用仓库根的构建产物。
+    helperBaseDir: dirname(fileURLToPath(import.meta.url)),
+    log: (message) => console.warn(message),
+  });
 
   server = new DaemonServer({
     config,
@@ -136,6 +148,7 @@ async function main(): Promise<void> {
     tailscaleServeUrl: () => readTailscaleServeUrl(envFile ?? ".env"),
     relayStatuses: () => relays.statuses(),
     reloadRelays: () => relays.reload(readRelaySettings(envFile)),
+    embeddedTailscale,
   });
 
   await relays.reload(config.relays);
@@ -146,6 +159,12 @@ async function main(): Promise<void> {
   relays.start({ host, port });
   if (config.relays.length === 0) console.log("relay: 未启用");
   for (const settings of config.relays) console.log(`relay: 已启用，正在连接（手机地址 ${relayBase(settings)}）`);
+  // 业务端口此时已真正绑定：target 和发布的端口都是实际值，子进程才启动。
+  embeddedTailscale.start();
+  const embeddedStatus = embeddedTailscale.status();
+  if (embeddedStatus.enabled) {
+    console.log(`内置 Tailscale: ${embeddedStatus.state}${embeddedStatus.base === undefined ? "" : `（${embeddedStatus.base}）`}`);
+  }
 
   // 配对引导：候选地址 + 终端二维码（iPhone 相机扫码即可配对，见 docs/pairing-plan.md §3.4）
   const pairInfo = server.pairInfo;
@@ -168,6 +187,11 @@ async function main(): Promise<void> {
     console.log(`${signal} received, shutting down…`);
     void (async () => {
       cliExitReleaser.stop();
+      try {
+        await embeddedTailscale.close();
+      } catch (error) {
+        console.error("embedded tailscale stop failed:", error);
+      }
       const closingServer = server.close().catch((error: unknown) => {
         console.error("server close failed:", error);
       });

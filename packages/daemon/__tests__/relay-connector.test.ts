@@ -327,6 +327,7 @@ test("本机管理端点经 relay 一律 403（含 ./ 变体），管理 Socket 
     ["GET", "/api/pair-info"], ["GET", "/api/pair-qr.svg"], ["GET", "/api/pair-info?x=1"],
     ["GET", "/api/./pair-info"], ["GET", "/api/%2e/pair-qr.svg"],
     ["POST", "/api/channels/refresh"], ["POST", "/api/relay/reload"],
+    ["GET", "/api/tailscale/status"], ["POST", "/api/tailscale/login"], ["POST", "/api/tailscale/off"],
   ] as const) {
     const res = await request(`${phoneBase}${path}`, { method, headers: bearer });
     assert.equal(res.status, 403, path);

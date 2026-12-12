@@ -39,6 +39,7 @@ import {
 } from "./session-files.js";
 import { readStaticExtensions, type StaticExtensionPaths } from "./static-extensions.js";
 import { SubagentRoleError } from "./subagent-roles.js";
+import type { EmbeddedTailscaleControl } from "./tailscale/embedded.js";
 import { StreamBuffer } from "./run/stream-buffer.js";
 import type { ContextReport, SideChatExchange } from "./run/p1.js";
 import { validExtensionName, type ExtensionAction, type ExtensionRequest } from "./run/extensions.js";
@@ -109,6 +110,8 @@ export interface DaemonServerOptions {
   relayStatuses?: () => RelayStatus[];
   /** 仅本机：重读 RELAY_* 并按地址增删连接；缺省表示不支持热加载（旧版本或嵌入方）。 */
   reloadRelays?: () => Promise<RelayStatus[]>;
+  /** 内置 Tailscale 节点（可选、默认关闭）；缺省表示该运行形态不提供。 */
+  embeddedTailscale?: EmbeddedTailscaleControl;
 }
 
 export interface RelayStatus {
@@ -254,7 +257,14 @@ export class DaemonServer {
     const addr = this.#http.address();
     const host = addr !== null && typeof addr !== "string" ? addr.address : this.#options.config.host;
     const serve = base === undefined ? undefined : { base, loopbackOnly: isLoopbackAddress(host) };
-    return pairBases(this.#pairPort, relayBases, serve);
+    // 内置 Tailscale 只在 running 时给出地址；节点退出后这里立刻回到 undefined。
+    return pairBases(this.#pairPort, relayBases, serve, this.#options.embeddedTailscale?.status().base);
+  }
+
+  /** 通道地址出现、变化或清除时通知在线手机重新拉取 connect-info。 */
+  notifyChannelsChanged(): void {
+    if (this.#closed) return;
+    this.#broadcastAll({ type: "channels" });
   }
 
   /** 实际监听地址（测试用 port 0）。 */
@@ -682,6 +692,46 @@ export class DaemonServer {
     }
     if (req.method === "POST" && path === "/api/relay/reload") {
       await this.#handleRelayReload(req, res);
+      return;
+    }
+    if (path.startsWith("/api/tailscale/") && (req.method === "GET" || req.method === "POST")) {
+      await this.#handleEmbeddedTailscale(req, res, path);
+      return;
+    }
+    this.#json(res, 404, { error: "not_found" });
+  }
+
+  /**
+   * 仅本机：可选的内置 Tailscale 节点。
+   * 授权地址只在本机管理端点返回，业务接口、配对信息和 relay 响应都不含它。
+   */
+  async #handleEmbeddedTailscale(req: IncomingMessage, res: ServerResponse, path: string): Promise<void> {
+    const control = this.#options.embeddedTailscale;
+    if (control === undefined) {
+      this.#json(res, 404, { error: "not_supported" });
+      return;
+    }
+    if (path === "/api/tailscale/status" && req.method === "GET") {
+      this.#json(res, 200, control.status());
+      return;
+    }
+    if (path === "/api/tailscale/login" && req.method === "POST") {
+      req.resume();
+      try {
+        this.#json(res, 200, control.login());
+      } catch (error) {
+        this.#json(res, 500, { error: "tailscale_unavailable", message: (error as Error).message });
+      }
+      return;
+    }
+    if (path === "/api/tailscale/off" && req.method === "POST") {
+      req.resume();
+      try {
+        this.#json(res, 200, control.disable());
+      } catch (error) {
+        // 标记没删掉就不能声称已关闭：重启会重新启用，必须让 CLI 看到失败。
+        this.#json(res, 500, { error: "tailscale_off_failed", message: (error as Error).message });
+      }
       return;
     }
     this.#json(res, 404, { error: "not_found" });

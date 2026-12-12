@@ -119,6 +119,18 @@ export interface ConnectInfo {
   daemonId?: string;
 }
 
+/**
+ * 内置 Tailscale 节点状态（daemon 本机管理端点）。
+ * `authURL` 只在 login 期间由本机管理端点给出，配对码、connect-info 和 relay 都不会返回它。
+ */
+export interface TailscaleStatus {
+  state: "disabled" | "starting" | "needs-login" | "needs-approval" | "running" | "stopped" | "unavailable";
+  enabled: boolean;
+  base?: string;
+  authURL?: string;
+  error?: string;
+}
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -206,6 +218,19 @@ export class AdminApi {
 
   reloadRelay(signal?: AbortSignal): Promise<{ relays: RelayStatus[] }> {
     return this.#json("POST", "/api/relay/reload", signal);
+  }
+
+  tailscaleStatus(signal?: AbortSignal): Promise<TailscaleStatus> {
+    return this.#json("GET", "/api/tailscale/status", signal);
+  }
+
+  /** 选择启用并（重新）启动内置节点；授权地址只出现在这个端点的响应里。 */
+  tailscaleLogin(signal?: AbortSignal): Promise<TailscaleStatus> {
+    return this.#json("POST", "/api/tailscale/login", signal);
+  }
+
+  tailscaleOff(signal?: AbortSignal): Promise<TailscaleStatus> {
+    return this.#json("POST", "/api/tailscale/off", signal);
   }
 }
 

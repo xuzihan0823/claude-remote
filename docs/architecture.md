@@ -29,10 +29,10 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 - HTTP 和 WebSocket upgrade 继续使用 `BRIDGE_TOKEN` 鉴权。配置 `DAEMON_E2EE_PRIVATE_KEY` 后，客户端须在发送 WS 应用消息前完成 E2EE v1 握手。Mac 不开公网端口。
 - 审批和问答遇到超时、断线、daemon 重启或异常时一律拒绝。MCP elicitation 在这些情况下返回 `cancel`。
-- Daemon 的本机管理监听提供 `GET /api/pair-info`、`GET /api/pair-qr.svg`、`POST /api/channels/refresh` 和 `POST /api/relay/reload`。这些接口依赖操作系统访问控制，CLI 和 TUI 通过该监听读取配对信息、刷新通道和热加载 relay。
+- Daemon 的本机管理监听提供 `GET /api/pair-info`、`GET /api/pair-qr.svg`、`POST /api/channels/refresh`、`POST /api/relay/reload`，以及可选内置 Tailscale 的 `GET /api/tailscale/status`、`POST /api/tailscale/login`、`POST /api/tailscale/off`。这些接口依赖操作系统访问控制，CLI 和 TUI 通过该监听读取配对信息、刷新通道、热加载 relay 和管理内置节点。
 - macOS / Linux 默认在配置文件旁的 `.data/admin.sock` 监听。目录归 daemon 用户所有且权限为 `0700`，Socket 监听后显式设为 `0600`。Windows 使用按 `.data` 路径派生的本机 Named Pipe `\\.\pipe\claude-remote-admin-<hash>`，沿用系统默认访问控制。
 - `ADMIN_SOCKET_PATH` 可在进程环境或配置文件中覆盖，进程环境优先。Unix 相对路径以配置文件所在目录为基准，自定义父目录须归运行用户所有且权限为 `0700`。路径上限含末尾 NUL，macOS 为 104 字节，Linux 为 108 字节。Daemon 持有 Socket 旁 `.lock` 文件的系统锁，只在探测连接被拒绝且文件仍为原 Socket 时清理残留。正常关闭后由 Node 移除 Socket，系统锁随进程退出自动释放。
-- TCP 对这四条路径统一返回 `404`，包括无代理头的 `127.0.0.1` 请求与携带有效 Bearer token 的请求。将 TCP 端口交给反向代理或隧道仍遵循这一边界。Relay connector 的 `PAIR_PATHS` 在路径规范化后提前返回 `403`。新增本机管理接口时加入共享的 `ADMIN_PATHS`，使 TCP 和 relay 同时拦截。
+- TCP 对这些路径统一返回 `404`，包括无代理头的 `127.0.0.1` 请求与携带有效 Bearer token 的请求。将 TCP 端口交给反向代理或隧道仍遵循这一边界。Relay connector 的 `PAIR_PATHS` 在路径规范化后提前返回 `403`。新增本机管理接口时加入共享的 `ADMIN_PATHS`，使 TCP 和 relay 同时拦截。
 
 ## iOS 通知
 
@@ -65,6 +65,16 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 - 「一键配置 Tailscale」与 `cr pair --tailscale` 先从本机管理 Socket 的配对信息检测 Tailscale IPv4 直连地址，用现有 token 请求健康检查并校验 `daemonId`。直连可用时直接完成，不要求 CLI 或 HTTPS 授权，也不更改监听地址或 Serve 配置；直连不可用时沿用私有 HTTPS Serve 配置流程，将地址保存并由配对码与 `connect-info` 共同发布。daemon 只监听回环时，启用 Serve 后省略局域网和 Tailscale IP 直连地址。两种路径均通过管理 Socket 调用 `POST /api/channels/refresh`，通知在线手机同步地址。
 - `daemonId` 是用于多端配对设备去重的安装标识。daemon 启动或 `cr setup` 首次需要时生成随机 UUID，保存在配置文件同目录的 `.data/DAEMON_ID`。进程环境或配置文件可显式设置 `DAEMON_ID`，有效值统一为小写。标识与 token、relay 密钥、主机名和通道地址独立，重启及 token 轮换后保持稳定。
 - `GET /api/health` 和 `GET /api/connect-info` 鉴权后返回 `daemonId`。本机 `GET /api/pair-info` 和配对 URI 发布同一个值。URI 保留 `v=1` 并追加 `&daemonId=<uuid>`，旧客户端可忽略这个参数。
+
+## 内置 Tailscale（可选）
+
+- 默认关闭。`cr tailscale login` 经本机管理 Socket 选择启用并启动节点，`cr tailscale status` 查看状态，`cr tailscale off` 关闭并清除地址；就绪后 `cr pair` 的二维码自动带上发布地址，`cr pair --tailscale` 与系统 Tailscale Serve 流程保持不变。
+- 选择标记在 daemon 数据目录的 `TAILSCALE_EMBEDDED`（`0600`，内容 `on`），节点身份在 `tailscale/`（`0700`，由助手写入）。重启复用同一身份；`off` 删除标记，重启后仍关闭。`DAEMON_ID`、`BRIDGE_TOKEN`、relay 密钥与配对 URI 的 `v=1` 契约都不受该功能影响。
+- 子进程只在业务 TCP 真正绑定后启动，参数为 `--state-dir <数据目录>/tailscale --hostname claude-remote-<daemonId 前 8 位> --target <本机目标> --port <实际业务端口>`。目标取 `server.address()` 的实际监听地址：通配地址（`0.0.0.0`、`::`）和 `localhost` 都换成回环字面地址，字面 IPv6 加方括号，保证交给助手的是可直接拨号的字面端点。子进程环境只含 `PATH`、`TMPDIR` 等运行必需项，不继承 `BRIDGE_TOKEN`、relay 密钥或其它凭据。
+- IPC：stdin 关闭（EOF）表示干净退出；stdout 逐行输出 JSON 快照，状态限于 `starting`、`needs-login`、`needs-approval`、`running`、`stopped`、`unavailable`，可选 `authURL` 与 `ipv4`。非法 JSON、未知状态、超过 8 KiB 的行、非官方授权链接以及不属于 `100.64/10` 的 IPv4 一律丢弃。daemon 退出时先 EOF，5 秒后 SIGTERM，再 2 秒后 SIGKILL；子进程异常退出时立即清除地址，并按 1 秒起、上限 30 秒的指数退避重启；助手不可执行（`ENOENT`）或没有找到可执行文件时停在 `unavailable`，等待下次 `login`。
+- 只有 `running` 且拿到合法 `100.64/10` 地址时才发布唯一一个 `http://<ipv4>:<业务端口>`，与 Serve 地址、直连地址和 relay 地址去重后进入 `GET /api/pair-info`、配对 URI/二维码和 `GET /api/connect-info`。地址出现、变化或清除时向全部已鉴权连接广播 `{ "type": "channels" }`（启用 E2EE 时走加密应用帧），手机重新拉取 `connect-info`；节点退出、`off` 或不可用时地址立即从两个接口消失。
+- 助手可执行文件按固定候选查找（不逐级向上搜索）：`CR_TAILSCALE_HELPER`（必须绝对路径，开发/测试显式覆盖）→ daemon 入口目录旁的 `bin/darwin-<arch>/cr-tailscale-helper`（打包后即 `dist/bin/darwin-<arch>/`）→ 入口在 `dist/chunks/` 时的同级 `dist/bin/...` → 源码运行时的仓库根 `dist/npm/dist/bin/darwin-<arch>/cr-tailscale-helper`。非 macOS 视为不可用。`pnpm build:npm --with-tailscale` 用 Go 1.27.4 编译 Apple Silicon 和 Intel 助手，并在 `dist/licenses/` 收录 Go 依赖的许可证。
+- 新增的本机管理端点 `GET /api/tailscale/status`、`POST /api/tailscale/login`、`POST /api/tailscale/off` 已加入 `ADMIN_PATHS`：TCP 一律 `404`，relay connector 按 `PAIR_PATHS` 拒绝 `403`，带代理头访问返回 `403 admin_socket_only`。设备授权链接只出现在这三个端点的响应里，业务接口、配对码、`connect-info` 与 relay 转发都不携带它。没有接入实现的运行形态返回 `404 not_supported`。
 
 ## 手机端多通道
 

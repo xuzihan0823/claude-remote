@@ -8,6 +8,9 @@ export const ADMIN_PATHS: ReadonlySet<string> = new Set([
   "/api/pair-qr.svg",
   "/api/channels/refresh",
   "/api/relay/reload",
+  "/api/tailscale/status",
+  "/api/tailscale/login",
+  "/api/tailscale/off",
 ]);
 
 function ensurePrivateParent(path: string, dataDir: string): void {
