@@ -836,8 +836,11 @@ test("内置 Tailscale：端点只在本机管理与 relay 拦截内，running �
   const info = await (await fetch(`${h.base}/api/connect-info`, authed())).json() as { bases: string[]; relays: unknown[] };
   assert.equal(info.bases.includes("http://100.101.102.103:8787"), true);
   assert.equal(JSON.stringify(info).includes("login.tailscale.com"), false);
-  const pair = JSON.parse((await h.admin("/api/pair-info")).body.toString()) as { bases: string[] };
+  assert.ok(!("embeddedTailscaleBase" in info));
+  const pair = JSON.parse((await h.admin("/api/pair-info")).body.toString()) as { bases: string[]; embeddedTailscaleBase?: string };
   assert.equal(pair.bases.includes("http://100.101.102.103:8787"), true);
+  assert.equal(pair.embeddedTailscaleBase, payload.base);
+  assert.ok(!("authURL" in pair));
   const qr = (await h.admin("/api/pair-qr.svg")).body.toString();
   assert.match(qr, /^<svg\b/);
   assert.equal(qr.includes("login.tailscale.com"), false);
@@ -847,6 +850,7 @@ test("内置 Tailscale：端点只在本机管理与 relay 拦截内，running �
   await waitChannels(2);
   const after = await (await fetch(`${h.base}/api/connect-info`, authed())).json() as { bases: string[] };
   assert.equal(after.bases.includes("http://100.101.102.103:8787"), false);
+  assert.ok(!("embeddedTailscaleBase" in h.server.pairInfo));
 });
 
 test("session rename and fork use the official SDK and publish immediately readable summaries", async (t) => {

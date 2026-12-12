@@ -111,6 +111,8 @@ async function findDirectBase(ctx: Context, token: string, signal?: AbortSignal)
   if (!info.daemonId) return undefined;
   for (const base of info.bases) {
     signal?.throwIfAborted();
+    // tsnet 的地址不属于系统网卡，系统网络里的相同 IP 可能属于另一台主机。
+    if (base === info.embeddedTailscaleBase) continue;
     try {
       const url = new URL(base);
       if (url.protocol !== "http:" || !isIPv4(url.hostname) || !isTailscaleAddress(url.hostname)

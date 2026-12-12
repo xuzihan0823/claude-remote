@@ -11,6 +11,7 @@ import { describeRelayError, relayUrlForBase, snapshotRelayLine } from "../relay
 import type { TuiExit } from "./App.js";
 import { ActionBar, type MenuAction } from "./ActionBar.js";
 import { sortChannels } from "./channels.js";
+import { EmbeddedSetup } from "./EmbeddedSetup.js";
 import type { ConfigKey, ConfigValue, DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
 import { useMouseScroll } from "./mouse-scroll.js";
 import { RelayForm } from "./RelayForm.js";
@@ -29,7 +30,8 @@ const titles: Record<SettingsTab, string> = {
 
 type SettingsControls = {
   deps: TuiDeps;
-  openPair: (base?: string) => void;
+  openPair: (base?: string, embedded?: true) => void;
+  requireEmbedded: boolean;
   done: () => void;
   diagnose: () => void;
   chooseConnection: () => void;
@@ -73,9 +75,12 @@ const guidedActions = [
   { action: "lan", label: "同一局域网", hint: "连接同一 Wi-Fi，设置主机监听地址" },
   { action: "relay", label: "自建中转 · Relay", hint: "添加或管理自己的 Relay 服务器" },
 ] as const;
+const builtIn = { action: "embedded" as const, label: "内置 Tailscale", hint: "Mac 无需安装客户端，授权后扫码" };
+const systemClient = { action: "tailscale" as const, label: "系统 Tailscale", hint: "使用已安装的客户端，自动检测直连或 HTTPS Serve" };
 const resetToken = { action: "token" as const, label: "重置 token", hint: "生成新的访问凭据；旧令牌会失效，已配对手机需重新扫码" };
 
 type ConfigSelectable =
+  | typeof builtIn
   | (typeof connectionActions)[number]
   | (typeof guidedActions)[number]
   | ConfigValue
@@ -108,7 +113,7 @@ function ConfigTab(props: SettingsControls & {
   const { guided, deps, snap, width, rows, active, close, commands, help, registerCtrlC, flash, finish, refresh, popover } = props;
   const [values, setValues] = useState(deps.config.read);
   const [index, setIndex] = useState(0);
-  const [connection, setConnection] = useState<"tailscale" | "relay" | "lan">();
+  const [connection, setConnection] = useState<"embedded" | "tailscale" | "relay" | "lan">();
   const [editing, setEditing] = useState<string>();
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -138,16 +143,21 @@ function ConfigTab(props: SettingsControls & {
         selectables.push(entry);
       }
     };
-    if (guided) {
-      pushSection("选择连接方式", [...guidedActions]);
-    } else {
-      pushSection("远程连接", connectionActions);
+    const routes = guided ? [...guidedActions] : connectionActions;
+    const node = snap?.embedded;
+    const note = node?.helperMissing ? "未安装助手" : node?.base ? "已就绪"
+      : node?.enabled ? "已启用" : guided && node ? "推荐" : "";
+    const embedded = { ...builtIn, label: note ? builtIn.label + "  ·  " + note : builtIn.label,
+      hint: node?.helperMissing ? "当前安装包缺少节点助手，可使用系统客户端" : node?.enabled ? "查看节点、扫码或关闭" : builtIn.hint };
+    pushSection(guided ? "选择连接方式" : "远程连接",
+      deps.embedded ? [embedded, systemClient, ...routes.filter((item) => item.action !== "tailscale")] : routes);
+    if (!guided) {
       pushSection("服务与网络", network);
       pushSection("通知与运行", other);
       pushSection("安全", [resetToken]);
     }
     return { rowsList: builtRows, items: selectables };
-  }, [values, guided]);
+  }, [values, guided, deps.embedded, snap?.embedded]);
 
   const selectedIndex = Math.min(index, Math.max(0, items.length - 1));
   const selected = items[selectedIndex]!;
@@ -244,6 +254,7 @@ function ConfigTab(props: SettingsControls & {
       }} />
     );
   }
+  if (connection === "embedded" && deps.embedded) return <EmbeddedSetup {...props} node={deps.embedded} close={back} />;
   if (connection === "tailscale") return <TailscaleSetup {...props} close={back} />;
   if (connection === "relay") return <RelayTab {...props} close={back} guided={guided} initialAction={undefined} refresh={refresh} />;
   if (confirm) {
@@ -284,10 +295,10 @@ function ConfigTab(props: SettingsControls & {
         const actionItem = "action" in row.item ? row.item : undefined;
         if (guided && actionItem) {
           return (
-            <Box key={actionItem.action} marginY={rows >= 19 ? 1 : 0} flexDirection="column">
+            <Box key={actionItem.action} marginTop={rows >= 17 && !popover ? 1 : 0} flexDirection="column">
               <Selection active={current && active}>
                 <Text bold={current} {...(current ? { color: theme.highlight } : {})} wrap="truncate-end">{actionItem.label}</Text>
-                {rows >= 13 && <Hint>{actionItem.hint}</Hint>}
+                {rows >= 14 && !popover && <Hint>{actionItem.hint}</Hint>}
               </Selection>
             </Box>
           );
@@ -295,7 +306,7 @@ function ConfigTab(props: SettingsControls & {
         const item = actionItem ? undefined : (row.item as ConfigValue);
         const isRelayRow = actionItem?.action === "relay";
         return (
-          <Selection key={actionItem ? actionItem.label : item!.field.key} active={current}>
+          <Selection key={actionItem ? actionItem.action : item!.field.key} active={current}>
             <Box>
               <Text color={current ? theme.highlight : theme.text} wrap="truncate-end">
                 {item ? fit(item.field.label, labelWidth)
@@ -327,7 +338,7 @@ function ConfigTab(props: SettingsControls & {
           </Selection>
         );
       })}
-      <Text color={theme.muted} wrap="truncate-end">{noticeLine(guided && rows >= 13 ? "手机已配置过？按 / 搜索「手机配对」" : itemHint, width)}</Text>
+      <Text color={theme.muted} wrap="truncate-end">{noticeLine(guided && rows >= 14 ? "手机已配置过？按 / 搜索「手机配对」" : itemHint, width)}</Text>
       {busy ? <Text color={theme.accent}>{spinnerAt(time)} 重启中…</Text>
         : (
           <Hint>
@@ -454,27 +465,37 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
 }
 
 function PairInfoView({ deps, snap, width, rows, active, close, commands, help, flash, popover,
-  tailscaleBase, done, diagnose, chooseConnection }: SettingsControls): React.JSX.Element {
+  tailscaleBase, requireEmbedded, done, diagnose, chooseConnection }: SettingsControls): React.JSX.Element {
   const [state, setState] = useState<{ details?: PairingDetails; error?: string }>();
   const [cycle, setCycle] = useState(0);
   const [offset, setOffset] = useState(0);
   const [manualMode, setManualMode] = useState(false);
   const [revealed, setRevealed] = useState(false);
-  const channelBases = JSON.stringify(snap?.connect?.bases ?? []);
+  const loaded = useRef<{ deps: TuiDeps; cycle: number; channels: string } | undefined>(undefined);
+  const channelBases = JSON.stringify([snap?.connect?.bases ?? [], snap?.embedded?.base]);
   useEffect(() => {
+    // 管理端点可能先于状态快照返回。地址相同时保留手动配对，显式刷新始终重新读取。
+    if (loaded.current?.deps === deps && loaded.current.cycle === cycle && loaded.current.channels === channelBases) return;
+    loaded.current = undefined;
     setOffset(0);
     setManualMode(false);
     setRevealed(false);
     const controller = new AbortController();
     setState(undefined);
     void deps.pair(controller.signal).then(
-      (data) => { if (!controller.signal.aborted) setState(data ? { details: data } : {}); },
+      (data) => {
+        if (controller.signal.aborted) return;
+        if (data) loaded.current = { deps, cycle, channels: JSON.stringify([data.bases, data.embeddedTailscaleBase]) };
+        setState(data ? { details: data } : {});
+      },
       (error: unknown) => { if (!controller.signal.aborted) setState({ error: errorText(error) }); },
     );
     return () => controller.abort();
   }, [cycle, deps, channelBases]);
 
-  const details = state?.details;
+  const embeddedBase = state?.details?.embeddedTailscaleBase;
+  const stale = requireEmbedded && !!state?.details && (!embeddedBase || !state.details.bases.includes(embeddedBase));
+  const details = stale ? undefined : state?.details;
   const qr = details?.qr?.trimEnd();
   const qrLines = qr?.split("\n") ?? [];
   const height = Math.max(1, rows - 6);
@@ -483,8 +504,8 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
     [snap?.connect?.relays],
   );
   const sortedBases = useMemo(
-    () => (details ? sortChannels(details.bases, relayBases) : []),
-    [details, relayBases],
+    () => (details ? sortChannels(details.bases, relayBases, embeddedBase) : []),
+    [details, relayBases, embeddedBase],
   );
   const qrWidth = Math.max(0, ...qrLines.map((line) => displayWidth(plainText(line))));
   const qrFits = qrLines.length > 0 && qrLines.length <= height && qrWidth <= width;
@@ -492,7 +513,7 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
   const showManual = !showQr && !!details;
   const addresses = sortedBases.map((entry) => `[${entry.badge}] ${plainText(entry.url)}`);
   const description = [
-    ...(tailscaleBase && details?.bases.includes(tailscaleBase)
+    ...(requireEmbedded && embeddedBase ? ["内置 Tailscale 已就绪"] : tailscaleBase && details?.bases.includes(tailscaleBase)
       ? [`已接入 Tailscale · ${tailscaleBase.startsWith("https:") ? "HTTPS Serve" : "Tailscale IP 直连"}`] : []),
     `端到端加密：${deps.e2eeEnabled ? "已启用" : "未启用"}`,
     ...(showManual ? [revealed && details ? "访问令牌（Token）" : "访问令牌  ••••••••", ...(revealed && details ? [plainText(details.token)] : [])] : []),
@@ -541,7 +562,7 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
   return (
     <Box flexDirection="column">
       {state === undefined ? <Hint>正在读取配对信息…</Hint>
-        : !details ? <Text color={theme.warning} wrap="truncate-end">{state.error ?? "尚无配对地址，请先选择连接方式"}</Text>
+        : !details ? <Text color={theme.warning} wrap="truncate-end">{stale ? "内置节点地址已失效，请刷新或更换方式" : state.error ?? "尚无配对地址，请先选择连接方式"}</Text>
           : (
             <>
               {showQr && <Text>{qr}</Text>}

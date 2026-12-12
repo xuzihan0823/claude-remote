@@ -68,6 +68,8 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 ## 内置 Tailscale（可选）
 
+- Mac 控制台从「连接 iPhone」或「设置」进入内置节点。查看状态不会启用节点。选择「启用并授权」后，仅在本机浏览器打开官方授权链接。控制台每秒检查状态，最多等待 5 分钟，返回时停止等待并保留启用选择。关闭节点需确认。
+- 本机管理接口的配对信息用可选字段 `embeddedTailscaleBase` 标记已发布的内置地址。系统客户端探测跳过该地址。配对 URI 和手机端接口仍仅使用原有地址列表。首页和连接检测只对运行中且地址匹配的内置节点放宽回环监听限制。
 - 默认关闭。`cr tailscale login` 经本机管理 Socket 选择启用并启动节点，`cr tailscale status` 查看状态，`cr tailscale off` 关闭并清除地址；就绪后 `cr pair` 的二维码自动带上发布地址，`cr pair --tailscale` 与系统 Tailscale Serve 流程保持不变。
 - 选择标记在 daemon 数据目录的 `TAILSCALE_EMBEDDED`（`0600`，内容 `on`），节点身份在 `tailscale/`（`0700`，由助手写入）。重启复用同一身份；`off` 删除标记，重启后仍关闭。`DAEMON_ID`、`BRIDGE_TOKEN`、relay 密钥与配对 URI 的 `v=1` 契约都不受该功能影响。
 - 子进程只在业务 TCP 真正绑定后启动，参数为 `--state-dir <数据目录>/tailscale --hostname claude-remote-<daemonId 前 8 位> --target <本机目标> --port <实际业务端口>`。目标取 `server.address()` 的实际监听地址：通配地址（`0.0.0.0`、`::`）和 `localhost` 都换成回环字面地址，字面 IPv6 加方括号，保证交给助手的是可直接拨号的字面端点。子进程环境只含 `PATH`、`TMPDIR` 等运行必需项，不继承 `BRIDGE_TOKEN`、relay 密钥或其它凭据。

@@ -5,7 +5,7 @@ import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 
 import type { PairInfo } from "@claude-remote/daemon/pair";
-import type { Api, EventStream, ServerFrame, SessionSummary } from "../api.js";
+import type { Api, EventStream, ServerFrame, SessionSummary, TailscaleStatus } from "../api.js";
 import {
   autostartEnabled,
   claudeBin,
@@ -14,17 +14,28 @@ import {
   terminalQr,
   waitHealthy,
   type Context,
-  type DaemonSnapshot,
+  type DaemonSnapshot as ServiceSnapshot,
 } from "../daemon-control.js";
 import { connectEvents } from "../api.js";
 import { readConfig, rotateToken, setConfig, type ConfigField, type ConfigKey, type ConfigValue } from "../config.js";
 import { loadCliEnv } from "../env.js";
 import { configureTailscaleServe, type TailscaleSetupResult } from "../tailscale.js";
+import { runningBase } from "../tailscale-embedded.js";
 
 export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">
   & Partial<Pick<Api, "steer" | "sessions">>;
 
-export type PairingDetails = Pick<PairInfo, "bases" | "token"> & { qr: string | undefined };
+export type PairingDetails = Pick<PairInfo, "bases" | "token" | "embeddedTailscaleBase"> & { qr: string | undefined };
+type DaemonSnapshot = ServiceSnapshot & {
+  embedded?: Pick<TailscaleStatus, "state" | "enabled" | "base" | "helperMissing">;
+};
+
+export interface EmbeddedControls {
+  status: (signal: AbortSignal) => Promise<TailscaleStatus>;
+  login: (signal: AbortSignal) => Promise<TailscaleStatus>;
+  off: (signal: AbortSignal) => Promise<TailscaleStatus>;
+  openBrowser: (url: string, signal: AbortSignal) => Promise<void>;
+}
 
 export interface TuiDeps {
   baseUrl: string;
@@ -45,6 +56,7 @@ export interface TuiDeps {
   relay: (args: string[], out: (line: string) => void, signal: AbortSignal) => Promise<number>;
   pair: (signal?: AbortSignal) => Promise<PairingDetails | undefined>;
   configureTailscale: (out: (line: string) => void, signal: AbortSignal) => Promise<TailscaleSetupResult>;
+  embedded?: EmbeddedControls;
   localChannels?: (signal: AbortSignal) => Promise<string[]>;
   claudeVersion?: (signal: AbortSignal) => Promise<string>;
   readLogTail: (maxLines: number) => string[];
@@ -124,7 +136,29 @@ export function realDeps(ctx: Context): TuiDeps {
     e2eeEnabled: Boolean(ctx.env.e2eeDesktopPublicKey),
     copyToClipboard: copyTextToClipboard,
     api: ctx.api,
-    snapshot: (signal, withSessions = true) => snapshot(ctx, { withSessions, ...(signal === undefined ? {} : { signal }) }),
+    snapshot: async (signal, withSessions = true) => {
+      const [snap, node] = await Promise.all([
+        snapshot(ctx, { withSessions, ...(signal === undefined ? {} : { signal }) }),
+        darwin ? ctx.admin.tailscaleStatus(AbortSignal.any([AbortSignal.timeout(1200), ...(signal ? [signal] : [])]))
+          .catch(() => undefined) : undefined,
+      ]);
+      signal?.throwIfAborted();
+      if (!node || !snap.reachable || snap.unauthorized) return snap;
+      // 首页和检测共用的快照绝不携带设备授权链接或助手错误详情。
+      const base = runningBase(node);
+      return { ...snap, embedded: {
+        state: node.state, enabled: node.enabled, ...(node.helperMissing ? { helperMissing: true } : {}),
+        ...(base ? { base } : {}),
+      } };
+    },
+    ...(darwin ? { embedded: {
+      status: (signal) => ctx.admin.tailscaleStatus(signal),
+      login: (signal) => ctx.admin.tailscaleLogin(signal),
+      off: (signal) => ctx.admin.tailscaleOff(signal),
+      openBrowser: async (url, signal) => {
+        await promisify(execFile)("/usr/bin/open", [url], { signal, timeout: 5000 });
+      },
+    } } : {}),
     connect:
       token === undefined
         ? undefined
@@ -180,7 +214,8 @@ export function realDeps(ctx: Context): TuiDeps {
       // 候选地址太多时配对 URI 会超过二维码容量，仍可用同一组地址和令牌手动配对。
       const qr = await terminalQr(info).catch(() => undefined);
       signal?.throwIfAborted();
-      return { qr, bases: info.bases, token: info.token };
+      return { qr, bases: info.bases, token: info.token,
+        ...(info.embeddedTailscaleBase ? { embeddedTailscaleBase: info.embeddedTailscaleBase } : {}) };
     },
     readLogTail: (n) => readTailLines(ctx.env.logFile, n),
     config: {

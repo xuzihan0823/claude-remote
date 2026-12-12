@@ -5,7 +5,7 @@ import wrapAnsi from "wrap-ansi";
 import { fit, formatUptime } from "../format.js";
 import { snapshotRelayLine } from "../relay.js";
 import { ActionBar } from "./ActionBar.js";
-import { sortChannels, summarizeChannels } from "./channels.js";
+import { summarizeChannels } from "./channels.js";
 import type { DaemonSnapshot, TuiDeps } from "./deps.js";
 import { useMouseScroll } from "./mouse-scroll.js";
 import { theme } from "./theme.js";
@@ -118,8 +118,8 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
   const warnCount = checks.filter(([, check]) => check?.tone === "warn").length;
   const attention = errorCount + warnCount;
 
-  const classifiedBases = sortChannels(result.bases);
   const channels = summarizeChannels(result.snapshot, deps.listenHost, result.admin?.tone === "ok" ? result.bases : undefined);
+  const classifiedBases = result.admin?.tone === "ok" ? channels.entries : [];
   let verdict = `正在检测本机服务与手机通道 (${complete}/4)…`;
   let verdictColor: string = theme.accent;
   if (errorCount > 0) {
@@ -130,7 +130,8 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
     verdictColor = theme.error;
   } else if (complete === 4) {
     if (!channels.hasMobileRoute) {
-      verdict = "! 服务已运行，但尚无手机远程通道（请配置 Tailscale、Relay 或局域网监听）";
+      verdict = result.snapshot?.embedded?.enabled ? "! " + channels.summary + " · 请在设置中检查节点"
+        : "! 服务已运行，但尚无手机远程通道（请配置 Tailscale、Relay 或局域网监听）";
       verdictColor = theme.warning;
     } else {
       verdict = `${attention ? "!" : "✓"} ${channels.summary} · 请在手机上确认连接`;

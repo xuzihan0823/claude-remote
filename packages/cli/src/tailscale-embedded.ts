@@ -4,8 +4,10 @@
 // 配置、日志、配对码或 relay。默认关闭；关闭后删除选择标记，重启后保持关闭。
 
 import { spawn } from "node:child_process";
+import { isIPv4 } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { isTailscaleAddress } from "@claude-remote/daemon/pair";
 import type { TailscaleStatus } from "./api.js";
 import type { Context } from "./daemon-control.js";
 
@@ -13,6 +15,25 @@ const DEFAULT_INTERVAL_MS = 1_000;
 const DEFAULT_TIMEOUT_MS = 300_000;
 const USAGE = "用法：cr tailscale login [--open] | status | off";
 const DEVICE_AUTH_PREFIX = "https://login.tailscale.com/";
+
+export function deviceAuthLink(status: TailscaleStatus): string | undefined {
+  const value = status.authURL;
+  if (!status.enabled || status.state !== "needs-login" || !value?.startsWith(DEVICE_AUTH_PREFIX)
+    || value.length > 2048 || /[\s\\\x00-\x1f\x7f]/u.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    return url.origin === "https://login.tailscale.com" && !url.hash && url.pathname.length > 1 ? value : undefined;
+  } catch { return undefined; }
+}
+
+export function runningBase(status: Pick<TailscaleStatus, "state" | "enabled" | "base"> | undefined): string | undefined {
+  if (!status?.enabled || status.state !== "running" || !status.base) return undefined;
+  try {
+    const url = new URL(status.base);
+    return url.protocol === "http:" && isIPv4(url.hostname) && isTailscaleAddress(url.hostname)
+      && url.port !== "0" && status.base === url.origin + (url.port ? "" : ":80") ? status.base : undefined;
+  } catch { return undefined; }
+}
 
 const STATE_LABEL: Record<TailscaleStatus["state"], string> = {
   disabled: "未启用",
@@ -82,12 +103,12 @@ async function login(
   out(describeTailscaleStatus(status));
   let printed: string | undefined;
   // 只有 running 且拿到 100.64/10 地址才算可用，否则 cr pair 会发出连不上的二维码。
-  while (status.state !== "running" || status.base === undefined) {
+  while (!runningBase(status)) {
     if (status.state === "unavailable" || status.state === "disabled") {
       throw new Error(status.error ?? "内置 Tailscale 没有启动。确认安装包含 cr-tailscale-helper 后重试。");
     }
-    const authURL = status.authURL;
-    if (authURL !== undefined && authURL.startsWith(DEVICE_AUTH_PREFIX) && authURL !== printed) {
+    const authURL = deviceAuthLink(status);
+    if (authURL !== undefined && authURL !== printed) {
       printed = authURL;
       out(`\n在浏览器完成 Tailscale 设备授权（仅本机可见，勿截图外传）：\n  ${authURL}`);
       if (open) openUrl(authURL);

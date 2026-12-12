@@ -248,17 +248,19 @@ export class DaemonServer {
   /** 配对信息（候选地址每次现查——Tailscale 可能在 daemon 启动后才拉起）；listen() 后用实际端口。 */
   get pairInfo(): PairInfo {
     const { token, daemonId } = this.#options.config;
-    return { bases: this.#connectionBases(this.#options.relayStatuses?.() ?? []), token, daemonId };
+    const embeddedTailscaleBase = this.#options.embeddedTailscale?.status().base;
+    const bases = this.#connectionBases(this.#options.relayStatuses?.() ?? [], embeddedTailscaleBase);
+    return { bases, token, daemonId, ...(embeddedTailscaleBase ? { embeddedTailscaleBase } : {}) };
   }
 
-  #connectionBases(relays: RelayStatus[]): string[] {
+  #connectionBases(relays: RelayStatus[], embeddedBase: string | undefined): string[] {
     const relayBases = relays.flatMap((relay) => relay.base === undefined ? [] : [relay.base]);
     const base = this.#options.tailscaleServeUrl?.();
     const addr = this.#http.address();
     const host = addr !== null && typeof addr !== "string" ? addr.address : this.#options.config.host;
     const serve = base === undefined ? undefined : { base, loopbackOnly: isLoopbackAddress(host) };
     // 内置 Tailscale 只在 running 时给出地址；节点退出后这里立刻回到 undefined。
-    return pairBases(this.#pairPort, relayBases, serve, this.#options.embeddedTailscale?.status().base);
+    return pairBases(this.#pairPort, relayBases, serve, embeddedBase);
   }
 
   /** 通道地址出现、变化或清除时通知在线手机重新拉取 connect-info。 */
@@ -448,7 +450,8 @@ export class DaemonServer {
 
     if (method === "GET" && path === "/api/connect-info") {
       const relays = this.#options.relayStatuses?.() ?? [];
-      this.#json(res, 200, { bases: this.#connectionBases(relays), relays, daemonId: this.#options.config.daemonId });
+      const bases = this.#connectionBases(relays, this.#options.embeddedTailscale?.status().base);
+      this.#json(res, 200, { bases, relays, daemonId: this.#options.config.daemonId });
       return;
     }
 

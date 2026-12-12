@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 
+import { runningBase } from "../tailscale-embedded.js";
 import type { DaemonSnapshot } from "./deps.js";
 
 export type ChannelKind = "tailscale" | "relay" | "tailscale-ip" | "lan" | "loopback" | "direct";
@@ -61,9 +62,11 @@ export function classifyChannel(url: string, relayBases?: ReadonlySet<string>): 
   return { url, kind: "direct", badge: "直连地址", order: 4 };
 }
 
-export function sortChannels(bases: readonly string[], relayBases?: ReadonlySet<string>): ChannelEntry[] {
+export function sortChannels(bases: readonly string[], relayBases?: ReadonlySet<string>, embeddedBase?: string): ChannelEntry[] {
   return bases
     .map((url) => classifyChannel(url, relayBases))
+    .map((entry) => entry.kind === "tailscale-ip" && entry.url === embeddedBase
+      ? { ...entry, badge: "内置 Tailscale", order: -1 } : entry)
     .sort((a, b) => a.order - b.order);
 }
 
@@ -87,18 +90,25 @@ export function summarizeChannels(snap: DaemonSnapshot | undefined, listenHost?:
   const relays = snap.connect?.relays ?? [];
   const relayBases = new Set(relays.flatMap((relay) => (relay.base ? [relay.base] : [])));
   const localOnly = listenHost === "localhost" || listenHost === "::1" || listenHost?.startsWith("127.");
-  const entries = sortChannels(bases ?? snap.connect?.bases ?? [], relayBases);
+  const embeddedBase = runningBase(snap.embedded);
+  const entries = sortChannels(bases ?? snap.connect?.bases ?? [], relayBases, embeddedBase);
   const candidates = entries.filter((e) => {
     if (e.kind === "loopback") return false;
     if (e.kind === "relay") return relays.some((r) => r.base === e.url && r.state === "connected");
-    if (e.kind === "tailscale" || !listenHost) return true;
+    if (e.url === embeddedBase || e.kind === "tailscale" || !listenHost) return true;
     if (localOnly) return false;
     if (listenHost === "0.0.0.0" || listenHost === "::") return true;
     try { return new URL(e.url).hostname.replace(/^\[|\]$/g, "") === listenHost; } catch { return false; }
   });
   const parts: string[] = [];
 
-  if (candidates.some((e) => e.kind === "tailscale" || e.kind === "tailscale-ip")) parts.push("Tailscale 已发现地址");
+  if (candidates.some((e) => e.url === embeddedBase)) parts.push("内置 Tailscale 已就绪");
+  else if (candidates.some((e) => e.kind === "tailscale" || e.kind === "tailscale-ip")) parts.push("Tailscale 已发现地址");
+  else if (snap.embedded?.enabled) {
+    const state = snap.embedded.state;
+    parts.push(state === "needs-login" ? "内置 Tailscale 待授权" : state === "needs-approval" ? "内置 Tailscale 待批准"
+      : state === "starting" ? "内置 Tailscale 启动中" : "内置 Tailscale 未就绪");
+  }
 
   if (snap.relayConfigError) {
     parts.push(`Relay ${snap.relayConfigError}`);

@@ -9,7 +9,7 @@
 - **主机（Mac 或 Linux 服务器）**：macOS / Linux（暂不支持原生 Windows）、**Node.js ≥ 22.13.0**（`interactions` 包依赖内置 `node:sqlite`）、已安装并登录 **Claude Code CLI**
 - **iPhone**：从 [GitHub Releases](https://github.com/xuzihan0823/claude-remote/releases/latest) 获取 `.ipa` 安装包并使用自签工具安装
 - **远程网络（跨 Wi-Fi 使用时二选一）**：
-  - **无额外服务器**：主机与 iPhone 安装 **Tailscale** 并登录同一账号
+  - 主机与 iPhone 加入同一 Tailscale 网络。含内置节点的 Mac 安装包无需额外安装 Mac 客户端。
   - **有公网 Linux 服务器**：部署一份自建 **Relay**（支持无域名 IP 证书）
 
 ---
@@ -38,8 +38,16 @@ cr
 
 ### 方案 A：Tailscale（无需额外服务器）
 
+**Mac 内置节点**（需包含节点助手的安装包，可用 `pnpm build:npm --with-tailscale` 构建）
+
+1. 在 iPhone 上加入 Tailscale 网络。在 Mac 上打开 `cr`，首次连接按 `3`，已有其他通道时按 `2` 进入设置。
+2. 选择「内置 Tailscale」→「启用并授权」，在浏览器将此节点加入同一网络。需要管理员批准时，控制台会继续等待。
+3. 节点就绪后自动进入手机配对。若终端放不下二维码，放大窗口或选择手动配对。返回菜单会保留节点，可在设置中选择「关闭节点」并确认。
+
+**系统 Tailscale 客户端**
+
 1. 在主机和 iPhone 上安装 Tailscale，并连接同一个 Tailscale 网络。
-2. 在主机的 `cr` 首页按 `3`，选择「外出使用 · Tailscale」。已有其他连接方式时，可按 `2` 进入「设置」，选择「一键配置 Tailscale」。
+2. 在 `cr` 首页按 `2` 进入设置，Mac 选择「系统 Tailscale」，其他平台选择「一键配置 Tailscale」。
 3. 若页面显示授权链接，在浏览器打开并启用 HTTPS Serve。若提示重试，授权后按回车。成功后直接进入配对页。窗口放不下二维码时，按提示放大终端或手动配对。
 
 命令会先检测 daemon 发布的本机 Tailscale IP，并通过鉴权健康检查确认地址属于当前 daemon。若直连可用，就直接使用 `http://<TAILSCALE_IP>:<PORT>`，无需启用 HTTPS，也不改动监听地址或现有 Serve 配置。已配对且在线的手机会收到地址刷新通知。

@@ -19,6 +19,8 @@ export interface EmbeddedTailscaleStatus {
   state: EmbeddedTailscaleState;
   /** 用户是否已选择启用（重启后从数据目录恢复）。 */
   enabled: boolean;
+  /** 启用前就能提示安装包不含助手，避免写入无效开关。 */
+  helperMissing?: boolean;
   /** 仅在 running 且拿到合法 100.64/10 地址时发布。 */
   base?: string;
   /** 官方设备授权地址，只出现在本机管理端点的响应里。 */
@@ -140,6 +142,7 @@ export class EmbeddedTailscale implements EmbeddedTailscaleControl {
     return {
       state: this.#state,
       enabled: this.#enabled,
+      ...(!this.#enabled && !this.#helper() ? { helperMissing: true } : {}),
       ...(base === undefined ? {} : { base }),
       ...(authURL === undefined ? {} : { authURL }),
       ...(this.#error === undefined ? {} : { error: this.#error }),

@@ -5,6 +5,8 @@ import { parseEnv } from "node:util";
 
 export interface PairInfo {
   bases: string[];
+  /** 本机管理端点标记地址来源；不写入配对 URI。 */
+  embeddedTailscaleBase?: string;
   token: string;
   daemonId: string;
 }

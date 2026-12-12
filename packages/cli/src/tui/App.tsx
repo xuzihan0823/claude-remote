@@ -26,6 +26,7 @@ type Route = {
   extra?: "search" | "compose" | RelayAction;
   revision?: number;
   tailscaleBase?: string;
+  requireEmbedded?: true;
 };
 type SessionListener = { id: string; frame: (frame: ServerFrame) => void; connection: (connected: boolean) => void };
 const home: Route = { view: "home" };
@@ -387,8 +388,9 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
                 tab={settings}
                 done={goHome}
                 tailscaleBase={route.tailscaleBase}
-                openPair={(base) => {
-                  goFromHere({ view: "pair", ...(base ? { tailscaleBase: base } : {}) });
+                requireEmbedded={route.requireEmbedded === true}
+                openPair={(base, embedded) => {
+                  goFromHere({ view: "pair", ...(base ? { tailscaleBase: base } : {}), ...(embedded ? { requireEmbedded: true } : {}) });
                   refresh();
                 }}
                 diagnose={() => goFromHere({ view: "doctor" })}

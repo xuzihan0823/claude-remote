@@ -107,6 +107,19 @@ test("cr pair, cr relay and TUI use the running daemon's local admin endpoint", 
   assert.ok(stdout.includes(serveBase));
 
   const deps = realDeps(ctx);
+  if (process.platform === "darwin") {
+    const pending = t.mock.method(ctx.admin, "tailscaleStatus", async () => ({
+      state: "needs-login", enabled: true, authURL: "https://login.tailscale.com/a/test-device", error: "private",
+    }));
+    assert.deepEqual((await deps.snapshot(undefined, false)).embedded, { state: "needs-login", enabled: true });
+    pending.mock.restore();
+    const older = t.mock.method(ctx.admin, "tailscaleStatus", async () => { throw new Error("not supported"); });
+    const fallback = await deps.snapshot(undefined, false);
+    assert.equal(fallback.embedded, undefined);
+    assert.ok(fallback.reachable);
+    assert.deepEqual(fallback.connect?.bases, [serveBase]);
+    older.mock.restore();
+  }
   const staleLocalEnv = { ...ctx.env, token: "stale-local-test-token" };
   assert.equal((await realDeps({ ...ctx, env: staleLocalEnv }).pair())?.token, info.token);
   const copy = t.mock.fn(async (_text: string) => {});

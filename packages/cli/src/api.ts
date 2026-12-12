@@ -126,6 +126,7 @@ export interface ConnectInfo {
 export interface TailscaleStatus {
   state: "disabled" | "starting" | "needs-login" | "needs-approval" | "running" | "stopped" | "unavailable";
   enabled: boolean;
+  helperMissing?: boolean;
   base?: string;
   authURL?: string;
   error?: string;
@@ -224,7 +225,7 @@ export class AdminApi {
     return this.#json("GET", "/api/tailscale/status", signal);
   }
 
-  /** 选择启用并（重新）启动内置节点；授权地址只出现在这个端点的响应里。 */
+  /** 启用内置节点。授权期间 login 和 status 都可能返回本机授权链接。 */
   tailscaleLogin(signal?: AbortSignal): Promise<TailscaleStatus> {
     return this.#json("POST", "/api/tailscale/login", signal);
   }

@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { render as inkRender } from "ink-testing-library";
 import type { ReactElement } from "react";
 
-import { Api, ApiError, type ApprovalCard, type Decision, type RenderMessage, type ServerFrame, type SessionSummary } from "../src/api.js";
+import { Api, ApiError, type ApprovalCard, type Decision, type RenderMessage, type ServerFrame, type SessionSummary, type TailscaleStatus } from "../src/api.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,6 +15,7 @@ import { readConfig, rotateToken, setConfig } from "../src/config.js";
 import { configuredRelayBases, type DaemonSnapshot } from "../src/daemon-control.js";
 import { readRelayFile, runRelay } from "../src/relay.js";
 import { App, type TuiExit } from "../src/tui/App.js";
+import { summarizeChannels } from "../src/tui/channels.js";
 import type { PairingDetails, TuiDeps } from "../src/tui/deps.js";
 import type { ScrollEvent } from "../src/tui/mouse-scroll.js";
 
@@ -164,6 +165,160 @@ async function slashCommand(ui: ReturnType<typeof render>, name: string): Promis
   ui.stdin.write("\r");
   await settle();
 }
+
+const nodeBase = "http://100.101.102.103:8787";
+const deviceLink = "https://login.tailscale.com/a/test-device";
+const runningNode = { enabled: true, state: "running", base: nodeBase } as const;
+
+test("内置节点只认已发布的运行地址，回环监听不能信任普通网卡或过期地址", async () => {
+  const { deps } = fakeDeps();
+  const snap = { ...await deps.snapshot(), connect: { bases: [nodeBase], relays: [] } };
+  const route = (embedded: TailscaleStatus) => summarizeChannels({ ...snap, embedded }, "127.0.0.1");
+  assert.equal(route(runningNode).hasMobileRoute, true);
+  assert.match(route(runningNode).summary, /内置 Tailscale 已就绪/);
+  assert.equal(route({ ...runningNode, state: "stopped" }).hasMobileRoute, false);
+  assert.equal(route({ ...runningNode, enabled: false }).hasMobileRoute, false);
+  assert.equal(route({ ...runningNode, base: "http://100.64.1.2:8787" }).hasMobileRoute, false);
+  assert.equal(summarizeChannels(snap, "127.0.0.1").hasMobileRoute, false);
+});
+
+function embeddedFixture() {
+  let status: TailscaleStatus = { state: "disabled", enabled: false };
+  const opened: string[] = [];
+  let logins = 0;
+  let stops = 0;
+  const embedded: NonNullable<TuiDeps["embedded"]> = {
+    status: async () => status,
+    login: async () => {
+      logins++;
+      return status = { enabled: true, state: "needs-login", authURL: deviceLink };
+    },
+    off: async () => { stops++; return status = { enabled: false, state: "disabled" }; },
+    openBrowser: async (url) => { opened.push(url); },
+  };
+  const bases = (): string[] => status.base ? [status.base] : ["http://100.64.1.2:8787"];
+  const setup = fakeDeps({
+    embedded, listenHost: "127.0.0.1",
+    snapshot: async () => ({
+      launchd: { installed: false, loaded: false }, reachable: true, unauthorized: false, sessions: [], pending: [],
+      connect: { bases: bases(), relays: [] }, embedded: status,
+    }),
+    pair: async () => ({ bases: bases(), token: "fixture-pair-token", qr: "[QR:NODE]",
+      ...(status.base ? { embeddedTailscaleBase: status.base } : {}) }),
+    configureTailscale: async () => ({ base: "https://mac.example.ts.net", refreshed: true }),
+  });
+  return { ...setup, opened, embedded, logins: () => logins, stops: () => stops, set: (next: TailscaleStatus) => { status = next; } };
+}
+
+test("内置节点：首次连接明确启用，在浏览器授权后直接进入扫码，首页与检测页识别节点", async () => {
+  const f = embeddedFixture();
+  const ui = render(<App deps={f.deps} onExit={() => {}} />, 80, 24);
+  await settle();
+  await key(ui, "3");
+  assert.match(ui.lastFrame() ?? "", /❯ 内置 Tailscale.*推荐[\s\S]*系统 Tailscale[\s\S]*同一局域网[\s\S]*Relay/);
+  assert.ok((ui.lastFrame() ?? "").split("\n").length <= 24);
+  await key(ui, "\r");
+  assert.equal(f.logins(), 0);
+  await chooseAction(ui, "启用并授权");
+  assert.deepEqual(f.opened, [deviceLink]);
+  assert.match(ui.lastFrame() ?? "", /浏览器/);
+  f.set({ state: "needs-approval", enabled: true, authURL: deviceLink });
+  await settle(1100);
+  assert.match(ui.lastFrame() ?? "", /管理员批准/);
+  assert.deepEqual(f.opened, [deviceLink]);
+  f.set(runningNode);
+  await settle(1100);
+  assert.match(ui.lastFrame() ?? "", /\[QR:NODE\][\s\S]*内置 Tailscale/);
+  assert.ok(ui.frames.every((frame) => !/test-device|fixture-pair-token/.test(frame)));
+  await chooseAction(ui, "完成");
+  assert.match(ui.lastFrame() ?? "", /内置 Tailscale 已就绪[\s\S]*手机配对/);
+  await key(ui, "4");
+  assert.match(ui.lastFrame() ?? "", /内置 Tailscale 已就绪.*手机上确认/);
+  assert.equal(f.calls.restarts, 0);
+  assert.equal(f.logins(), 1);
+});
+
+test("内置节点：从设置继续授权，浏览器失败可重试，节点掉线时不展示其他地址的二维码", async () => {
+  const f = embeddedFixture();
+  f.set({ enabled: true, state: "needs-login", authURL: deviceLink });
+  let attempts = 0;
+  f.embedded.openBrowser = async () => { if (++attempts === 1) throw new Error(deviceLink); };
+  f.deps.pair = async () => ({ bases: ["http://100.64.1.2:8787"], qr: "[QR:WRONG]", token: "fixture-pair-token" });
+  const ui = render(<App deps={f.deps} initialView="settings" onExit={() => {}} />);
+  await settle();
+  await chooseVertical(ui, "内置 Tailscale");
+  assert.equal(attempts, 0);
+  await chooseAction(ui, "打开浏览器");
+  assert.match(ui.lastFrame() ?? "", /未能打开浏览器/);
+  await chooseAction(ui, "打开浏览器");
+  assert.equal(attempts, 2);
+  f.set(runningNode);
+  await settle(1100);
+  assert.match(ui.lastFrame() ?? "", /内置节点地址已失效/);
+  assert.ok(ui.frames.every((frame) => !/test-device|QR:WRONG|fixture-pair-token/.test(frame)));
+  assert.equal(f.logins(), 0);
+});
+
+test("内置节点：管理已启用的节点，关闭须二次确认，取消和返回都不关闭", async () => {
+  const f = embeddedFixture();
+  f.set(runningNode);
+  const ui = render(<App deps={f.deps} initialView="settings" onExit={() => {}} />);
+  await settle();
+  await chooseVertical(ui, "内置 Tailscale");
+  assert.match(ui.lastFrame() ?? "", /已就绪/);
+  await chooseAction(ui, "关闭节点");
+  assert.match(ui.lastFrame() ?? "", /断开[\s\S]*❯ 取消/);
+  await key(ui, "\x1b");
+  assert.equal(f.stops(), 0);
+  await chooseAction(ui, "关闭节点");
+  await chooseAction(ui, "确认关闭");
+  assert.equal(f.stops(), 1);
+  assert.equal(f.logins(), 0);
+  await key(ui, "\x1b");
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /❯ 连接 iPhone/);
+});
+
+test("内置节点：返回中止等待，迟到的授权请求不会打开浏览器或配对", async () => {
+  const f = embeddedFixture();
+  let pending: AbortSignal | undefined;
+  let resolve!: (value: TailscaleStatus) => void;
+  f.embedded.login = (signal) => new Promise((done) => { pending = signal; resolve = done; });
+  const ui = render(<App deps={f.deps} initialView="connect" onExit={() => {}} />);
+  await settle();
+  await key(ui, "\r");
+  await key(ui, "\r");
+  await key(ui, "\x03");
+  assert.ok(pending?.aborted);
+  resolve({ enabled: true, state: "needs-login", authURL: deviceLink });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /选择连接方式/);
+  assert.deepEqual(f.opened, []);
+});
+
+test("内置节点：旧服务、缺少助手与非法授权地址均能安全返回系统方案", async () => {
+  const f = embeddedFixture();
+  f.embedded.status = async () => { throw new ApiError(404, "not_supported"); };
+  const ui = render(<App deps={f.deps} initialView="connect" onExit={() => {}} />, 52, 16);
+  await settle();
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /升级|重启/);
+  await key(ui, "\x1b");
+  f.embedded.status = async () => ({ state: "disabled", enabled: false, helperMissing: true });
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /助手/);
+  assert.equal(f.logins(), 0);
+  await key(ui, "\x1b");
+  f.embedded.status = async () => ({ state: "disabled", enabled: false });
+  f.embedded.login = async () => ({ state: "needs-login", enabled: true, authURL: "https://example.com/a/invalid" });
+  await key(ui, "\r");
+  await key(ui, "\r");
+  assert.deepEqual(f.opened, []);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /example\.com/);
+  await key(ui, "\x1b");
+  await chooseVertical(ui, "系统 Tailscale");
+  assert.match(ui.lastFrame() ?? "", /\[QR:NODE\]/);
+});
 
 test("初次连接：回环地址优先引导，配置完成直接扫码，退出随 cr 运行的服务要确认", async () => {
   const { deps, calls } = fakeDeps();
@@ -387,6 +542,29 @@ test("服务维护：停止默认取消，取消后保留会话草稿", async ()
   await key(ui, "\r");
   await chooseAction(ui, "确认停止");
   assert.equal(stops, 1);
+});
+
+test("配对：首个快照迟到但地址相同，保留已经打开的手动配对和令牌", async () => {
+  const { deps } = fakeDeps();
+  const initial = await deps.snapshot();
+  const details = { bases: [nodeBase], embeddedTailscaleBase: nodeBase, token: "fixture-manual", qr: "[QR:NODE]" };
+  let publish!: (snap: DaemonSnapshot & { embedded: TailscaleStatus }) => void;
+  const snapshot = new Promise<DaemonSnapshot>((resolve) => { publish = resolve; });
+  deps.snapshot = () => snapshot;
+  let reads = 0;
+  deps.pair = async () => { reads++; return details; };
+  const ui = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
+  await settle();
+  await chooseAction(ui, "手动配对");
+  await chooseAction(ui, "显示令牌");
+  assert.match(ui.lastFrame() ?? "", /fixture-manual/);
+  publish({ ...initial, connect: { bases: [nodeBase], relays: [] }, embedded: runningNode });
+  await settle();
+  assert.equal(reads, 1);
+  assert.match(ui.lastFrame() ?? "", /fixture-manual/);
+  await chooseAction(ui, "刷新");
+  assert.equal(reads, 2);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /fixture-manual/);
 });
 
 test("配对：页面打开后通道地址变化会更新二维码，普通状态刷新不重新生成", async () => {

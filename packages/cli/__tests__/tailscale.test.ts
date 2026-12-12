@@ -185,6 +185,22 @@ test("直连成功保留已有 HTTPS Serve、监听配置和令牌，通知失�
   await assert.rejects(readFile(cliCallsFile), { code: "ENOENT" });
 });
 
+test("系统 Tailscale 直连探测跳过内置节点，避免向其他网络的同一 IP 发送凭据", posixOnly, async (t) => {
+  const { ctx } = await serveFixture(t);
+  const embeddedTailscaleBase = "http://100.64.1.2:8787";
+  const system = "http://100.64.1.3:8787";
+  t.mock.method(ctx.admin, "pairInfo", async () => ({
+    bases: [embeddedTailscaleBase, system], embeddedTailscaleBase, token: "test-token", daemonId: "fixture-daemon",
+  }));
+  const probes: string[] = [];
+  t.mock.method(Api.prototype, "health", async function (this: Api) {
+    probes.push(this.baseUrl);
+    return { ok: true, version: "fixture", claudeCliVersion: "fixture", daemonId: "fixture-daemon" };
+  });
+  assert.deepEqual(await configureTailscaleServe(ctx), { base: system, refreshed: true });
+  assert.deepEqual(probes, [system]);
+});
+
 test("直连检测只探测 Tailscale IPv4 根地址，不向其他候选发送凭据", posixOnly, async (t) => {
   const { ctx, directBases } = await serveFixture(t);
   const direct = `http://100.127.255.254:${ctx.env.port}`;

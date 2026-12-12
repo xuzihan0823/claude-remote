@@ -74,7 +74,7 @@ On first run, `cr` generates `BRIDGE_TOKEN` (stored in `~/.claude-remote/config.
 
 ### 2. Enable a connection route in `cr` (can be combined)
 
-- **Tailscale (no server needed):** Join both host and iPhone to the same tailnet, then open **设置 → 一键配置 Tailscale** (Settings → One-click Tailscale) in `cr`. If prompted to enable HTTPS Serve in a browser, approve the link and retry.
+- **Tailscale (no server needed)** — On Mac builds that include the helper, press **2 → 内置 Tailscale → 启用并授权** in `cr`. Authorize the Mac in your browser on the same tailnet as your iPhone, then scan the pairing code. For an existing client, choose **系统 Tailscale** on Mac or **一键配置 Tailscale** on other platforms.
 - **Same Wi-Fi (LAN):** In `cr` under **设置** (Settings), change the listen address to `0.0.0.0` (reopen `cr` if autostart is off).
 - **Self-hosted Relay:** On a public Linux server (primarily validated on Debian / Ubuntu, amd64 or arm64), allow the required TCP ports in both your cloud security group and server firewall first (TCP `443` for a domain on the default port; TCP `443` and persistent TCP `80` for automatic IP certificates or custom-port auto-certs), then run:
 

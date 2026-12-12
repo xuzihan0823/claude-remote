@@ -220,6 +220,18 @@ test("重启复用同一状态目录与主机名，退出时以 stdin EOF 有界
   assert.deepEqual(records.filter((record) => record.exit === 0).length, 2);
 });
 
+test("安装包缺少助手时可在启用前识别，检查本身不写入启用标记", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cr-ts-unbundled-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const manager = new EmbeddedTailscale({
+    dataDir: root, daemonId: DAEMON_ID, listener: () => ({ host: "127.0.0.1", port: 8787 }),
+    onBaseChange: () => {}, helper: () => undefined,
+  });
+  t.after(() => manager.close());
+  assert.deepEqual(manager.status(), { state: "disabled", enabled: false, helperMissing: true });
+  assert.equal(existsSync(optInPath(root)), false);
+});
+
 test("助手可执行文件缺失时进入 unavailable，不抛异常也不发布地址", { timeout: 10_000 }, async (t) => {
   const root = await mkdtemp(join(tmpdir(), "cr-ts-missing-"));
   t.after(() => rm(root, { recursive: true, force: true }));
