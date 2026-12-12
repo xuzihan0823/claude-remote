@@ -56,7 +56,7 @@ export const HELP = `cr — Claude Remote 控制台
   cr open <id>          在当前终端 claude --resume 接着聊
   cr uninstall          移除 launchd 服务（不删数据）
 
-在控制台首页选择「配置设置」可接入 Tailscale 或添加 Relay 节点。按 / 打开命令菜单。
+在控制台首页按 3 连接手机，按 2 打开设置，按 / 打开命令菜单。
 `;
 
 function touch(file: string): void {
@@ -376,7 +376,7 @@ export async function cmdSetup(ctx: Context, binPath: string): Promise<void> {
   if (action === "migrated") {
     console.log("提示：菜单栏 App 已不再需要，可从「登录项」里移除并删掉 ClaudeRemote.app");
   }
-  console.log("\n下一步：运行 cr 打开控制台，输入 /pair 用 iPhone 扫码配对");
+  console.log("\n运行 cr 打开控制台，按 3 选择连接方式或扫码配对");
 }
 
 export function describeError(error: unknown): string {

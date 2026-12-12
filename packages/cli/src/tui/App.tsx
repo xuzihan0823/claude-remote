@@ -2,19 +2,20 @@ import { Box, Text, useApp, useInput, useStdout } from "ink";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ApiError, type ApprovalCard, type EventStream, type ServerFrame, type SessionStatus, type SessionSummary } from "../api.js";
+import { ActionBar } from "./ActionBar.js";
 import { ApprovalsView, type Decide } from "./ApprovalsView.js";
 import { CHAT_SIDEBAR, CHAT_SPLIT_AT, ChatView, type ChatActions, type ListenSession } from "./ChatView.js";
 import { DoctorView } from "./DoctorView.js";
 import { HelpView } from "./HelpView.js";
 import { HomeMenu, type HomeAction } from "./HomeMenu.js";
 import { MouseScrollContext, type ScrollSource } from "./mouse-scroll.js";
-import { SettingsView, type RelayAction, type SettingsTab } from "./SettingsView.js";
+import { SettingsView, type RelayAction } from "./SettingsView.js";
 import { SlashPopover, type SlashCommand } from "./SlashPopover.js";
 import type { DaemonSnapshot, TuiDeps } from "./deps.js";
 import { theme } from "./theme.js";
-import { errorText, noticeLine } from "./ui.js";
+import { Hint, errorText, noticeLine } from "./ui.js";
 
-export type View = "home" | "chat" | "main" | "session" | "approvals" | "pair" | "doctor" | "logs" | "help" | "settings" | "relay";
+export type View = "home" | "chat" | "main" | "session" | "approvals" | "pair" | "connect" | "doctor" | "logs" | "help" | "settings" | "relay";
 export type TuiExit =
   | { kind: "quit" }
   | { kind: "resume"; session: SessionSummary }
@@ -24,6 +25,7 @@ type Route = {
   view: Exclude<View, "main" | "session">;
   extra?: "search" | "compose" | RelayAction;
   revision?: number;
+  tailscaleBase?: string;
 };
 type SessionListener = { id: string; frame: (frame: ServerFrame) => void; connection: (connected: boolean) => void };
 const home: Route = { view: "home" };
@@ -57,6 +59,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
   const width = Math.max(1, columns - 4);
   const [route, setRoute] = useState(() => initialRoute(initialView));
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [confirm, setConfirm] = useState<"restart" | "down" | "quit">();
   const [snap, setSnap] = useState<DaemonSnapshot>();
   const [connected, setConnected] = useState(false);
   const [statuses, setStatuses] = useState<Map<string, SessionStatus>>(new Map());
@@ -176,10 +179,11 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
     clearTimeout(toastTimer.current);
     setToast(undefined);
     setPaletteOpen(false);
+    setConfirm(undefined);
     setRoute(next);
   };
   const goFromHere = (next: Route): void => {
-    if (route.view !== next.view) returnTo.current = route;
+    if (route.view !== next.view) returnTo.current = route.view === "relay" ? { view: "relay" } : route;
     go(next);
   };
   const close = (): void => {
@@ -238,9 +242,15 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
       if (live.current && !exiting.current) { setBusy(undefined); refresh(); }
     }
   };
-  const restart = (): void => {
-    if (route.view !== "home") go(home);
-    void control("restart");
+  const goHome = (): void => { returnTo.current = home; go(home); };
+  const request = (operation: "restart" | "down" | "quit"): void => {
+    if (!action.current) setConfirm(operation);
+  };
+  const execute = (): void => {
+    if (!confirm || action.current) return;
+    if (confirm === "quit") { finish({ kind: "quit" }); return; }
+    goHome();
+    void control(confirm);
   };
 
   const openPalette = (): void => setPaletteOpen(true);
@@ -254,20 +264,20 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
   const commands: SlashCommand[] = [
     { name: "approvals", label: `查看待审批${pending.length ? `（${pending.length}）` : ""}`, run: openApprovals },
     { name: "help", label: "使用帮助", run: openHelp },
-    { name: "up", label: "启动 daemon", run: () => { go(home); void control("up"); } },
-    { name: "down", label: "停止 daemon", run: () => { go(home); void control("down"); } },
+    { name: "up", label: "启动 daemon", run: () => { goHome(); void control("up"); } },
+    { name: "down", label: "停止本机服务", run: () => request("down") },
     { name: "refresh", label: "刷新状态", run: refresh },
-    { name: "home", label: "返回首页", run: () => { returnTo.current = home; go(home); } },
-    { name: "chat", label: "进入聊天接管", run: () => { if (route.view !== "chat") go({ view: "chat" }); } },
-    { name: "settings", aliases: ["config"], label: "Daemon 配置", run: () => go({ view: "settings" }) },
+    { name: "home", label: "返回首页", run: goHome },
+    { name: "chat", label: "继续会话", run: () => { if (route.view !== "chat") go({ view: "chat" }); } },
+    { name: "settings", aliases: ["config", "Daemon 配置"], label: "设置", run: () => go({ view: "settings" }) },
     { name: "pair", label: "手机配对", run: () => go({ view: "pair", revision: (route.revision ?? 0) + 1 }) },
     { name: "relay", label: "管理 Relay 节点", run: () => openRelay() },
     { name: "check", label: "检测本机与 Relay", run: () => goFromHere({ view: "doctor", revision: (route.revision ?? 0) + 1 }) },
     { name: "logs", label: "查看 daemon 日志", run: () => goFromHere({ view: "logs" }) },
-    { name: "restart", label: "重启 daemon", run: restart },
+    { name: "restart", label: "重启本机服务", run: () => request("restart") },
     { name: "abort", label: "中止当前轮次", run: () => { if (chat.current) chat.current.abort(); else flash("请先打开会话"); } },
     { name: "resume", label: "在本地终端接管", run: () => { if (chat.current) chat.current.resume(); else flash("请先打开会话"); } },
-    { name: "quit", label: "退出控制台", run: () => finish({ kind: "quit" }) },
+    { name: "quit", label: "退出控制台", run: () => request("quit") },
     { name: "search", label: "筛选会话", run: () => { if (chat.current) chat.current.search(); else go({ view: "chat", extra: "search" }); } },
     { name: "relay status", label: "诊断 Relay 节点", run: () => openRelay("status") },
     { name: "relay add", label: "添加 Relay 节点", run: () => openRelay("add") },
@@ -283,27 +293,48 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
     return () => { if (ctrlCHandler.current === handler) ctrlCHandler.current = undefined; };
   }, []);
 
+  const attached = deps.ownsDaemon?.() ?? (snap?.hosting === "attached");
+  const unknownOwner = !snap || (!snap.hosting && !snap.launchd.loaded);
   useInput((input, key) => {
+    if (confirm) {
+      if (key.eventType !== "release" && (key.escape || (key.ctrl && input === "c"))) setConfirm(undefined);
+      return;
+    }
     if (key.ctrl && input === "c" && key.eventType !== "release") {
       if (paletteOpen) { setPaletteOpen(false); return; }
       if (ctrlCHandler.current?.() === true) return;
-      if (!action.current) finish({ kind: "quit" });
+      if (attached || unknownOwner) request("quit");
+      else if (!action.current) finish({ kind: "quit" });
     }
   });
 
   const homeAction = (choice: HomeAction): void => {
-    if (choice === "quit") finish({ kind: "quit" });
-    else if (choice === "restart") restart();
+    if (choice === "quit") request("quit");
     else { returnTo.current = home; go({ view: choice }); }
   };
-  const homeLogoRows = columns >= 88 ? 3 : columns >= 52 ? 7 : 1;
-  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? homeLogoRows + 10 : 15)));
-  const popover = paletteOpen ? <SlashPopover commands={commands} maxItems={maxItems}
-    width={route.view === "chat" && columns >= CHAT_SPLIT_AT && snap?.sessions.length ? width - CHAT_SIDEBAR - 3 : width}
+  const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? 7 : 15)));
+  const popupWidth = route.view === "chat" && columns >= CHAT_SPLIT_AT && snap?.sessions.length ? width - CHAT_SIDEBAR - 3 : width;
+  const confirmLabel = confirm === "restart" ? "确认重启" : confirm === "down" ? "确认停止"
+    : attached ? "退出并停止服务" : unknownOwner ? "确认退出" : "仅退出控制台";
+  const warning = confirm === "quit"
+    ? attached ? "退出将停止本机服务，手机连接也会断开。"
+      : unknownOwner ? "尚未确认运行方式，退出可能会停止本机服务。"
+        : snap?.launchd.loaded || snap?.hosting === "launchd" ? "退出后服务继续在后台运行。" : "退出不影响其他进程管理的服务。"
+    : `${confirm === "restart" ? "重启" : "停止"}将断开手机连接，待审批请求会被拒绝。`;
+  const popover = confirm ? (
+    <Box flexDirection="column" width={popupWidth}>
+      <Text color={confirm === "quit" && !attached && !unknownOwner ? theme.muted : theme.warning}>{warning}</Text>
+      <ActionBar key={confirmLabel} active width={popupWidth} actions={[
+        { label: "取消", run: () => setConfirm(undefined) },
+        { label: confirmLabel, run: execute },
+      ]} />
+      <Hint>←→ 选择 · Enter 确认 · Esc 取消</Hint>
+    </Box>
+  ) : paletteOpen ? <SlashPopover commands={commands} maxItems={maxItems} width={popupWidth}
     close={() => setPaletteOpen(false)} /> : undefined;
-  const active = !paletteOpen;
+  const active = !paletteOpen && !confirm;
   const decisionEnabled = deps.api !== undefined && (!deps.connect || connected);
-  const settings = route.view === "settings" || route.view === "pair" || route.view === "relay" ? route.view : undefined;
+  const settings = route.view === "settings" || route.view === "pair" || route.view === "relay" || route.view === "connect" ? route.view : undefined;
   const screenRows = rows - Number(!!toast);
   const viewProps = { width, rows: screenRows, active, close, commands: openPalette, help: openHelp, popover };
   const logs = route.view === "logs";
@@ -314,11 +345,9 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
         {route.view === "home" ? (
           <HomeMenu
             snap={snap}
-            baseUrl={deps.baseUrl}
-            e2eeEnabled={deps.e2eeEnabled}
+            listenHost={deps.listenHost}
             connected={connected}
             pending={pending.length}
-            statuses={statuses}
             columns={columns}
             rows={screenRows}
             busy={busy}
@@ -351,11 +380,19 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
             )}
             {settings && (
               <SettingsView
-                key={route.revision ?? 0}
+                key={`${settings}-${route.revision ?? 0}`}
                 {...viewProps}
                 deps={deps}
                 snap={snap}
                 tab={settings}
+                done={goHome}
+                tailscaleBase={route.tailscaleBase}
+                openPair={(base) => {
+                  goFromHere({ view: "pair", ...(base ? { tailscaleBase: base } : {}) });
+                  refresh();
+                }}
+                diagnose={() => goFromHere({ view: "doctor" })}
+                chooseConnection={() => goFromHere({ view: "connect" })}
                 relayAction={route.view === "relay" && route.extra !== "search" && route.extra !== "compose" ? route.extra : undefined}
                 registerCtrlC={registerCtrlC}
                 finish={finish}
@@ -369,6 +406,10 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
                 {...viewProps}
                 deps={deps}
                 logs={logs}
+                chooseConnection={() => goFromHere({ view: "connect" })}
+                pair={() => goFromHere({ view: "pair" })}
+                settings={() => goFromHere({ view: "settings" })}
+                start={deps.control.available && deps.api ? () => { goHome(); void control("up"); } : undefined}
                 toggleLogs={() => go({ view: logs ? "doctor" : "logs" })}
               />
             )}

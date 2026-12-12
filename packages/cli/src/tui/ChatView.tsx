@@ -211,7 +211,7 @@ export function ChatView(props: ChatProps): React.JSX.Element {
     : focus === "search"
       ? "输入筛选 · Tab 切换全文 · Enter/↓ 回列表 · Esc 清空/返回"
       : focus === "compose"
-        ? `${card && props.decisionEnabled ? "Ctrl+P 审批 · " : ""}Enter 发送 · Ctrl+X 中止 · Ctrl+T 详情 · Tab 操作 · Esc 返回列表`
+        ? `Enter 发送 · Esc 返回列表 · ${card && props.decisionEnabled ? "Ctrl+P 审批 · " : ""}Tab 操作 · Ctrl+X 中止 · Ctrl+T 详情`
         : "↑↓ 选会话 · Enter/→ 对话 · f 搜索 · Tab 操作 · ? 帮助 · Esc 返回";
 
   return (
@@ -566,7 +566,7 @@ function ChatThread({ session, composing, editingApproval, back, thread, deps, a
             ? "↑↓ 或 1-9 选择 · Enter 确认 · Esc 返回对话"
             : "←→ 选按钮 · Enter 确认 · Esc 返回对话"
           : composing
-            ? "Enter 发送 · PgUp/PgDn/滚轮 翻历史 · Esc 返回列表"
+            ? "PgUp/PgDn 翻历史 · Ctrl+O 在终端打开"
             : "Enter 或 → 进入输入 · 滚轮 翻历史"}
       </Hint>
     </Box>

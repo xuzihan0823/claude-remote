@@ -1,6 +1,8 @@
+import { isIPv4 } from "node:net";
+
 import { Box, Text, useInput } from "ink";
 import TextInput from "ink-text-input";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import wrapAnsi from "wrap-ansi";
 
 import type { RelayStatus } from "../api.js";
@@ -15,17 +17,23 @@ import { RelayForm } from "./RelayForm.js";
 import { theme } from "./theme.js";
 import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
 
-export type SettingsTab = "settings" | "pair" | "relay";
+export type SettingsTab = "settings" | "connect" | "pair" | "relay";
 export type RelayAction = "status" | "on" | "off" | "add" | "remove";
 
 const titles: Record<SettingsTab, string> = {
-  settings: "Daemon 配置",
+  settings: "设置",
+  connect: "连接 iPhone",
   pair: "手机配对",
   relay: "Relay 节点",
 };
 
 type SettingsControls = {
   deps: TuiDeps;
+  openPair: (base?: string) => void;
+  done: () => void;
+  diagnose: () => void;
+  chooseConnection: () => void;
+  tailscaleBase: string | undefined;
   snap: DaemonSnapshot | undefined;
   width: number;
   rows: number;
@@ -48,7 +56,7 @@ export function SettingsView({ tab, relayAction, finish, refresh, ...props }: Se
     <Box flexDirection="column">
       <Text bold color={theme.highlight} wrap="truncate-end">{titles[tab]}</Text>
       <Rule width={props.width} />
-      {tab === "settings" && <ConfigTab {...props} finish={finish} refresh={refresh} />}
+      {(tab === "settings" || tab === "connect") && <ConfigTab {...props} guided={tab === "connect"} finish={finish} refresh={refresh} />}
       {tab === "pair" && <PairInfoView {...props} />}
       {tab === "relay" && <RelayTab {...props} initialAction={relayAction} refresh={refresh} />}
       {props.popover}
@@ -60,10 +68,16 @@ const connectionActions = [
   { action: "tailscale" as const, label: "一键配置 Tailscale", hint: "自动检测可用的 Tailscale 直连地址，必要时配置 HTTPS Serve" },
   { action: "relay" as const, label: "管理 Relay 节点", hint: "添加、诊断、启停或移除自建 Relay 节点" },
 ];
+const guidedActions = [
+  { action: "tailscale", label: "外出使用 · Tailscale", hint: "手机与主机加入同一 Tailscale 网络" },
+  { action: "lan", label: "同一局域网", hint: "连接同一 Wi-Fi，设置主机监听地址" },
+  { action: "relay", label: "自建中转 · Relay", hint: "添加或管理自己的 Relay 服务器" },
+] as const;
 const resetToken = { action: "token" as const, label: "重置 token", hint: "生成新的访问凭据；旧令牌会失效，已配对手机需重新扫码" };
 
 type ConfigSelectable =
   | (typeof connectionActions)[number]
+  | (typeof guidedActions)[number]
   | ConfigValue
   | typeof resetToken;
 
@@ -87,13 +101,14 @@ function formatConfigValue(item: ConfigValue): string {
 const NETWORK_KEYS: ReadonlySet<ConfigKey> = new Set(["BRIDGE_HOST", "BRIDGE_PORT", "AUTOSTART"]);
 
 function ConfigTab(props: SettingsControls & {
+  guided: boolean;
   finish: (exit: TuiExit) => void;
   refresh: () => void;
 }): React.JSX.Element {
-  const { deps, snap, width, rows, active, close, commands, help, registerCtrlC, flash, finish, refresh, popover } = props;
+  const { guided, deps, snap, width, rows, active, close, commands, help, registerCtrlC, flash, finish, refresh, popover } = props;
   const [values, setValues] = useState(deps.config.read);
   const [index, setIndex] = useState(0);
-  const [connection, setConnection] = useState<"tailscale" | "relay">();
+  const [connection, setConnection] = useState<"tailscale" | "relay" | "lan">();
   const [editing, setEditing] = useState<string>();
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -123,22 +138,21 @@ function ConfigTab(props: SettingsControls & {
         selectables.push(entry);
       }
     };
-    pushSection("远程连接", connectionActions);
-    pushSection("服务与网络", network);
-    pushSection("通知与运行", other);
-    pushSection("安全", [resetToken]);
+    if (guided) {
+      pushSection("选择连接方式", [...guidedActions]);
+    } else {
+      pushSection("远程连接", connectionActions);
+      pushSection("服务与网络", network);
+      pushSection("通知与运行", other);
+      pushSection("安全", [resetToken]);
+    }
     return { rowsList: builtRows, items: selectables };
-  }, [values]);
+  }, [values, guided]);
 
   const selectedIndex = Math.min(index, Math.max(0, items.length - 1));
   const selected = items[selectedIndex]!;
   const entry = "field" in selected ? selected : undefined;
   const back = (): void => setConnection(undefined);
-  const tailscaleReady = useCallback(() => {
-    setConnection(undefined);
-    refresh();
-    flash("已接入 Tailscale · 返回首页按 3 查看手机配对");
-  }, [flash, refresh]);
 
   const apply = async (message: string, reloadTo?: SettingsTab): Promise<void> => {
     setValues(deps.config.read());
@@ -154,7 +168,7 @@ function ConfigTab(props: SettingsControls & {
       const restart = reloadTo && deps.control.restartConfigured ? deps.control.restartConfigured : deps.control.restart;
       const ready = await restart(controller.signal);
       if (controller.signal.aborted) return;
-      if (reloadTo) finish({ kind: "reload", then: reloadTo });
+      if (reloadTo) finish({ kind: "reload", then: !ready && reloadTo === "pair" ? "doctor" : reloadTo });
       else flash(ready ? `${message}，daemon 已重启` : `${message}，重启后未检测到 daemon · 连接检测 → 查看日志`);
     } catch (error) {
       if (!controller.signal.aborted) flash(`${message}，重启失败：${errorText(error)}`);
@@ -214,8 +228,24 @@ function ConfigTab(props: SettingsControls & {
     }
   }, { isActive: active && connection === undefined });
 
-  if (connection === "tailscale") return <TailscaleSetup {...props} close={back} complete={tailscaleReady} />;
-  if (connection === "relay") return <RelayTab {...props} close={back} initialAction={undefined} refresh={refresh} />;
+  if (connection === "lan") {
+    const host = values.find((value) => value.field.key === "BRIDGE_HOST");
+    const lan = sortChannels(snap?.connect?.bases ?? []).find((entry) => entry.kind === "lan" && isIPv4(new URL(entry.url).hostname));
+    const address = lan ? new URL(lan.url).hostname : "0.0.0.0";
+    const ready = deps.listenHost === address || deps.listenHost === "0.0.0.0" || deps.listenHost === "::";
+    return (
+      <LanSetup {...props} close={back} busy={busy} ready={ready} address={address} save={() => {
+        if (applying.current) return;
+        if (!host) { flash("当前无法修改监听地址"); return; }
+        try {
+          deps.config.set(host.field, address);
+          void apply("已保存监听地址", "pair");
+        } catch (error) { flash(errorText(error)); }
+      }} />
+    );
+  }
+  if (connection === "tailscale") return <TailscaleSetup {...props} close={back} />;
+  if (connection === "relay") return <RelayTab {...props} close={back} guided={guided} initialAction={undefined} refresh={refresh} />;
   if (confirm) {
     return (
       <Box flexDirection="column">
@@ -252,6 +282,16 @@ function ConfigTab(props: SettingsControls & {
         }
         const current = row.itemIndex === selectedIndex;
         const actionItem = "action" in row.item ? row.item : undefined;
+        if (guided && actionItem) {
+          return (
+            <Box key={actionItem.action} marginY={rows >= 19 ? 1 : 0} flexDirection="column">
+              <Selection active={current && active}>
+                <Text bold={current} {...(current ? { color: theme.highlight } : {})} wrap="truncate-end">{actionItem.label}</Text>
+                {rows >= 13 && <Hint>{actionItem.hint}</Hint>}
+              </Selection>
+            </Box>
+          );
+        }
         const item = actionItem ? undefined : (row.item as ConfigValue);
         const isRelayRow = actionItem?.action === "relay";
         return (
@@ -287,7 +327,7 @@ function ConfigTab(props: SettingsControls & {
           </Selection>
         );
       })}
-      <Text color={theme.muted} wrap="truncate-end">{noticeLine(itemHint, width)}</Text>
+      <Text color={theme.muted} wrap="truncate-end">{noticeLine(guided && rows >= 13 ? "手机已配置过？按 / 搜索「手机配对」" : itemHint, width)}</Text>
       {busy ? <Text color={theme.accent}>{spinnerAt(time)} 重启中…</Text>
         : (
           <Hint>
@@ -306,9 +346,45 @@ function ConfigTab(props: SettingsControls & {
   );
 }
 
-function TailscaleSetup({ deps, width, rows, active, close, commands, help, popover, complete }: SettingsControls & {
-  complete: () => void;
+function LanSetup({ deps, snap, width, active, close, ready, busy, address, save, openPair, registerCtrlC }: SettingsControls & {
+  ready: boolean; busy: boolean; address: string; save: () => void;
 }): React.JSX.Element {
+  useEffect(() => registerCtrlC(() => {
+    if (!busy) close();
+    return true;
+  }), [busy, close, registerCtrlC]);
+  useInput((_, key) => {
+    if (key.escape && !busy) close();
+  }, { isActive: active });
+  if (!ready && (!snap?.reachable || snap.unauthorized || snap.hosting === "external" || !deps.control.available)) {
+    return (
+      <Box flexDirection="column">
+        <Text color={theme.warning}>{snap?.hosting === "external"
+          ? "本机服务由其他进程管理，请在启动它的控制台设置监听地址。"
+          : "当前无法管理本机服务，请先检查连接。"}</Text>
+        <ActionBar width={width} active={active} actions={[{ label: "返回", run: close }]} />
+      </Box>
+    );
+  }
+  const scope = address === "0.0.0.0" ? "所有 IPv4 网络接口" : "局域网地址";
+  return (
+    <Box flexDirection="column">
+      <Text bold>同一局域网</Text>
+      {ready ? <Text>已配置局域网监听。请将手机连到同一网络。</Text> : (
+        <>
+          <Text>将在{scope}上监听（{address}）。请只在可信网络使用。</Text>
+          <Text color={theme.warning}>保存会重启本机服务并断开现有连接，待审批请求会被拒绝。</Text>
+        </>
+      )}
+      <ActionBar key={address} width={width} active={active && !busy} actions={ready
+        ? [{ label: "手机配对", run: () => openPair() }, { label: "返回", run: close }]
+        : [{ label: "取消", run: close }, { label: "保存并重启", run: save }]} />
+      <Hint>{busy ? "正在重启…" : "←→ 选择 · Enter 确认 · Esc 返回"}</Hint>
+    </Box>
+  );
+}
+
+function TailscaleSetup({ deps, width, rows, active, close, commands, help, popover, openPair }: SettingsControls): React.JSX.Element {
   const [attempt, setAttempt] = useState(0);
   const [output, setOutput] = useState<string[]>([]);
   const [error, setError] = useState<string>();
@@ -342,11 +418,11 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
     return () => controller.abort();
   }, [attempt, deps]);
 
-  const leave = (): void => { if (result) complete(); else close(); };
+  useEffect(() => {
+    if (active && result) openPair(result);
+  }, [active, result, openPair]);
   const height = Math.max(1, rows - (popover ? 15 : 6));
-  const body = result
-    ? `连接方式：${result.startsWith("https:") ? "HTTPS Serve" : "Tailscale IP 直连"}\n连接地址：\n${result}\n\n返回首页按 3 查看手机配对。`
-    : [error, ...output].filter(Boolean).join("\n") || "正在检测本机 Tailscale 直连地址；若需配置 HTTPS Serve，将显示浏览器授权链接。";
+  const body = [error, ...output].filter(Boolean).join("\n") || "正在检测本机 Tailscale 直连地址。需要授权时将显示浏览器链接。";
   const lines = wrapAnsi(body, width, { hard: true, trim: false }).split("\n");
   const maxStart = Math.max(0, lines.length - height);
   const start = Math.min(offset, maxStart);
@@ -355,7 +431,7 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
   useMouseScroll((event) => scrollBy(event.direction === "up" ? -event.lines : event.lines), active && maxStart > 0);
 
   useInput((input, key) => {
-    if (key.escape) leave();
+    if (key.escape) close();
     else if (input === "/") commands();
     else if (input === "?") help();
     else if (key.upArrow) scrollBy(-1);
@@ -370,24 +446,25 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
       <Text>{lines.slice(start, start + height).join("\n")}</Text>
       <ActionBar key={result ? "ready" : error ? "retry" : "waiting"} active={active} width={width} actions={[
         ...(error ? [{ label: "重试", run: () => setAttempt((value) => value + 1) }] : []),
-        { label: result || error ? "返回" : "取消接入", run: leave },
+        { label: result || error ? "返回" : "取消接入", run: close },
       ]} />
       <Hint>←→ 选按钮 · Enter 确认{maxStart > 0 ? " · ↑↓/滚轮 滚动" : ""} · Esc 返回</Hint>
     </Box>
   );
 }
 
-function PairInfoView({ deps, snap, width, rows, active, close, commands, help, flash, popover }: SettingsControls): React.JSX.Element {
+function PairInfoView({ deps, snap, width, rows, active, close, commands, help, flash, popover,
+  tailscaleBase, done, diagnose, chooseConnection }: SettingsControls): React.JSX.Element {
   const [state, setState] = useState<{ details?: PairingDetails; error?: string }>();
   const [cycle, setCycle] = useState(0);
   const [offset, setOffset] = useState(0);
-  const [qrOnly, setQrOnly] = useState(false);
+  const [manualMode, setManualMode] = useState(false);
+  const [revealed, setRevealed] = useState(false);
   const channelBases = JSON.stringify(snap?.connect?.bases ?? []);
   useEffect(() => {
     setOffset(0);
-    setQrOnly(false);
-  }, [cycle, deps]);
-  useEffect(() => {
+    setManualMode(false);
+    setRevealed(false);
     const controller = new AbortController();
     setState(undefined);
     void deps.pair(controller.signal).then(
@@ -400,7 +477,7 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
   const details = state?.details;
   const qr = details?.qr?.trimEnd();
   const qrLines = qr?.split("\n") ?? [];
-  const height = Math.max(1, rows - (popover ? 16 : 6));
+  const height = Math.max(1, rows - 6);
   const relayBases = useMemo(
     () => new Set((snap?.connect?.relays ?? []).flatMap((relay) => (relay.base ? [relay.base] : []))),
     [snap?.connect?.relays],
@@ -409,38 +486,40 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
     () => (details ? sortChannels(details.bases, relayBases) : []),
     [details, relayBases],
   );
-  const e2eeLine = `端到端加密：${deps.e2eeEnabled ? "已启用" : "未启用"}`;
-  const manual = details
-    ? [
-        e2eeLine,
-        "访问令牌（Token）",
-        plainText(details.token),
-        "可用连接地址（按推荐排序）",
-        ...sortedBases.map((entry) => `[${entry.badge}] ${plainText(entry.url)}`),
-      ].join("\n")
-    : "";
-  const lines = wrapAnsi(manual, width, { hard: true, trim: false }).split("\n");
-  const qrFits = qrLines.length > 0 && qrLines.length <= height && qrLines.every((line) => displayWidth(plainText(line)) <= width);
-  const bothFit = qrFits && qrLines.length + lines.length <= height;
-  const canToggle = qrFits && !bothFit;
-  const showQrOnly = canToggle && qrOnly;
-  const showQr = bothFit || showQrOnly;
-  const maxStart = showQrOnly ? 0 : Math.max(0, lines.length - height);
+  const qrWidth = Math.max(0, ...qrLines.map((line) => displayWidth(plainText(line))));
+  const qrFits = qrLines.length > 0 && qrLines.length <= height && qrWidth <= width;
+  const showQr = qrFits && !manualMode;
+  const showManual = !showQr && !!details;
+  const addresses = sortedBases.map((entry) => `[${entry.badge}] ${plainText(entry.url)}`);
+  const description = [
+    ...(tailscaleBase && details?.bases.includes(tailscaleBase)
+      ? [`已接入 Tailscale · ${tailscaleBase.startsWith("https:") ? "HTTPS Serve" : "Tailscale IP 直连"}`] : []),
+    `端到端加密：${deps.e2eeEnabled ? "已启用" : "未启用"}`,
+    ...(showManual ? [revealed && details ? "访问令牌（Token）" : "访问令牌  ••••••••", ...(revealed && details ? [plainText(details.token)] : [])] : []),
+    ...addresses,
+  ];
+  const lines = wrapAnsi(description.join("\n"), width, { hard: true, trim: false }).split("\n");
+  const maxStart = showManual ? Math.max(0, lines.length - height) : 0;
   const start = Math.min(offset, maxStart);
   const scrollBy = (delta: number): void => setOffset((current) => Math.min(maxStart, Math.max(0, Math.min(current, maxStart) + delta)));
-
-  let pairingHint = "请用下方地址和令牌手动配对";
-  if (showQr) pairingHint = "用手机相机或 App 扫码 · 二维码含访问凭据";
-  else if (!qr) pairingHint = "二维码生成失败，可用下方地址和令牌配对";
-  else if (!qrFits) pairingHint = "窗口较窄已切换为文本，放大终端可显示二维码";
-
-  useMouseScroll((event) => scrollBy(event.direction === "up" ? -event.lines : event.lines), active && maxStart > 0 && !showQrOnly);
+  const pairingHint = showQr ? "用 iPhone 扫码 · 配对码含访问凭据，请勿分享"
+    : !qr ? "二维码生成失败，可手动配对"
+      : !qrFits ? `扫码至少需 ${qrWidth + 4} 列 × ${qrLines.length + 6} 行，或手动配对` : "仅在自己的手机上输入地址和令牌";
+  const toggleMode = (): void => {
+    setManualMode(!manualMode);
+    setRevealed(false);
+    setOffset(0);
+  };
+  useEffect(() => {
+    if (!active || !showManual) setRevealed(false);
+  }, [active, showManual]);
+  useMouseScroll((event) => scrollBy(event.direction === "up" ? -event.lines : event.lines), active && maxStart > 0);
 
   useInput((input, key) => {
     if (key.escape) close();
     else if (input === "/") commands();
     else if (input === "?") help();
-    else if (!showQrOnly && maxStart > 0) {
+    else if (maxStart > 0) {
       if (key.upArrow) scrollBy(-1);
       else if (key.downArrow) scrollBy(1);
       else if (key.pageUp) scrollBy(-height);
@@ -458,25 +537,36 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
     );
   };
 
+  if (popover) return <></>;
   return (
     <Box flexDirection="column">
       {state === undefined ? <Hint>正在读取配对信息…</Hint>
-        : !details ? <Text color={theme.warning} wrap="truncate-end">{state.error ?? "没有可配对的地址，请先在「配置设置」启用 Tailscale、Relay 或局域网监听"}</Text>
+        : !details ? <Text color={theme.warning} wrap="truncate-end">{state.error ?? "尚无配对地址，请先选择连接方式"}</Text>
           : (
             <>
               {showQr && <Text>{qr}</Text>}
-              {!showQrOnly && <Text>{lines.slice(start, start + height).join("\n")}</Text>}
-              <Hint>{pairingHint}{maxStart > 0 && !showQrOnly ? ` · ${start + 1}–${Math.min(lines.length, start + height)}/${lines.length}` : ""}</Hint>
+              {showManual ? <Text>{lines.slice(start, start + height).join("\n")}</Text>
+                : qrLines.length + lines.length <= height && <Text color={theme.muted}>{lines.join("\n")}</Text>}
+              <Hint>{pairingHint}{maxStart > 0 ? ` · ${start + 1}–${Math.min(lines.length, start + height)}/${lines.length}` : ""}</Hint>
             </>
           )}
-      <ActionBar width={width} active={active} actions={[
-        { id: "refresh", label: "刷新", run: () => setCycle((value) => value + 1) },
-        ...(details ? [{ id: "copy-token", label: "复制令牌", run: () => copy("访问令牌", details.token) }] : []),
-        ...(details && sortedBases.length > 0 ? [{ id: "copy-bases", label: "复制地址", run: () => copy("连接地址", sortedBases.map((entry) => entry.url).join("\n")) }] : []),
-        ...(canToggle ? [{ id: "display", label: showQrOnly ? "查看地址和令牌" : "查看二维码", run: () => setQrOnly((value) => !value) }] : []),
-        { id: "back", label: "返回", run: close },
+      <ActionBar key={showQr ? "qr" : showManual ? "manual" : "empty"} width={width} active={active} actions={[
+        ...(showQr ? [
+          { label: "完成", run: done },
+          { label: "手动配对", run: toggleMode },
+        ] : []),
+        ...(showManual && details ? [
+          { id: "reveal", label: revealed ? "隐藏令牌" : "显示令牌", run: () => { setRevealed(!revealed); setOffset(0); } },
+          { label: "复制令牌", run: () => copy("访问令牌", details.token) },
+          { label: "复制地址", run: () => copy("连接地址", sortedBases.map((entry) => entry.url).join("\n")) },
+          ...(qrFits ? [{ label: "查看二维码", run: toggleMode }] : []),
+        ] : []),
+        { label: "刷新", run: () => setCycle((value) => value + 1) },
+        { label: "连接不上", run: diagnose },
+        { label: "更换方式", run: chooseConnection },
+        ...(!showQr ? [{ label: details ? "完成" : "返回", run: details ? done : close }] : []),
       ]} />
-      <Hint>←→ 选按钮 · Enter 确认{maxStart > 0 && !showQrOnly ? " · ↑↓/滚轮 滚动" : ""} · Esc 返回</Hint>
+      <Hint>←→ 选按钮 · Enter 确认{maxStart > 0 ? " · ↑↓/滚轮 滚动" : ""} · Esc 返回</Hint>
     </Box>
   );
 }
@@ -488,14 +578,15 @@ const relayStateLabels: Record<RelayStatus["state"], string> = {
   disabled: "已停用",
 };
 
-function RelayTab({ deps, snap, width, rows, active, close, commands, help, registerCtrlC, refresh, popover, initialAction }: SettingsControls & {
+function RelayTab({ deps, snap, width, rows, active, close, commands, help, registerCtrlC, refresh, popover, initialAction, openPair, guided }: SettingsControls & {
+  guided?: boolean;
   initialAction: RelayAction | undefined;
   refresh: () => void;
 }): React.JSX.Element {
   const [form, setForm] = useState(initialAction === "add");
   const [confirm, setConfirm] = useState<string>();
   const [selection, setSelection] = useState<string>();
-  const [output, setOutput] = useState<{ action: RelayAction; lines: string[]; code?: number }>();
+  const [output, setOutput] = useState<{ action: RelayAction; target?: string; lines: string[]; code?: number }>();
   const [offset, setOffset] = useState<number | undefined>();
   const request = useRef<AbortController | undefined>(undefined);
   const busy = output !== undefined && output.code === undefined;
@@ -519,7 +610,7 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, help, regi
     request.current = controller;
     setForm(false);
     setOffset(undefined);
-    setOutput({ action, lines: [] });
+    setOutput({ action, lines: [], ...(action === "add" && args[0] ? { target: args[0] } : {}) });
     const report = (line: string): void => {
       if (!controller.signal.aborted) setOutput((value) => value && { ...value, lines: [...value.lines, ...line.split("\n")] });
     };
@@ -527,6 +618,7 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, help, regi
       if (controller.signal.aborted) return;
       request.current = undefined;
       setOutput((value) => value && { ...value, code });
+      if (code === 0 && (action === "add" || action === "on")) setSelection("pair");
       refresh();
     };
     void deps.relay([action, ...args], report, controller.signal).then(complete, (error: unknown) => {
@@ -540,12 +632,21 @@ function RelayTab({ deps, snap, width, rows, active, close, commands, help, regi
     return () => { request.current?.abort(); request.current = undefined; };
   }, [deps, initialAction]);
 
+  // Saving a Relay configuration can succeed before the running daemon loads it.
+  const pairReady = output?.code === 0 && (output.action === "add" || output.action === "on")
+    && nodes.some((node) => node.live?.state === "connected" && (!output.target || node.url === output.target));
+  useEffect(() => {
+    if (guided && active && pairReady && selection === "pair" && !form && !confirm) openPair();
+  }, [guided, active, pairReady, selection, form, confirm, openPair]);
+
   const actions: (MenuAction & { id: string })[] = [
     ...nodes.map(({ url, state, configured: inConfig }) => ({
       id: url,
       label: `[${state}] ${plainText(url)}${inConfig ? "" : " · 仅 daemon 报告"}`,
       run: () => setConfirm(url),
     })),
+    ...(pairReady
+      ? [{ id: "pair", label: "手机配对", run: () => openPair() }] : []),
     { id: "add", label: "添加 Relay 节点", run: () => setForm(true) },
     { id: "status", label: "诊断节点", run: () => run("status") },
     ...(file?.configured ? [{ id: "toggle", label: file.enabled ? "停用 Relay" : "启用 Relay", run: () => run(file.enabled ? "off" : "on") }] : []),

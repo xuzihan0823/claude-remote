@@ -28,6 +28,8 @@ export type PairingDetails = Pick<PairInfo, "bases" | "token"> & { qr: string | 
 
 export interface TuiDeps {
   baseUrl: string;
+  listenHost?: string;
+  ownsDaemon?: () => boolean;
   e2eeEnabled?: boolean;
   copyToClipboard?: (text: string) => Promise<void>;
   api: ApiLike | undefined;
@@ -117,6 +119,8 @@ export function realDeps(ctx: Context): TuiDeps {
   });
   return {
     baseUrl: ctx.env.baseUrl,
+    listenHost: ctx.env.host,
+    ownsDaemon: () => ctx.attached.ownedPid !== undefined,
     e2eeEnabled: Boolean(ctx.env.e2eeDesktopPublicKey),
     copyToClipboard: copyTextToClipboard,
     api: ctx.api,

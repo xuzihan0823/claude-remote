@@ -69,22 +69,22 @@ cr
 首次运行 `cr` 会自动初始化 `BRIDGE_TOKEN`（写入 `~/.claude-remote/config.env`）并探测 `claude` 路径。
 
 - 默认模式下 daemon 随 `cr` 启停（关闭控制台或终端即停止）。
-- **macOS** 如需后台常驻与开机自启，在 `cr` 的 **配置设置** 中开启开机自启（由 `launchd` 托管）即可。
+- **macOS** 如需后台常驻与开机自启，在 `cr` 的 **设置** 中开启开机自启（由 `launchd` 托管）即可。
 - **Linux** 建议在 `tmux` / `screen` 中保持 `cr` 运行，或用 `cr up` 在前台托管 daemon。
 
 ### 2. 在 `cr` 中打通连接通道（可同时启用）
 
-- **Tailscale（无需服务器）**：主机与 iPhone 加入同一 tailnet，在 `cr` 首页打开 **配置设置 → 一键配置 Tailscale**。若提示需要浏览器授权启用 HTTPS Serve，按链接授权后重试。
-- **同一 Wi-Fi 局域网**：在 `cr` 的 **配置设置** 中将监听地址改为 `0.0.0.0`（未开启开机自启时重开 `cr` 生效）。
+- **Tailscale（无需服务器）**：主机与 iPhone 加入同一 tailnet，在 `cr` 首页打开 **设置 → 一键配置 Tailscale**。若提示需要浏览器授权启用 HTTPS Serve，按链接授权后重试。
+- **同一 Wi-Fi 局域网**：在 `cr` 的 **设置** 中将监听地址改为 `0.0.0.0`（未开启开机自启时重开 `cr` 生效）。
 - **自建公网 Relay**：先在公网 Linux 服务器（主要验证 Debian / Ubuntu，支持 amd64 / arm64）的云安全组与防火墙放行所需端口（绑定域名默认放行 TCP `443`；不配域名自动申请 IP 证书或自定义端口自动申请证书需同时持续放行 TCP `80`），再运行一键脚本：
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
   ```
 
-  已知域名时可追加 `-s -- --domain relay.example.com`。首次交互安装若遇 80 / 443 端口占用，脚本会自动识别占用服务，支持自动接入已有 Docker / systemd Caddy（含备份与回滚）、确认后停止冲突服务或改用空闲端口（如 `8443`）。安装完成后，在 `cr` 首页进入 **配置设置 → 管理 Relay 节点 → 添加 Relay 节点** 填入地址与密钥，配置热加载生效。自定义端口、已有证书、国内未备案服务器及复用 Nginx / Caddy 见 [自建 Relay 完整教程](deploy/relay/README.md)，完整主机配置说明见 [详细部署文档](docs/deployment.md)。
+  已知域名时可追加 `-s -- --domain relay.example.com`。首次交互安装若遇 80 / 443 端口占用，脚本会自动识别占用服务，支持自动接入已有 Docker / systemd Caddy（含备份与回滚）、确认后停止冲突服务或改用空闲端口（如 `8443`）。安装完成后，在 `cr` 首页进入 **设置 → 管理 Relay 节点 → 添加 Relay 节点** 填入地址与密钥，配置热加载生效。自定义端口、已有证书、国内未备案服务器及复用 Nginx / Caddy 见 [自建 Relay 完整教程](deploy/relay/README.md)，完整主机配置说明见 [详细部署文档](docs/deployment.md)。
 
-通道就绪后，在 `cr` 首页打开 **手机配对** 扫码连接，随时可在 **连接检测** 中验证链路状态。
+在 `cr` 首页按 `3` 连接手机。尚未设置时，可选择 Tailscale、局域网或自建 Relay。Tailscale 接入成功后直接进入配对页。按 `4` 检查本机服务和候选地址，最终请在手机上确认连接。
 
 <details>
 <summary><strong>让终端 AI Agent 一键代劳部署（复制给 Claude Code / Codex）</strong></summary>
@@ -121,13 +121,13 @@ cr
 
 ## `cr` 控制台与排障
 
-日常配置、手机配对、链路诊断与日志查看都在 `cr` 全屏控制台内一站完成，无需手敲一堆零散命令。在首页按 `1`–`7` 或方向键进入对应功能，按 `/` 打开命令菜单，按 `?` 查看快捷键：
+首页根据当前状态优先显示首次连接、连接异常、待审批或继续会话。按 `1`–`5` 分别打开会话、设置、手机连接、连接检测和待审批。按 `/` 打开命令菜单，按 `?` 查看快捷键。用 `/restart` 或 `/down` 重启或停止服务时需确认。按 `q` 退出前可查看手机连接是否会断开。
 
 | 控制台入口 | 做什么 |
 | --- | --- |
-| **聊天接管** | 查看和筛选会话、发消息、处理工具调用，或直接切回本地终端接管（`claude --resume`） |
-| **配置设置** | 一键配置 Tailscale、管理与诊断 Relay 节点，修改监听地址、开机自启（macOS）与通知参数 |
-| **手机配对** | 查看二维码、分类候选地址与一键复制访问令牌 |
+| **继续会话** | 查看和筛选会话、发消息、处理工具调用，或直接切回本地终端接管（`claude --resume`） |
+| **设置** | 一键配置 Tailscale、管理与诊断 Relay 节点，修改监听地址、开机自启（macOS）与通知参数 |
+| **连接 iPhone / 手机配对** | 优先显示二维码。手动配对时可查看地址、显示或复制令牌 |
 | **连接检测** | 一站式检查本机 daemon、Claude CLI、Tailscale 与 Relay 链路状态（诊断与测试统一入口） |
 | **待审批** | 在终端直接批准或拒绝待授权的工具调用与提问请求 |
 | **`/` 命令菜单** | 随时调用 `/check`（连接检测）、`/logs`（实时日志）、`/relay`、`/pair`、`/search`、`/restart` 等 |
@@ -150,7 +150,7 @@ cr
 
 **常见问题：**
 - **连不上或通道异常**：直接在 `cr` 首页打开 **连接检测**（或按 `/` 执行 `/check`）一键排查；需要看详细运行日志时按 `/` 执行 `/logs`。
-- **单个 Relay 接入异常**：在 `cr` 的 **配置设置 → 管理 Relay 节点 → 诊断节点** 中查看分阶段诊断结果；服务器侧检查 `cd /opt/claude-remote-relay && sudo docker compose ps`，并核对域名解析、公网地址、安全组与防火墙端口。
+- **单个 Relay 接入异常**：在 `cr` 的 **设置 → 管理 Relay 节点 → 诊断节点** 中查看分阶段诊断结果；服务器侧检查 `cd /opt/claude-remote-relay && sudo docker compose ps`，并核对域名解析、公网地址、安全组与防火墙端口。
 - **手机显示设备离线**：Relay 在线不等于主机在线，请确认主机未休眠、daemon 正在运行且到 Relay 的连接已建立。
 - **浏览器打开主机根地址返回 404**：符合预期。daemon 只提供 API、WebSocket 与本机配对接口，不提供网页客户端。
 

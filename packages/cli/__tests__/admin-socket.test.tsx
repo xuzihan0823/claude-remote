@@ -109,11 +109,30 @@ test("cr pair, cr relay and TUI use the running daemon's local admin endpoint", 
   const deps = realDeps(ctx);
   const staleLocalEnv = { ...ctx.env, token: "stale-local-test-token" };
   assert.equal((await realDeps({ ...ctx, env: staleLocalEnv }).pair())?.token, info.token);
+  const copy = t.mock.fn(async (_text: string) => {});
+  deps.copyToClipboard = copy;
   const screen = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
   try {
-    for (let attempt = 0; attempt < 40 && !screen.lastFrame()?.includes(serveBase); attempt += 1) await delay(50);
+    const waitFor = async (pattern: RegExp): Promise<void> => {
+      for (let attempt = 0; attempt < 40; attempt += 1) {
+        if (pattern.test(screen.lastFrame() ?? "")) return;
+        await delay(50);
+      }
+      assert.fail("配对页未显示预期操作 " + String(pattern));
+    };
+    await waitFor(/❯ (显示令牌|完成)/);
+    assert.ok(!screen.lastFrame()?.includes(token));
+    if (screen.lastFrame()?.includes("❯ 完成")) {
+      screen.stdin.write("\x1b[C");
+      await waitFor(/❯ 手动配对/);
+      screen.stdin.write("\r");
+    }
+    await waitFor(/❯ 显示令牌/);
     assert.ok(screen.lastFrame()?.includes(serveBase));
+    screen.stdin.write("\r");
+    await waitFor(/❯ 隐藏令牌/);
     assert.ok(screen.lastFrame()?.includes(token));
+    assert.equal(copy.mock.callCount(), 0);
   } finally {
     screen.unmount();
   }

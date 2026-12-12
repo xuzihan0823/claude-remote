@@ -39,8 +39,8 @@ cr
 ### 方案 A：Tailscale（无需额外服务器）
 
 1. 在主机和 iPhone 上安装 Tailscale，并连接同一个 Tailscale 网络。
-2. 在主机的 `cr` 首页选择「配置设置」，选中第一行「一键配置 Tailscale」并按回车。
-3. 若页面显示授权链接，在浏览器打开并启用 HTTPS Serve。若提示重试，授权后按回车。完成后返回首页按 `3` 进入「手机配对」查看新地址或扫码。
+2. 在主机的 `cr` 首页按 `3`，选择「外出使用 · Tailscale」。已有其他连接方式时，可按 `2` 进入「设置」，选择「一键配置 Tailscale」。
+3. 若页面显示授权链接，在浏览器打开并启用 HTTPS Serve。若提示重试，授权后按回车。成功后直接进入配对页。窗口放不下二维码时，按提示放大终端或手动配对。
 
 命令会先检测 daemon 发布的本机 Tailscale IP，并通过鉴权健康检查确认地址属于当前 daemon。若直连可用，就直接使用 `http://<TAILSCALE_IP>:<PORT>`，无需启用 HTTPS，也不改动监听地址或现有 Serve 配置。已配对且在线的手机会收到地址刷新通知。
 
@@ -60,7 +60,7 @@ curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/depl
 
 首次在终端安装时，只需填写访问地址：有域名就填域名（先解析到服务器），没有域名就核对显示的公网 IP 并回车。按提示放行安全组与防火墙端口后，脚本会自动安装依赖、启动 Relay 并配置 HTTPS。
 
-服务就绪后，把脚本打印的完整 `cr relay add …` 命令复制到 Claude Code 主机执行，再用 `cr relay status` 确认连接。也可以在 `cr` 的「配置设置 → 管理 Relay 节点 → 添加 Relay 节点」中分别填写地址和密钥。
+服务就绪后，把脚本打印的完整 `cr relay add …` 命令复制到 Claude Code 主机执行，再用 `cr relay status` 确认连接。也可以在 `cr` 的「设置 → 管理 Relay 节点 → 添加 Relay 节点」中分别填写地址和密钥。
 
 - 支持同时接入多台自有 Relay 容灾；配置热加载生效，无需重启正在进行的会话。
 - 已配对手机完整连接一次（或热加载同步后）会自动获取新 Relay 地址，无需重新扫码。

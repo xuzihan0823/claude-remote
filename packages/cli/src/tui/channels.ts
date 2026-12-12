@@ -67,8 +67,9 @@ export function sortChannels(bases: readonly string[], relayBases?: ReadonlySet<
     .sort((a, b) => a.order - b.order);
 }
 
-/** Produce a concise Chinese summary of currently reachable mobile connection routes. */
-export function summarizeChannels(snap: DaemonSnapshot | undefined): {
+/** pairBases also enumerates network interfaces on loopback-only hosts.
+ * Neither those addresses nor a disconnected relay prove remote access. */
+export function summarizeChannels(snap: DaemonSnapshot | undefined, listenHost?: string, bases?: string[]): {
   summary: string;
   hasMobileRoute: boolean;
   entries: ChannelEntry[];
@@ -85,11 +86,19 @@ export function summarizeChannels(snap: DaemonSnapshot | undefined): {
 
   const relays = snap.connect?.relays ?? [];
   const relayBases = new Set(relays.flatMap((relay) => (relay.base ? [relay.base] : [])));
-  const entries = sortChannels(snap.connect?.bases ?? [], relayBases);
+  const localOnly = listenHost === "localhost" || listenHost === "::1" || listenHost?.startsWith("127.");
+  const entries = sortChannels(bases ?? snap.connect?.bases ?? [], relayBases);
+  const candidates = entries.filter((e) => {
+    if (e.kind === "loopback") return false;
+    if (e.kind === "relay") return relays.some((r) => r.base === e.url && r.state === "connected");
+    if (e.kind === "tailscale" || !listenHost) return true;
+    if (localOnly) return false;
+    if (listenHost === "0.0.0.0" || listenHost === "::") return true;
+    try { return new URL(e.url).hostname.replace(/^\[|\]$/g, "") === listenHost; } catch { return false; }
+  });
   const parts: string[] = [];
 
-  const tsCount = entries.filter((e) => e.kind === "tailscale" || e.kind === "tailscale-ip").length;
-  if (tsCount > 0) parts.push("Tailscale 已就绪");
+  if (candidates.some((e) => e.kind === "tailscale" || e.kind === "tailscale-ip")) parts.push("Tailscale 已发现地址");
 
   if (snap.relayConfigError) {
     parts.push(`Relay ${snap.relayConfigError}`);
@@ -103,13 +112,13 @@ export function summarizeChannels(snap: DaemonSnapshot | undefined): {
     parts.push(snap.relayFile.enabled ? "Relay 待加载" : "Relay 已停用");
   }
 
-  const lanCount = entries.filter((e) => e.kind === "lan" || e.kind === "direct").length;
-  if (lanCount > 0) parts.push(`局域网 ${lanCount} 个`);
+  if (candidates.some((e) => e.kind === "lan")) parts.push("局域网已发现地址");
+  if (candidates.some((e) => e.kind === "direct")) parts.push("已发现直连地址");
 
-  const hasMobileRoute = entries.some((e) => e.kind !== "loopback") || relays.some((r) => r.state === "connected");
+  const hasMobileRoute = candidates.length > 0 || relays.some((r) => r.state === "connected");
   if (parts.length === 0) {
     return {
-      summary: "仅本机回环（请在「配置设置」启用 Tailscale、Relay 或局域网监听）",
+      summary: snap.connect === undefined && !bases ? "通道状态未知" : "尚未设置",
       hasMobileRoute: false,
       entries,
     };

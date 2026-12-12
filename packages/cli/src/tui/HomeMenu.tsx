@@ -1,47 +1,24 @@
 import { Box, Text, useInput } from "ink";
 import { useState, type ReactNode } from "react";
 
-import type { SessionStatus } from "../api.js";
-import { fit, formatUptime } from "../format.js";
+import { fit } from "../format.js";
 import { summarizeChannels } from "./channels.js";
 import type { DaemonSnapshot } from "./deps.js";
 import { PixelLogo } from "./PixelLogo.js";
 import { theme } from "./theme.js";
 import { Hint, Rule, Selection, noticeLine, spinnerAt, useClock } from "./ui.js";
 
-const menu = [
-  { id: "chat", title: "进入聊天接管", description: "查看会话、发消息与处理实时工具调用", short: "实时聊天、工具调用与审批" },
-  { id: "settings", title: "配置设置", description: "配置 Tailscale、Relay 节点与 daemon 参数" },
-  { id: "pair", title: "手机配对", description: "查看二维码、分类地址与一键复制令牌" },
-  { id: "doctor", title: "连接检测", description: "检查本机服务、手机通道、Claude CLI 与 Relay" },
-  { id: "approvals", title: "待审批", description: "处理待授权工具调用与提问请求" },
-  { id: "restart", title: "重启 daemon", description: "原地重启本机后台服务" },
-  { id: "quit", title: "退出", description: "关闭控制台" },
-] as const;
-export type HomeAction = (typeof menu)[number]["id"];
+const shortcuts = { chat: "1", settings: "2", pair: "3", doctor: "4", approvals: "5" };
+type Item = { id: keyof typeof shortcuts; title: string; hint: string };
+export type HomeAction = Item["id"] | "connect" | "quit";
 
 export function HomeMenu({
-  snap,
-  baseUrl,
-  e2eeEnabled,
-  connected,
-  pending,
-  statuses,
-  columns,
-  rows,
-  active,
-  busy,
-  popover,
-  commands,
-  help,
-  act,
+  snap, listenHost, connected, pending, columns, rows, active, busy, popover, commands, help, act,
 }: {
   snap: DaemonSnapshot | undefined;
-  baseUrl: string;
-  e2eeEnabled: boolean | undefined;
+  listenHost: string | undefined;
   connected: boolean;
   pending: number;
-  statuses: ReadonlyMap<string, SessionStatus>;
   columns: number;
   rows: number;
   active: boolean;
@@ -51,92 +28,109 @@ export function HomeMenu({
   help: () => void;
   act: (action: HomeAction) => void;
 }): React.JSX.Element {
-  const [selection, setSelection] = useState(0);
+  // Keep a deliberate selection across WS updates, even when the sections swap.
+  const [chosen, setChosen] = useState<Item["id"]>();
   const time = useClock(busy !== undefined, 80);
   const width = Math.max(1, columns - 4);
-  const logoColumns = rows < 16 ? Math.min(columns, 51) : columns;
-  const logoRows = logoColumns >= 88 ? 3 : logoColumns >= 52 ? 7 : 1;
-  const compact = rows < logoRows + menu.length * 2 + 9 || popover !== undefined;
-  const capacity = Math.max(1, rows - logoRows - (compact ? 6 : 8) - (pending > 0 ? 1 : 0));
-  const start = Math.max(0, Math.min(selection - capacity + 1, menu.length - capacity));
-
+  const channels = summarizeChannels(snap, listenHost);
   const online = snap?.reachable === true && !snap.unauthorized;
-  const status = snap === undefined ? "连接中…" : snap.unauthorized ? "● token 不匹配" : online ? "● 运行中" : "○ 离线";
-  const hosting = snap?.launchd.loaded || snap?.hosting === "launchd"
-    ? "launchd 开机自启"
-    : snap?.hosting === "attached" ? "随 cr 运行" : "外部进程";
-  const channels = summarizeChannels(snap);
-  const totalSessions = snap?.totalSessions ?? snap?.sessions.length ?? 0;
-  const runningSessions = snap?.sessions.filter((item) => (statuses.get(item.sessionId) ?? item.status) === "daemon-driving").length ?? 0;
-  const sessionNote = totalSessions > 0 || runningSessions > 0 ? ` · 运行中会话 ${runningSessions}/${Math.max(totalSessions, runningSessions)}` : "";
-
+  const relayFailed = !!snap?.relayConfigError || snap?.connect?.relays.some((r) => r.state === "error");
+  const diagnose = (snap !== undefined && (!online || !connected)) || (relayFailed && !channels.hasMobileRoute);
+  // Legacy daemons may not report candidate addresses. Keep their admin pairing entry.
+  const setup = online && !!snap.connect && !channels.hasMobileRoute;
+  const status = !snap ? "连接中…" : snap.unauthorized ? "令牌不匹配" : !online ? "○ 本机离线" : "● 本机运行中";
+  const hosting = !snap ? "正在读取服务状态…" : snap.hosting === "attached" ? "随 cr 运行 · 退出后停止服务"
+    : snap.launchd.loaded || snap.hosting === "launchd" ? "后台运行 · 退出控制台后继续运行" : "外部服务 · 退出不影响服务";
+  const phone: Item = { id: "pair", title: setup ? diagnose ? "更换连接方式" : "连接 iPhone" : "手机配对",
+    hint: setup ? "选择连接方式，再扫码配对" : "查看配对码或手动连接" };
+  const check: Item = { id: "doctor", title: online && relayFailed ? "检查 Relay" : "连接检测",
+    hint: !online && snap ? "检查本机服务与认证" : "检查本机服务与手机通道" };
+  const approvals: Item = { id: "approvals", title: pending ? "查看待审批" : "待审批",
+    hint: pending ? `${pending} 条待审批` : online ? "暂无待处理请求" : "等待服务连接" };
+  const chat: Item = { id: "chat", title: "继续会话", hint: "查看历史，在 cr 内续聊" };
+  const settings: Item = { id: "settings", title: "设置", hint: "连接方式、后台运行与通知" };
+  const mobile = { label: "手机连接", items: diagnose ? [check, phone] : [phone, check] };
+  const daily = { label: "日常操作", items: pending ? [approvals, chat, settings] : [chat, approvals, settings] };
+  const groups = diagnose || (setup && !pending) ? [mobile, daily] : [daily, mobile];
+  const items = groups.flatMap((g) => g.items);
+  const index = Math.max(0, items.findIndex((item) => item.id === chosen));
+  const open = (id: Item["id"]): void => act(id === "pair" && setup ? "connect" : id);
   useInput((input, key) => {
-    if (key.ctrl || key.meta || key.super) return;
-    if (busy !== undefined) return;
-    if (key.upArrow) setSelection((i) => Math.max(0, i - 1));
-    else if (key.downArrow) setSelection((i) => Math.min(menu.length - 1, i + 1));
-    else if (key.return && key.eventType !== "repeat") act(menu[selection]!.id);
-    else if (/^[1-9]$/.test(input) && Number(input) <= menu.length) {
-      const index = Number(input) - 1;
-      setSelection(index);
-      act(menu[index]!.id);
-    } else if (input === "/") commands();
+    if (key.ctrl || key.meta || key.super || busy) return;
+    if (key.upArrow || key.downArrow) {
+      setChosen(items[Math.max(0, Math.min(items.length - 1, index + (key.upArrow ? -1 : 1)))]?.id);
+      return;
+    }
+    if (key.eventType === "repeat") return;
+    const shortcut = items.find((item) => shortcuts[item.id] === input);
+    if (key.return) open(items[index]!.id);
+    else if (shortcut) open(shortcut.id);
+    else if (input === "/") commands();
     else if (input === "?") help();
-    else if (input === "q") act("quit");
+    else if (input === "q" || input === "7") act("quit");
   }, { isActive: active });
 
+  const compact = rows < 17 || width < 46 || !!popover;
+  const roomy = !compact && rows >= 21;
+  const minimal = rows < 13;
+  const capacity = Math.max(1, rows - 4);
+  const start = Math.max(0, index - capacity + 1);
+  const visible = minimal ? items.slice(start, start + capacity) : items;
+  const brief = snap?.hosting === "attached" ? "退出后停止服务" : hosting;
+  const detail = busy ? `${spinnerAt(time)} ${busy}…`
+    : online && !connected ? "实时通道断开 · " + brief : width < 28 ? brief : hosting;
+  const keys = width < 30 ? "↑↓ Enter / ? q 退出" : width < 50
+    ? "↑↓ Enter  / 命令  ? 帮助  q 退出"
+    : "↑↓ 选择   Enter 打开   / 命令   ? 帮助   q 退出";
   return (
-    <Box flexDirection="column" paddingX={columns >= 24 ? 2 : 1}>
-      <PixelLogo columns={logoColumns} width={width} />
-      <Box flexDirection="column" marginTop={compact ? 0 : 1}>
-        <Text wrap="truncate-end">
-          <Text color={online ? theme.online : snap?.unauthorized ? theme.error : theme.muted}>daemon {status}</Text>
-          {snap?.uptimeMs === undefined ? "" : `  ${formatUptime(snap.uptimeMs)}`}
-          {snap ? ` · ${hosting}` : ""}
-          {online && !connected ? " · 实时通道断开" : ""}
-          {busy === undefined ? "" : <Text color={theme.accent}>  {spinnerAt(time)} {busy}…</Text>}
-        </Text>
-        <Hint>
-          {noticeLine(
-            `本机 ${baseUrl} · claude ${snap?.claudeCliVersion ?? "—"} · E2EE ${e2eeEnabled ? "已启用" : "未启用"}${sessionNote}`,
-            width,
-          )}
-        </Hint>
-        <Text color={channels.hasMobileRoute ? theme.online : online ? theme.warning : theme.muted} wrap="truncate-end">
-          {noticeLine(`手机通道  ${channels.summary}`, width)}
-        </Text>
-        {pending > 0 && (
-          <Text bold color={theme.warning} wrap="truncate-end">
-            {noticeLine(`⚠ ${pending} 条待审批 · 按 5 立即处理`, width)}
-          </Text>
-        )}
+    <Box flexDirection="column" paddingX={2} width={columns}>
+      <Box alignItems="center">
+        {!compact && <PixelLogo />}
+        <Box flexDirection="column" flexGrow={1} minWidth={0}>
+          <Box justifyContent="space-between">
+            <Text bold wrap="truncate-end">{width < 30 ? "cr" : "Claude Remote"}</Text>
+            <Text color={online ? theme.online : theme.warning} wrap="truncate-end">{status}</Text>
+          </Box>
+          <Text color={busy ? theme.accent : online && !connected ? theme.warning : theme.muted} wrap="truncate-end">{detail}</Text>
+        </Box>
       </Box>
       <Rule width={width} />
       {popover ?? (
         <>
-          <Box flexDirection="column" width={Math.min(width, 78)}>
-            {menu.slice(start, start + capacity).map((item, i) => {
-              const number = start + i + 1;
-              const focused = selection === number - 1;
-              return (
-                <Selection key={item.id} active={focused}>
-                  <Text color={focused ? theme.highlight : theme.text} bold={focused} wrap="truncate-end">
-                    {number}  {item.title}
-                    {item.id === "approvals" && pending > 0 && (
-                      <Text color={theme.warning}> · {pending} 条待处理</Text>
-                    )}
-                    {compact && width >= 55 && <Text color={theme.muted}>  {item.description}</Text>}
-                  </Text>
-                  {!compact && <Hint>{fit(width < 48 && "short" in item ? item.short : item.description, width - 4, false)}</Hint>}
-                </Selection>
-              );
-            })}
-          </Box>
-          <Hint>
-            {width < 48
-              ? "↑↓/1-7 打开 · / 命令 · ? 帮助 · q 退出"
-              : "↑↓ 选择 · Enter 或 1-7 打开 · / 命令 · ? 帮助 · q 退出"}
-          </Hint>
+          {groups.map((group) => (
+            <Box key={group.label} flexDirection="column" marginTop={compact ? 0 : 1}>
+              {!minimal && (
+                <Box justifyContent="space-between">
+                  <Text bold>{group.label}</Text>
+                  {group === mobile && (
+                    <Text color={!channels.hasMobileRoute || relayFailed ? theme.warning : theme.muted} wrap="truncate-end">
+                      {noticeLine(channels.summary, width - 10)}
+                    </Text>
+                  )}
+                </Box>
+              )}
+              {group.items.filter((item) => visible.includes(item)).map((item) => {
+                const focused = item.id === items[index]?.id;
+                const count = item === approvals && pending > 0;
+                return (
+                  <Box flexDirection="column" key={item.id} marginTop={roomy ? 1 : 0}>
+                    <Selection active={focused}>
+                      <Box justifyContent="space-between">
+                        <Text {...(focused ? { color: theme.highlight } : {})} bold={focused} wrap="truncate-end">
+                          {fit(item.title, width >= 46 ? 20 : Math.max(1, width - 8), width >= 46)}
+                          {width >= 46 && <Text color={count ? theme.warning : theme.muted}>{fit(item.hint, width - 28, false)}</Text>}
+                          {width < 46 && count && <Text color={theme.warning}> · {pending}</Text>}
+                        </Text>
+                        <Text color={focused ? theme.highlight : theme.muted}>[{shortcuts[item.id]}]</Text>
+                      </Box>
+                    </Selection>
+                  </Box>
+                );
+              })}
+            </Box>
+          ))}
+          {!minimal && <Box marginTop={compact ? 0 : 1}><Rule width={width} /></Box>}
+          <Hint>{keys}</Hint>
         </>
       )}
     </Box>

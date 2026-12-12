@@ -21,8 +21,7 @@ type Diagnosis = {
   relaySnapshot?: Check;
   report: string[];
   relayCode?: number;
-  hasMobileRoute?: boolean;
-  channelSummary?: string;
+  snapshot?: DaemonSnapshot;
 };
 const empty: Diagnosis = { bases: [], report: [] };
 const marks = { ok: "✓", warn: "!", error: "✗", neutral: "·" };
@@ -39,7 +38,9 @@ function relayCheck(snap: DaemonSnapshot): Check {
   return { tone: connected ? "ok" : "neutral", text };
 }
 
-export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close, commands, help, popover }: {
+export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close, commands, help, popover, chooseConnection, pair, settings, start: startService }: {
+  start: (() => void) | undefined;
+  chooseConnection: () => void; pair: () => void; settings: () => void;
   deps: TuiDeps; width: number; rows: number; logs: boolean; active: boolean;
   toggleLogs: () => void; close: () => void; commands: () => void; help: () => void; popover?: ReactNode;
 }): React.JSX.Element {
@@ -75,12 +76,10 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
         : snap.hosting === "attached" ? "随 cr 运行" : "非 launchd 托管";
       const status = snap.unauthorized ? "认证失败" : snap.reachable ? "可达" : "离线";
       const uptime = snap.uptimeMs === undefined ? "时长未知" : formatUptime(snap.uptimeMs);
-      const channels = summarizeChannels(snap);
       update((r) => ({
         ...r,
         relaySnapshot: relayCheck(snap),
-        hasMobileRoute: channels.hasMobileRoute,
-        channelSummary: channels.summary,
+        snapshot: snap,
         daemon: {
           tone: snap.reachable && !snap.unauthorized ? "ok" : "error",
           text: [status, snap.version ?? "版本未知", uptime, mode, snap.error].filter(Boolean).join(" · "),
@@ -120,19 +119,22 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
   const attention = errorCount + warnCount;
 
   const classifiedBases = sortChannels(result.bases);
-  const hasAnyMobileRoute = result.hasMobileRoute === true || classifiedBases.some((entry) => entry.kind !== "loopback");
+  const channels = summarizeChannels(result.snapshot, deps.listenHost, result.admin?.tone === "ok" ? result.bases : undefined);
   let verdict = `正在检测本机服务与手机通道 (${complete}/4)…`;
   let verdictColor: string = theme.accent;
   if (errorCount > 0) {
-    verdict = `✗ 发现 ${errorCount} 项异常，请查看下方详情或日志`;
+    verdict = result.snapshot && !result.snapshot.reachable ? "✗ 本机服务离线，请确认服务已启动"
+      : result.snapshot?.unauthorized ? "✗ 访问令牌不匹配，请检查本机配置"
+        : relay?.tone === "error" ? "✗ Relay 异常，可重新检测或更换连接方式"
+          : `✗ 发现 ${errorCount} 项异常，请查看下方详情或日志`;
     verdictColor = theme.error;
   } else if (complete === 4) {
-    if (!hasAnyMobileRoute) {
+    if (!channels.hasMobileRoute) {
       verdict = "! 服务已运行，但尚无手机远程通道（请配置 Tailscale、Relay 或局域网监听）";
       verdictColor = theme.warning;
     } else {
-      verdict = `✓ 服务正常 · 手机可通过 ${result.channelSummary ?? `${classifiedBases.length} 个通道`} 连接`;
-      verdictColor = theme.online;
+      verdict = `${attention ? "!" : "✓"} ${channels.summary} · 请在手机上确认连接`;
+      verdictColor = attention ? theme.warning : theme.online;
     }
   }
 
@@ -153,6 +155,7 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
       const title = width >= 55 ? fit(label, 19) : label;
       append(`${mark}  ${title}  ${check?.text ?? "检测中…"}`, check ? colors[check.tone] : theme.muted);
     }
+    append(`本机地址  ${deps.baseUrl} · WebSocket 加密${deps.e2eeEnabled ? "已启用" : "未启用"}`, theme.muted);
     if (classifiedBases.length) {
       append("");
       append("手机候选地址", theme.text, true);
@@ -188,6 +191,14 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
   const actions = [
     ...(logs ? [{ label: "返回检测", run: switchView }] : [
       { label: "重新检测", run: () => { setOffset(undefined); setCycle((n) => n + 1); } },
+      ...(result.daemon?.tone === "error" ? [
+        ...(result.snapshot && !result.snapshot.reachable && startService ? [{ label: "启动服务", run: startService }] : []),
+        { label: "检查设置", run: settings },
+      ]
+        : complete === 4 ? [
+          ...(channels.hasMobileRoute && result.admin?.tone === "ok" ? [{ label: "手机配对", run: pair }] : []),
+          { label: relay?.tone === "error" || channels.hasMobileRoute ? "更换连接方式" : "选择连接方式", run: chooseConnection },
+        ] : []),
       { label: "查看日志", run: switchView },
     ]),
     { label: "返回", run: close },

@@ -69,22 +69,22 @@ cr
 On first run, `cr` generates `BRIDGE_TOKEN` (stored in `~/.claude-remote/config.env`) and detects the `claude` executable automatically.
 
 - By default, the daemon follows the lifecycle of `cr` (closing the console or terminal stops it).
-- **macOS:** To keep the daemon running in the background and start at login (`launchd`), turn on autostart in `cr` under **配置设置** (Settings).
+- **macOS:** To keep the daemon running in the background and start at login (`launchd`), turn on autostart in `cr` under **设置** (Settings).
 - **Linux:** Keep `cr` running inside `tmux` or `screen`, or run `cr up` in the foreground.
 
 ### 2. Enable a connection route in `cr` (can be combined)
 
-- **Tailscale (no server needed):** Join both host and iPhone to the same tailnet, then open **配置设置 → 一键配置 Tailscale** (Settings → One-click Tailscale) in `cr`. If prompted to enable HTTPS Serve in a browser, approve the link and retry.
-- **Same Wi-Fi (LAN):** In `cr` under **配置设置** (Settings), change the listen address to `0.0.0.0` (reopen `cr` if autostart is off).
+- **Tailscale (no server needed):** Join both host and iPhone to the same tailnet, then open **设置 → 一键配置 Tailscale** (Settings → One-click Tailscale) in `cr`. If prompted to enable HTTPS Serve in a browser, approve the link and retry.
+- **Same Wi-Fi (LAN):** In `cr` under **设置** (Settings), change the listen address to `0.0.0.0` (reopen `cr` if autostart is off).
 - **Self-hosted Relay:** On a public Linux server (primarily validated on Debian / Ubuntu, amd64 or arm64), allow the required TCP ports in both your cloud security group and server firewall first (TCP `443` for a domain on the default port; TCP `443` and persistent TCP `80` for automatic IP certificates or custom-port auto-certs), then run:
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/xuzihan0823/claude-remote/main/deploy/relay/install.sh | sudo bash
   ```
 
-  To supply a domain non-interactively, append `-s -- --domain relay.example.com`. During an interactive first-time install, if port 80 or 443 is already in use, the installer identifies the occupying service and can automatically connect to a supported Docker or systemd Caddy setup (with backup and rollback), stop a conflicting service after confirmation, or switch to an available port such as `8443`. Once ready, open **配置设置 → 管理 Relay 节点 → 添加 Relay 节点** (Settings → Manage Relay → Add Relay) in `cr` and enter the URL and secret; settings hot-reload automatically. For custom ports, existing certificates, un-ICP-filed China servers, or reusing Nginx / Caddy, see the [full Relay guide (Chinese)](deploy/relay/README.md); for full host setup steps, see the [deployment guide (Chinese)](docs/deployment.md).
+  To supply a domain non-interactively, append `-s -- --domain relay.example.com`. During an interactive first-time install, if port 80 or 443 is already in use, the installer identifies the occupying service and can automatically connect to a supported Docker or systemd Caddy setup (with backup and rollback), stop a conflicting service after confirmation, or switch to an available port such as `8443`. Once ready, open **设置 → 管理 Relay 节点 → 添加 Relay 节点** (Settings → Manage Relay → Add Relay) in `cr` and enter the URL and secret; settings hot-reload automatically. For custom ports, existing certificates, un-ICP-filed China servers, or reusing Nginx / Caddy, see the [full Relay guide (Chinese)](deploy/relay/README.md); for full host setup steps, see the [deployment guide (Chinese)](docs/deployment.md).
 
-Once a route is ready, open **手机配对** (Phone pairing) on the `cr` home screen to scan the QR code, and use **连接检测** (Connection check) anytime to verify connectivity.
+Press `3` on the `cr` home screen to connect your phone. If setup is needed, choose Tailscale, LAN, or your own Relay. Successful Tailscale setup opens pairing directly. Press `4` to check the host and candidate addresses, then verify the connection on your phone.
 
 <details>
 <summary><strong>Set up with a terminal AI agent (copy into Claude Code or Codex)</strong></summary>
@@ -121,13 +121,13 @@ Prefer non-interactive CLI commands throughout—do not launch the full-screen `
 
 ## The `cr` console and troubleshooting
 
-Everyday setup, phone pairing, link diagnostics, and live logs all live inside the full-screen `cr` console *(currently in Chinese)*—no need to memorize a pile of shell flags. Press `1`–`7` or use the arrow keys on the home screen, `/` for the command palette, and `?` for shortcuts:
+The home screen prioritizes setup, connection issues, pending approvals, or your sessions. Keys `1`–`5` always open sessions, settings, phone connection, diagnostics, and approvals in that order. Press `/` for commands or `?` for help. `/restart` and `/down` ask for confirmation. Press `q` to see how quitting affects phone access before you exit.
 
 | Console view | What it does |
 | --- | --- |
-| **聊天接管** (Chat takeover) | Browse/filter sessions, send messages, handle tool calls, or resume locally via `claude --resume` |
-| **配置设置** (Settings) | One-click Tailscale setup, Relay management & diagnostics, listen address, macOS autostart, and notifications |
-| **手机配对** (Phone pairing) | Display the pairing QR code, classified candidate URLs, and one-click token copy |
+| **继续会话** (Continue a session) | Browse/filter sessions, send messages, handle tool calls, or resume locally via `claude --resume` |
+| **设置** (Settings) | One-click Tailscale setup, Relay management & diagnostics, listen address, macOS autostart, and notifications |
+| **连接 iPhone / 手机配对** (Phone pairing) | Scan the QR code or choose manual pairing to view addresses and reveal or copy the token |
 | **连接检测** (Connection check) | All-in-one check for the local daemon, Claude CLI, Tailscale, and Relay links (central entry for diagnostics & tests) |
 | **待审批** (Approvals) | Approve or deny pending tool requests and prompts directly in the terminal |
 | **`/` Command palette** | Jump directly to `/check`, `/logs`, `/relay`, `/pair`, `/search`, `/restart`, and more |
@@ -150,7 +150,7 @@ Everyday setup, phone pairing, link diagnostics, and live logs all live inside t
 
 **Troubleshooting:**
 - **Connection or route issues:** Open **连接检测** (Connection check, or `/check`) inside `cr` for a guided check; open `/logs` via `/` to inspect live daemon logs.
-- **Single Relay node fails:** Open **配置设置 → 管理 Relay 节点 → 诊断节点** (Settings → Manage Relay → Diagnose) in `cr` for staged diagnostics; on the server, check `cd /opt/claude-remote-relay && sudo docker compose ps` along with DNS, public IP, security group, and firewall ports.
+- **Single Relay node fails:** Open **设置 → 管理 Relay 节点 → 诊断节点** (Settings → Manage Relay → Diagnose) in `cr` for staged diagnostics; on the server, check `cd /opt/claude-remote-relay && sudo docker compose ps` along with DNS, public IP, security group, and firewall ports.
 - **Phone shows host offline:** An online Relay does not mean an online host. Check whether the host is asleep, whether the daemon exited, and whether its Relay link is up.
 - **Host root URL returns 404 in a browser:** Expected behavior. The daemon serves APIs, WebSocket, and local pairing endpoints only—there is no browser client.
 
