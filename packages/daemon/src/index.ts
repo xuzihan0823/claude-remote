@@ -19,6 +19,7 @@ import QRCode from "qrcode";
 
 import { probeClaudeCliVersion } from "./cli-version.js";
 import { ConfigError, loadConfig, loadRelaySettings, relayBase, type RelaySettings } from "./config.js";
+import { reserveInteractionDatabase } from "./instance-lock.js";
 import { pairPayload, readTailscaleServeUrl } from "./pair.js";
 import { RelayManager } from "./relay/manager.js";
 import { ApprovalBridge, LiveActivityPush, TurnRunner, createNotifier, type ActivityGate } from "./run/index.js";
@@ -71,10 +72,13 @@ async function main(): Promise<void> {
   const config = loadConfig();
 
   if (config.interactionsDbPath !== ":memory:") {
-    await mkdir(dirname(config.interactionsDbPath), { recursive: true });
+    await mkdir(dirname(config.interactionsDbPath), { recursive: true, mode: 0o700 });
   }
+  // 不同端口或管理 Socket 也可能共用同一个数据库。锁必须覆盖迁移、运行与关停。
+  const dbLock = reserveInteractionDatabase(config.interactionsDbPath);
+  if (dbLock) process.once("exit", () => dbLock.close());
   const store = new InteractionStore(config.interactionsDbPath);
-  const manager = new InteractionManager(store, { defaultTtlMs: config.permissionTimeoutMs });
+  const manager = new InteractionManager(store, { defaultTtlMs: config.permissionTimeoutMs, cleanPendingOnStart: false });
 
   const watcher = new SessionWatcher({ projectsDir: config.projectsDir });
   const tracker: ActivityTracker = new ActivityTracker({
@@ -135,6 +139,8 @@ async function main(): Promise<void> {
 
   server = new DaemonServer({
     config,
+    // 只有真正接管监听的进程才执行重启清理；失败则拒绝提供服务。
+    beforeReady: () => { store.denyPendingOnRestart(Date.now()); },
     watcher,
     tracker,
     runner,

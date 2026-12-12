@@ -87,6 +87,8 @@ type PermissionMode = ExternalPermissionMode;
 
 export interface DaemonServerOptions {
   config: DaemonConfig;
+  /** 两个监听均绑定后、接受首个请求前同步执行，抛错时关闭两个监听。 */
+  beforeReady?: () => undefined;
   watcher: SessionWatcher;
   tracker: ActivityTracker;
   runner: TurnRunner;
@@ -235,12 +237,14 @@ export class DaemonServer {
       if (process.platform !== "win32") chmodSync(adminSocketPath, 0o600);
       if (this.#closed) throw new Error("server is closed");
       await listenHttp(this.#http, { port, host });
+      if (this.#closed) throw new Error("server is closed");
       this.#pairPort = this.address().port;
+      this.#options.beforeReady?.();
       this.#adminReady = true;
       this.#heartbeat = setInterval(() => this.#pingClients(), WS_HEARTBEAT_MS);
       this.#heartbeat.unref();
     } catch (error) {
-      await this.#closeAdmin();
+      await Promise.all([this.#closeAdmin(), closeHttp(this.#http)]);
       throw error;
     }
   }

@@ -29,6 +29,7 @@ cr 命令行 (packages/cli)：控制台、启停、配对、relay 配置
 
 - HTTP 和 WebSocket upgrade 继续使用 `BRIDGE_TOKEN` 鉴权。配置 `DAEMON_E2EE_PRIVATE_KEY` 后，客户端须在发送 WS 应用消息前完成 E2EE v1 握手。Mac 不开公网端口。
 - 审批和问答遇到超时、断线、daemon 重启或异常时一律拒绝。MCP elicitation 在这些情况下返回 `cancel`。
+- 每个持久化审批库只允许一个 daemon 持有。启动时先锁定数据库实际路径旁的 `.lock` 文件，再打开数据库。管理端点和业务端口都绑定成功后，才在处理首个请求前拒绝遗留审批。重复启动或绑定失败不会清理待审批项。锁随进程退出释放，空锁文件保留。内存库无需锁，存在多个硬链接的数据库会被拒绝。
 - Daemon 的本机管理监听提供 `GET /api/pair-info`、`GET /api/pair-qr.svg`、`POST /api/channels/refresh`、`POST /api/relay/reload`，以及可选内置 Tailscale 的 `GET /api/tailscale/status`、`POST /api/tailscale/login`、`POST /api/tailscale/off`。这些接口依赖操作系统访问控制，CLI 和 TUI 通过该监听读取配对信息、刷新通道、热加载 relay 和管理内置节点。
 - macOS / Linux 默认在配置文件旁的 `.data/admin.sock` 监听。目录归 daemon 用户所有且权限为 `0700`，Socket 监听后显式设为 `0600`。Windows 使用按 `.data` 路径派生的本机 Named Pipe `\\.\pipe\claude-remote-admin-<hash>`，沿用系统默认访问控制。
 - `ADMIN_SOCKET_PATH` 可在进程环境或配置文件中覆盖，进程环境优先。Unix 相对路径以配置文件所在目录为基准，自定义父目录须归运行用户所有且权限为 `0700`。路径上限含末尾 NUL，macOS 为 104 字节，Linux 为 108 字节。Daemon 持有 Socket 旁 `.lock` 文件的系统锁，只在探测连接被拒绝且文件仍为原 Socket 时清理残留。正常关闭后由 Node 移除 Socket，系统锁随进程退出自动释放。

@@ -1,7 +1,7 @@
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, unlinkSync } from "node:fs";
 import { createConnection } from "node:net";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { reserveResource } from "./instance-lock.js";
 
 export const ADMIN_PATHS: ReadonlySet<string> = new Set([
   "/api/pair-info",
@@ -44,32 +44,6 @@ function probeSocket(path: string): Promise<"listening" | "refused" | "missing">
   });
 }
 
-function reserveSocketPath(path: string): DatabaseSync {
-  const lockPath = `${path}.lock`;
-  try {
-    writeFileSync(lockPath, "", { flag: "wx", mode: 0o600 });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-  }
-  const stat = lstatSync(lockPath);
-  if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1 || stat.size !== 0) {
-    throw new Error(`Admin socket lock must be an empty regular file owned by the current user: ${lockPath}`);
-  }
-  // Hold SQLite's OS file lock until the listener has closed and Node has unlinked it.
-  // The transaction never writes. A crash releases the lock and leaves the empty file reusable.
-  const lock = new DatabaseSync(lockPath);
-  try {
-    lock.exec("BEGIN IMMEDIATE");
-    return lock;
-  } catch (error) {
-    lock.close();
-    if (typeof error === "object" && error !== null && "errcode" in error && error.errcode === 5) { // SQLITE_BUSY
-      throw new Error(`Admin socket is reserved by another daemon: ${path}`, { cause: error });
-    }
-    throw error;
-  }
-}
-
 async function removeStaleSocket(path: string): Promise<void> {
   const existing = lstatSync(path, { throwIfNoEntry: false });
   if (existing === undefined) return;
@@ -94,7 +68,7 @@ export async function prepareAdminSocket(path: string, dataDir: string): Promise
   if (process.platform === "win32") return;
   ensurePrivateParent(path, dataDir);
   // On macOS a full listen queue can also return ECONNREFUSED. Own the lock before probing.
-  const lock = reserveSocketPath(path);
+  const lock = reserveResource(path, "Admin socket");
   try {
     await removeStaleSocket(path);
     return () => lock.close();
