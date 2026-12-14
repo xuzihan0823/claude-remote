@@ -1,5 +1,6 @@
 import { isIP } from "node:net";
 
+import type { RelayStatus } from "../api.js";
 import { runningBase } from "../tailscale-embedded.js";
 import type { DaemonSnapshot } from "./deps.js";
 
@@ -70,22 +71,18 @@ export function sortChannels(bases: readonly string[], relayBases?: ReadonlySet<
     .sort((a, b) => a.order - b.order);
 }
 
-/** pairBases also enumerates network interfaces on loopback-only hosts.
- * Neither those addresses nor a disconnected relay prove remote access. */
-export function summarizeChannels(snap: DaemonSnapshot | undefined, listenHost?: string, bases?: string[]): {
+export interface ChannelScan {
   summary: string;
   hasMobileRoute: boolean;
   entries: ChannelEntry[];
-} {
-  if (snap === undefined) {
-    return { summary: "连接中…", hasMobileRoute: false, entries: [] };
-  }
-  if (!snap.reachable) {
-    return { summary: "daemon 未运行", hasMobileRoute: false, entries: [] };
-  }
-  if (snap.unauthorized) {
-    return { summary: "token 不匹配，无法读取通道", hasMobileRoute: false, entries: [] };
-  }
+  candidates: ChannelEntry[];
+  relays: RelayStatus[];
+  embeddedBase: string | undefined;
+}
+
+/** Classify and filter channels with the same rules used by pairing and diagnostics. */
+export function scanChannels(snap: DaemonSnapshot | undefined, listenHost?: string, bases?: string[]): ChannelScan | undefined {
+  if (snap === undefined || !snap.reachable || snap.unauthorized) return undefined;
 
   const relays = snap.connect?.relays ?? [];
   const relayBases = new Set(relays.flatMap((relay) => (relay.base ? [relay.base] : [])));
@@ -131,7 +128,31 @@ export function summarizeChannels(snap: DaemonSnapshot | undefined, listenHost?:
       summary: snap.connect === undefined && !bases ? "通道状态未知" : "尚未设置",
       hasMobileRoute: false,
       entries,
+      candidates,
+      relays,
+      embeddedBase,
     };
   }
-  return { summary: parts.join(" · "), hasMobileRoute, entries };
+  return { summary: parts.join(" · "), hasMobileRoute, entries, candidates, relays, embeddedBase };
+}
+
+/** pairBases also enumerates network interfaces on loopback-only hosts.
+ * Neither those addresses nor a disconnected relay prove remote access. */
+export function summarizeChannels(snap: DaemonSnapshot | undefined, listenHost?: string, bases?: string[]): {
+  summary: string;
+  hasMobileRoute: boolean;
+  entries: ChannelEntry[];
+} {
+  if (snap === undefined) {
+    return { summary: "连接中…", hasMobileRoute: false, entries: [] };
+  }
+  if (!snap.reachable) {
+    return { summary: "daemon 未运行", hasMobileRoute: false, entries: [] };
+  }
+  if (snap.unauthorized) {
+    return { summary: "token 不匹配，无法读取通道", hasMobileRoute: false, entries: [] };
+  }
+  const scan = scanChannels(snap, listenHost, bases);
+  if (scan === undefined) return { summary: "连接中…", hasMobileRoute: false, entries: [] };
+  return { summary: scan.summary, hasMobileRoute: scan.hasMobileRoute, entries: scan.entries };
 }

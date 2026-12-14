@@ -146,6 +146,8 @@ export interface DaemonSnapshot {
   sessions: SessionSummary[];
   totalSessions?: number;
   pending: ApprovalCard[];
+  /** pending 请求失败：列表已清空以拒绝陈旧决策，首页计数显示未知。 */
+  pendingUnavailable?: boolean;
   /** daemon 报告的候选地址与 relay 状态（旧 daemon 没有该接口时缺省）。 */
   connect?: ConnectInfo;
   /** 配置文件里的 relay 设置（daemon 没在跑时也能展示）。 */
@@ -184,15 +186,24 @@ export async function snapshot(ctx: Context, opts: { withSessions?: boolean; sig
     snap.reachable = true;
     snap.version = health.version;
     snap.claudeCliVersion = health.claudeCliVersion;
-    const [sessions, pending, connect] = await Promise.all([
-      opts.withSessions === false ? Promise.resolve({ sessions: [], total: 0 }) : ctx.api.sessions(200, 0, opts.signal),
-      ctx.api.pending(opts.signal).catch(() => [] as ApprovalCard[]),
-      ctx.api.connectInfo(opts.signal).catch(() => undefined),
+    const [sessions, pending, connect] = await Promise.allSettled([
+      opts.withSessions === false ? Promise.resolve(undefined) : ctx.api.sessions(200, 0, opts.signal),
+      ctx.api.pending(opts.signal),
+      ctx.api.connectInfo(opts.signal),
     ]);
-    snap.sessions = sessions.sessions;
-    snap.totalSessions = sessions.total;
-    snap.pending = pending;
-    if (connect !== undefined) snap.connect = connect;
+    opts.signal?.throwIfAborted();
+    for (const result of [sessions, pending, connect]) {
+      if (result.status === "rejected" && result.reason instanceof ApiError && result.reason.status === 401) throw result.reason;
+    }
+    if (sessions.status === "fulfilled" && sessions.value !== undefined) {
+      snap.sessions = sessions.value.sessions;
+      snap.totalSessions = sessions.value.total;
+    } else if (sessions.status === "rejected") {
+      snap.error = sessions.reason instanceof Error ? sessions.reason.message : String(sessions.reason);
+    }
+    if (pending.status === "fulfilled") snap.pending = pending.value;
+    else snap.pendingUnavailable = true;
+    if (connect.status === "fulfilled") snap.connect = connect.value;
   } catch (error) {
     opts.signal?.throwIfAborted();
     if (error instanceof ApiError && error.status === 401) {

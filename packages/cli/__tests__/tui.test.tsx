@@ -97,7 +97,7 @@ function fakeDeps(overrides: Partial<TuiDeps> = {}) {
   let connection: ((connected: boolean) => void) | undefined;
   const snap: DaemonSnapshot = {
     launchd: { loaded: true, installed: true, pid: 1 }, reachable: true, unauthorized: false,
-    version: "0.1.0", claudeCliVersion: "2.1.0", uptimeMs: 3 * 86_400_000, sessions, pending: [card],
+    version: "0.1.0", claudeCliVersion: "2.1.0", uptimeMs: 3 * 86_400_000, sessions, totalSessions: sessions.length, pending: [card],
   };
   const deps: TuiDeps = {
     baseUrl: "http://127.0.0.1:8787",
@@ -200,7 +200,7 @@ function embeddedFixture() {
   const setup = fakeDeps({
     embedded, listenHost: "127.0.0.1",
     snapshot: async () => ({
-      launchd: { installed: false, loaded: false }, reachable: true, unauthorized: false, sessions: [], pending: [],
+      launchd: { installed: false, loaded: false }, reachable: true, unauthorized: false, sessions: [], totalSessions: 0, pending: [],
       connect: { bases: bases(), relays: [] }, embedded: status,
     }),
     pair: async () => ({ bases: bases(), token: "fixture-pair-token", qr: "[QR:NODE]",
@@ -231,7 +231,8 @@ test("内置节点：首次连接明确启用，在浏览器授权后直接进�
   assert.match(ui.lastFrame() ?? "", /\[QR:NODE\][\s\S]*内置 Tailscale/);
   assert.ok(ui.frames.every((frame) => !/test-device|fixture-pair-token/.test(frame)));
   await chooseAction(ui, "完成");
-  assert.match(ui.lastFrame() ?? "", /内置 Tailscale 已就绪[\s\S]*手机配对/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview[\s\S]*Tailscale\s+Ready/);
+  assert.match(ui.lastFrame() ?? "", /● Online/);
   await key(ui, "4");
   assert.match(ui.lastFrame() ?? "", /内置 Tailscale 已就绪.*手机上确认/);
   assert.equal(f.calls.restarts, 0);
@@ -276,7 +277,8 @@ test("内置节点：管理已启用的节点，关闭须二次确认，取消�
   assert.equal(f.logins(), 0);
   await key(ui, "\x1b");
   await key(ui, "\x1b");
-  assert.match(ui.lastFrame() ?? "", /❯ 连接 iPhone/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
+  assert.match(ui.lastFrame() ?? "", /No phone route yet/);
 });
 
 test("内置节点：返回中止等待，迟到的授权请求不会打开浏览器或配对", async () => {
@@ -325,15 +327,24 @@ test("初次连接：回环地址优先引导，配置完成直接扫码，退�
   const snap = await deps.snapshot();
   deps.snapshot = async () => ({
     ...snap, launchd: { loaded: false, installed: false }, hosting: "attached", pending: [],
-    connect: { bases: ["http://127.0.0.1:8787"], relays: [] },
+    sessions: [], totalSessions: 0, connect: { bases: ["http://127.0.0.1:8787"], relays: [] },
   });
   const exits: TuiExit[] = [];
   const ui = render(<App deps={deps} onExit={(exit) => exits.push(exit)} />, 80, 24);
   await settle();
   const home = ui.lastFrame() ?? "";
-  assert.match(home, /❯ 连接 iPhone/);
-  assert.match(home, /退出后停止服务/);
+  assert.match(home, /claude remote/);
+  assert.match(home, /CONTROL CENTER/);
+  assert.match(home, /● Online/);
+  assert.match(home, /▎[^\n]*Overview/);
+  assert.match(home, /Quitting stops the daemon/);
+  assert.match(home, /No phone route yet/);
   assert.ok(home.split("\n").length <= 24);
+  resize(ui, 36, 16);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /Quitting stops/);
+  resize(ui, 80, 24);
+  await settle();
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /❯ .*Tailscale[\s\S]*局域网[\s\S]*Relay/);
   await key(ui, "\r");
@@ -356,19 +367,35 @@ test("初次连接：回环地址优先引导，配置完成直接扫码，退�
 test("首页：状态决定建议，用户移动后刷新仍选中同一操作，数字固定直达", async () => {
   const { deps, calls, push } = fakeDeps();
   const base = await deps.snapshot();
-  deps.snapshot = async () => ({ ...base, connect: { bases: ["https://mac.example.ts.net"], relays: [] } });
+  let homeSessions: boolean | undefined;
+  deps.snapshot = async (_signal, withSessions) => {
+    if (homeSessions === undefined) homeSessions = withSessions;
+    return { ...base, connect: { bases: ["https://mac.example.ts.net"], relays: [] } };
+  };
   const exits: TuiExit[] = [];
   const ui = render(<App deps={deps} onExit={(exit) => exits.push(exit)} />);
   await settle();
-  const frame = ui.lastFrame() ?? "";
-  assert.match(frame, /[█▀▄]{2,}/);
-  assert.match(frame, /❯ 查看待审批.*1 条待审批.*\[5\]/);
-  assert.match(frame, /后台运行/);
-  assert.doesNotMatch(frame, /重启 daemon|127\.0\.0\.1|3d 0h/);
+  assert.equal(homeSessions, true);
+  let frame = ui.lastFrame() ?? "";
+  assert.match(frame, /claude remote/);
+  assert.match(frame, /CONTROL CENTER/);
+  assert.match(frame, /● Online/);
+  assert.match(frame, /DAEMON\s+SESSIONS\s+APPROVALS/);
+  assert.match(frame, /Running\s+02\s+01/);
+  assert.match(frame, /▎[^\n]*Overview/);
+  assert.match(frame, /Tailscale\s+Detected/);
+  assert.match(frame, /Relay 重连丢消息\s+Waiting/);
+  assert.match(frame, /修复 WS 半开连接检测\s+Idle/);
+  assert.match(frame, /↑↓ Navigate.*Enter Select.*Commands.*Help/);
+  assert.doesNotMatch(frame, /重启 daemon|127\.0\.0\.1|3d 0h|\[[1-7]\]/);
   await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Sessions/);
   push({ type: "approval.resolved", interactionId: card.interactionId, status: "denied" });
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 继续会话.*\[1\]/);
+  frame = ui.lastFrame() ?? "";
+  assert.match(frame, /▎[^\n]*Sessions/);
+  assert.match(frame, /Running\s+02\s+00/);
+  assert.match(frame, /Relay 重连丢消息\s+Working/);
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /会话列表/);
   push({ type: "approval", interaction: card });
@@ -402,8 +429,11 @@ test("首页：Relay 异常给出检测和更换入口，检测不推断手机�
   deps.localChannels = async () => [];
   const ui = render(<App deps={deps} onExit={() => {}} />, 48, 16);
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 检查 Relay/);
-  await key(ui, "\r");
+  const home = ui.lastFrame() ?? "";
+  assert.match(home, /Relay error — open Connections/);
+  assert.match(home, /● Relay\s+Error/);
+  assert.doesNotMatch(home, /Phone connected|iPhone connected/i);
+  await key(ui, "4");
   assert.match(ui.lastFrame() ?? "", /重新检测/);
   await chooseAction(ui, "更换连接方式");
   assert.match(ui.lastFrame() ?? "", /选择连接方式/);
@@ -436,7 +466,8 @@ test("仅本机监听时忽略枚举出的直连地址，局域网向导明确�
   deps.localChannels = async () => bases;
   const ui = render(<App deps={deps} onExit={(exit) => exits.push(exit)} />, 80, 24);
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 连接 iPhone/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
+  assert.match(ui.lastFrame() ?? "", /No phone route yet/);
   await key(ui, "4");
   assert.match(ui.lastFrame() ?? "", /尚无手机远程通道/);
   await chooseAction(ui, "选择连接方式");
@@ -486,7 +517,8 @@ test("Relay 向导等目标节点连通再扫码，保存成功不等于在线",
   deps.pair = async () => ({ bases: [base], token: "fixture-pair-token", qr: "[QR:RELAY]" });
   const ui = render(<App deps={deps} onExit={() => {}} />);
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 检查 Relay/);
+  assert.match(ui.lastFrame() ?? "", /Relay error — open Connections/);
+  assert.match(ui.lastFrame() ?? "", /● Relay\s+Error/);
   await key(ui, "3");
   await chooseVertical(ui, "自建中转");
   await chooseVertical(ui, "添加 Relay 节点");
@@ -838,8 +870,7 @@ test("配置页：方向键进入设置，回车接入 Tailscale，失败可回�
   });
   const ui = render(<App deps={deps} onExit={() => assert.fail("意外退出")} />, 42, 16);
   await settle();
-  await key(ui, "\x1b[B");
-  await key(ui, "\x1b[B");
+  for (let step = 0; step < 8; step += 1) await key(ui, "\x1b[B");
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale[\s\S]*管理 Relay 节点/);
   assert.doesNotMatch(ui.lastFrame() ?? "", /cr relay add/);
@@ -854,24 +885,44 @@ test("配置页：方向键进入设置，回车接入 Tailscale，失败可回�
   assert.doesNotMatch(ui.lastFrame() ?? "", /fixture-pair-token/);
   assert.ok(ui.lastFrame()?.includes(base));
   await key(ui, "\r");
-  assert.match(ui.lastFrame() ?? "", /日常操作/);
+  assert.match(ui.lastFrame() ?? "", /claude remote/);
+  assert.match(ui.lastFrame() ?? "", /● Online/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
 });
 
-test("首页：常规窗口仅占三行字标，小窗口给操作留空间", async () => {
+test("首页：紧凑窗口保持关键信息与操作提示，不显示旧数字快捷键", async () => {
   const { deps } = fakeDeps();
   const ui = render(<App deps={deps} onExit={() => {}} />);
   for (const [columns, rows] of [[100, 30], [80, 24], [52, 17], [36, 13], [24, 10]] as const) {
     resize(ui, columns, rows);
     await settle();
-    const lines = (ui.lastFrame() ?? "").split("\n");
-    assert.ok(lines.length <= rows, lines.join("\n"));
-    assert.equal(lines.filter((line) => /[█▀▄]/.test(line)).length, columns >= 52 ? 3 : 0);
-    for (let i = 1; i <= 5; i++) assert.ok(lines.some((line) => line.includes(`[${i}]`)), lines.join("\n"));
+    const frame = ui.lastFrame() ?? "";
+    const lines = frame.split("\n");
+    assert.ok(lines.length <= rows, frame);
+    assert.doesNotMatch(frame, /\[[1-7]\]/, frame);
+    assert.ok(frame.includes("▎"), frame);
+    if (columns >= 52) assert.match(frame, /● Online/, frame);
+    if (columns >= 80) {
+      assert.match(frame, /claude remote/);
+      assert.match(frame, /CONTROL CENTER/);
+      assert.match(frame, /DAEMON\s+SESSIONS\s+APPROVALS/);
+      assert.match(frame, /Connections/);
+      assert.match(frame, /Recent sessions/);
+      assert.match(frame, /↑↓ Navigate.*Enter Select.*Commands.*Help/);
+    }
   }
+  resize(ui, 100, 30);
+  await settle();
+  for (let step = 0; step < 12; step += 1) await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Settings/);
+  for (let step = 0; step < 12; step += 1) await key(ui, "\x1b[A");
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
 });
 
 test("审批：通过首页 5 明确允许一次，WS resolved 后横幅消失", async () => {
   const { deps, calls, push } = fakeDeps();
+  const base = await deps.snapshot();
+  deps.snapshot = async () => ({ ...base, pending: calls.decide.length > 0 ? [] : [card] });
   const ui = render(<App deps={deps} onExit={() => {}} />);
   await settle(200);
   await homeChoice(ui, "5");
@@ -891,10 +942,10 @@ test("审批：通过首页 5 明确允许一次，WS resolved 后横幅消失",
   await settle();
   push({ type: "approval", interaction: { ...card, interactionId: "int-2", toolName: "Edit", input: { file_path: "/a.ts" } } });
   await settle();
-  assert.match(ui.lastFrame() ?? "", /1 条待审批/);
+  assert.match(ui.lastFrame() ?? "", /Running\s+02\s+01/);
   push({ type: "approval.resolved", interactionId: "int-2", status: "allowed" });
   await settle();
-  assert.doesNotMatch(ui.lastFrame() ?? "", /\d 条待审批/);
+  assert.match(ui.lastFrame() ?? "", /Running\s+02\s+00/);
   ui.unmount();
 });
 
@@ -980,7 +1031,12 @@ test("daemon 未运行：命令面板中可选择启动", async () => {
   });
   const ui = render(<App deps={deps} onExit={() => {}} />);
   await settle(200);
-  assert.match(ui.lastFrame() ?? "", /离线[\s\S]*daemon 未运行/);
+  const offline = ui.lastFrame() ?? "";
+  assert.match(offline, /● Offline/);
+  assert.match(offline, /DAEMON\s+SESSIONS\s+APPROVALS/);
+  assert.match(offline, /Offline\s+--\s+--/);
+  assert.match(offline, /Daemon offline — open Connections/);
+  assert.match(offline, /Waiting for daemon/);
   await key(ui, "/");
   await chooseVertical(ui, "启动 daemon");
   await settle();
@@ -1366,9 +1422,10 @@ test("首页与帮助展示快捷键说明", async () => {
   const ui = render(<App deps={deps} onExit={() => {}} />);
   await settle(200);
   const main = ui.lastFrame() ?? "";
-  assert.match(main, /查看待审批.*\[5\]/);
-  assert.match(main, /\? 帮助/);
-  assert.doesNotMatch(main, /p 配对/);
+  assert.match(main, /CONTROL CENTER/);
+  assert.match(main, /▎[^\n]*Overview/);
+  assert.match(main, /↑↓ Navigate.*Enter Select.*Commands.*Help/);
+  assert.doesNotMatch(main, /\[[1-7]\]/);
   await key(ui, "?");
   await settle();
   const help = ui.lastFrame() ?? "";
@@ -1716,7 +1773,8 @@ test("检测自动执行，重测、日志和离开会中止三个检查分支",
   assert.equal(signals.relay.length, 3);
   await key(ui, "\x1b");
   assert.equal(signals.relay[2]?.aborted, true);
-  assert.match(ui.lastFrame() ?? "", /继续会话/);
+  assert.match(ui.lastFrame() ?? "", /CONTROL CENTER/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
 });
 
 test("诊断离线时探测本机 CLI 版本，迟到结果不会覆盖日志页", async () => {
@@ -1894,11 +1952,11 @@ test("滚轮事件绝不移动首页菜单，仅滚动检测与聊天正文", as
   const { deps } = fakeDeps();
   const ui = render(<App deps={deps} onScroll={onScroll} onExit={() => {}} />);
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 查看待审批/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
   emitScroll?.({ direction: "down", lines: 3 });
   emitScroll?.({ direction: "down", lines: 3 });
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 查看待审批/);
+  assert.match(ui.lastFrame() ?? "", /▎[^\n]*Overview/);
 
   await homeChoice(ui, "4");
   const manyLines = Array.from({ length: 30 }, (_, i) => `日志第${i}行`).join("\n");

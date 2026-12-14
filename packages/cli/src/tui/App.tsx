@@ -8,6 +8,7 @@ import { CHAT_SIDEBAR, CHAT_SPLIT_AT, ChatView, type ChatActions, type ListenSes
 import { DoctorView } from "./DoctorView.js";
 import { HelpView } from "./HelpView.js";
 import { HomeMenu, type HomeAction } from "./HomeMenu.js";
+import { buildOverview } from "./overview.js";
 import { MouseScrollContext, type ScrollSource } from "./mouse-scroll.js";
 import { SettingsView, type RelayAction } from "./SettingsView.js";
 import { SlashPopover, type SlashCommand } from "./SlashPopover.js";
@@ -103,7 +104,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
   const refresh = useCallback(() => {
     if (live.current && !exiting.current) setCycle((revision) => revision + 1);
   }, []);
-  const wantSessions = route.view === "chat";
+  const wantSessions = route.view === "chat" || route.view === "home";
   const diagnosing = route.view === "doctor";
   useEffect(() => {
     if (diagnosing) return;
@@ -345,10 +346,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
       <Box flexDirection="column" width={columns}>
         {route.view === "home" ? (
           <HomeMenu
-            snap={snap}
-            listenHost={deps.listenHost}
-            connected={connected}
-            pending={pending.length}
+            overview={buildOverview({ snap, statuses, pending, connected, listenHost: deps.listenHost })}
             columns={columns}
             rows={screenRows}
             busy={busy}
