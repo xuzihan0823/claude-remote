@@ -1,14 +1,12 @@
-import { stripVTControlCharacters } from "node:util";
 import { Box, Text } from "ink";
 import { useEffect, useState, type ReactNode } from "react";
 
 import { ApiError } from "../api.js";
 import { fit } from "../format.js";
 import { symbols, theme } from "./theme.js";
+import { plainText } from "./text.js";
 
-export function plainText(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-}
+export { plainText };
 
 export function errorText(error: unknown): string {
   if (error instanceof ApiError) {
