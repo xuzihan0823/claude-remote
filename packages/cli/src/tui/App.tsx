@@ -8,6 +8,8 @@ import { CHAT_SIDEBAR, CHAT_SPLIT_AT, ChatView, type ChatActions, type ListenSes
 import { DoctorView } from "./DoctorView.js";
 import { HelpView } from "./HelpView.js";
 import { HomeMenu, type HomeAction } from "./HomeMenu.js";
+import type { NavId } from "./ControlCenter.js";
+import { consoleLanguage, LanguageContext, type Language } from "./language.js";
 import { buildOverview } from "./overview.js";
 import { MouseScrollContext, type ScrollSource } from "./mouse-scroll.js";
 import { SettingsView, type RelayAction } from "./SettingsView.js";
@@ -24,6 +26,8 @@ export type TuiExit =
 
 type Route = {
   view: Exclude<View, "main" | "session">;
+  sidebar?: NavId;
+  sessionId?: string;
   extra?: "search" | "compose" | RelayAction;
   revision?: number;
   tailscaleBase?: string;
@@ -50,7 +54,8 @@ function initialRoute(view: View): Route {
   return { view };
 }
 
-export function App({ deps, onExit, initialView = "home", onScroll }: {
+export function App({ deps, onExit, initialView = "home", onScroll, initialLanguage }: {
+  initialLanguage?: Language;
   deps: TuiDeps;
   onExit: (exit: TuiExit) => void;
   initialView?: View;
@@ -60,6 +65,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
   const { columns, rows } = useTerminalSize();
   const width = Math.max(1, columns - 4);
   const [route, setRoute] = useState(() => initialRoute(initialView));
+  const [language, setLanguage] = useState(() => initialLanguage ?? consoleLanguage());
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [confirm, setConfirm] = useState<"restart" | "down" | "quit">();
   const [snap, setSnap] = useState<DaemonSnapshot>();
@@ -310,9 +316,16 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
     }
   });
 
-  const homeAction = (choice: HomeAction): void => {
-    if (choice === "quit") request("quit");
-    else { returnTo.current = home; go({ view: choice }); }
+  const homeAction = (choice: HomeAction, sessionId?: string): void => {
+    if (choice === "quit") { request("quit"); return; }
+    returnTo.current = home;
+    go({ view: choice, sidebar: choice === "connect" ? "pair" : choice, ...(sessionId ? { sessionId, extra: "compose" } : {}) });
+  };
+  const onSidebar = (): void => {
+    const view = route.view;
+    if (view === "home" || view === "help" || view === "relay") return;
+    returnTo.current = home;
+    go({ view: "home", sidebar: view === "connect" ? "pair" : view });
   };
   const maxItems = Math.max(1, Math.min(7, rows - (route.view === "home" ? 7 : 15)));
   const popupWidth = route.view === "chat" && columns >= CHAT_SPLIT_AT && snap?.sessions.length ? width - CHAT_SIDEBAR - 3 : width;
@@ -342,11 +355,15 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
   const logs = route.view === "logs";
 
   return (
+    <LanguageContext.Provider value={language}>
     <MouseScrollContext.Provider value={onScroll}>
       <Box flexDirection="column" width={columns}>
         {route.view === "home" ? (
           <HomeMenu
-            overview={buildOverview({ snap, statuses, pending, connected, listenHost: deps.listenHost })}
+            overview={buildOverview({ snap, statuses, pending, connected, listenHost: deps.listenHost, language })}
+            deps={deps} snap={snap} statuses={statuses} pending={pending}
+            initialNav={route.sidebar ?? "overview"}
+            toggleLanguage={() => setLanguage((value) => value === "zh" ? "en" : "zh")}
             columns={columns}
             rows={screenRows}
             busy={busy}
@@ -361,6 +378,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
             {route.view === "chat" && (
               <ChatView
                 {...viewProps}
+                onSidebar={onSidebar} initialSessionId={route.sessionId}
                 deps={deps}
                 snap={snap}
                 columns={columns}
@@ -381,6 +399,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
               <SettingsView
                 key={`${settings}-${route.revision ?? 0}`}
                 {...viewProps}
+                onSidebar={settings === "pair" && route.sidebar !== "pair" ? undefined : onSidebar}
                 columns={columns}
                 deps={deps}
                 snap={snap}
@@ -405,6 +424,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
               <DoctorView
                 key={route.revision ?? 0}
                 {...viewProps}
+                onSidebar={onSidebar}
                 deps={deps}
                 logs={logs}
                 chooseConnection={() => goFromHere({ view: "connect" })}
@@ -415,7 +435,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
               />
             )}
             {route.view === "approvals" && (
-              <ApprovalsView {...viewProps} pending={pending} decide={decide} decisionEnabled={decisionEnabled} />
+              <ApprovalsView {...viewProps} onSidebar={onSidebar} pending={pending} decide={decide} decisionEnabled={decisionEnabled} />
             )}
             {route.view === "help" && <HelpView {...viewProps} />}
           </Box>
@@ -423,5 +443,6 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
         {toast && <Box paddingX={2}><Text color={theme.highlight} wrap="truncate-end">{noticeLine(toast, width)}</Text></Box>}
       </Box>
     </MouseScrollContext.Provider>
+    </LanguageContext.Provider>
   );
 }

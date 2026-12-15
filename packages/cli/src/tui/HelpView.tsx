@@ -26,7 +26,7 @@ export function HelpView({ width, active, close, commands, popover }: {
       <Hint>1 会话 · 2 设置 · 3 手机配对 · 4 连接检测 · 5 待审批</Hint>
       <Hint>/restart 重启服务 · Ctrl+C 取消输入或退出 · Esc 返回</Hint>
       <Text bold>方向键与滚轮规范</Text>
-      <Hint>↑↓ 仅用于列表选行或滚动正文；←→ 仅用于底部按钮或进入对话</Hint>
+      <Hint>侧栏 ↑↓ 切换页面 · → 进入 · ← 返回侧栏 · L 切换中英文</Hint>
       <Hint>触控板/鼠标滚轮只滚动聊天、检测、日志与配对说明正文，绝不误选菜单或按钮</Hint>
       <Text bold>会话与审批</Text>
       <Hint>Enter / → 进入对话 · f 筛选会话 · 空输入时 ↑↓ 或滚轮翻历史 · Tab 打开操作栏</Hint>

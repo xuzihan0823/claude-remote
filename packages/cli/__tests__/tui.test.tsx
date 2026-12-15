@@ -14,10 +14,16 @@ import { join } from "node:path";
 import { readConfig, rotateToken, setConfig } from "../src/config.js";
 import { configuredRelayBases, type DaemonSnapshot } from "../src/daemon-control.js";
 import { readRelayFile, runRelay } from "../src/relay.js";
-import { App, type TuiExit } from "../src/tui/App.js";
+import { App as ConsoleApp, type TuiExit } from "../src/tui/App.js";
+import { consoleLanguage } from "../src/tui/language.js";
 import { summarizeChannels } from "../src/tui/channels.js";
 import type { PairingDetails, TuiDeps } from "../src/tui/deps.js";
 import type { ScrollEvent } from "../src/tui/mouse-scroll.js";
+
+// Keep the existing English regression cases independent of the shell locale.
+function App(props: Parameters<typeof ConsoleApp>[0]): React.JSX.Element {
+  return <ConsoleApp initialLanguage="en" {...props} />;
+}
 
 type Screen = ReturnType<typeof inkRender>;
 const screens: Screen[] = [];
@@ -394,7 +400,8 @@ test("首页：状态决定建议，用户移动后刷新仍选中同一操作�
   await settle();
   frame = ui.lastFrame() ?? "";
   assert.match(frame, /▎[^\n]*Sessions/);
-  assert.match(frame, /Running\s+02\s+00/);
+  assert.doesNotMatch(frame, /DAEMON\s+SESSIONS/);
+  assert.match(frame, /Sessions.*02/);
   assert.match(frame, /Relay 重连丢消息\s+Working/);
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /会话列表/);
@@ -2229,4 +2236,105 @@ test("提问卡支持按数字键 1-9 直接选择", async () => {
   await key(ui, "\r");
   await key(ui, "2");
   assert.deepEqual(calls.decide, [["q-num", { type: "answer", answers: { "选一项": "Beta" } }]]);
+});
+
+test("中文控制台：侧栏即时切换全部区域，浏览不配对、不审批、不启动检测", async () => {
+  let pairCalls = 0;
+  let checks = 0;
+  const { deps, calls } = fakeDeps({
+    pair: async () => { pairCalls++; return { bases: [], token: "fixture-only", qr: "[test-qr]" }; },
+    relay: async () => { checks++; return 0; },
+  });
+  const ui = render(<ConsoleApp deps={deps} initialLanguage="zh" onExit={() => {}} />, 100, 34);
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /控制中心.*在线[\s\S]*本机服务\s+会话\s+待审批[\s\S]*最近会话/);
+  for (const expected of [/会话 · 02/, /待审批 · 01/, /运行连接检测/, /查看配对码/, /error: boom/, /进入设置/]) {
+    await key(ui, "\x1b[B");
+    assert.match(ui.lastFrame() ?? "", expected);
+    assert.doesNotMatch(ui.lastFrame() ?? "", /最近会话|fixture-only|test-qr/);
+  }
+  assert.equal(pairCalls, 0);
+  assert.equal(checks, 0);
+  assert.deepEqual(calls.decide, []);
+  assert.deepEqual(calls.subscriptions, []);
+  await key(ui, "\x1b[C");
+  assert.match(ui.lastFrame() ?? "", /❯ Tailscale/);
+  await selectSetting(ui, "端口");
+  await key(ui, "\r");
+  await key(ui, "4210");
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /Enter 保存/);
+  await key(ui, "\x1b");
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /进入设置/);
+  await key(ui, "\x1b[A");
+  assert.match(ui.lastFrame() ?? "", /实时日志[\s\S]*error: boom/);
+  await key(ui, "\x1b[A");
+  await key(ui, "\x1b[C");
+  assert.equal(pairCalls, 1);
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /查看配对码/);
+  assert.equal(calls.restarts, 0);
+});
+
+test("控制台：中英文可切换，窄屏设置与命令弹层不丢失焦点", async () => {
+  assert.equal(consoleLanguage(""), "zh");
+  assert.equal(consoleLanguage("zh_CN.UTF-8"), "zh");
+  assert.equal(consoleLanguage("en-US"), "en");
+  const { deps } = fakeDeps();
+  const ui = render(<App deps={deps} onExit={() => {}} />, 42, 16);
+  await settle();
+  await key(ui, "l");
+  assert.match(ui.lastFrame() ?? "", /总览[\s\S]*最近会话/);
+  for (let i = 0; i < 6; i++) await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /监听地址/);
+  await key(ui, "L");
+  assert.match(ui.lastFrame() ?? "", /Listen address/);
+  await key(ui, "l");
+  await key(ui, "/");
+  await key(ui, "\x1b[A");
+  await key(ui, "\x1b");
+  assert.match(ui.lastFrame() ?? "", /进入设置/);
+  await key(ui, "\x1b[C");
+  await selectSetting(ui, "重置令牌");
+  await key(ui, "\r");
+  await key(ui, "\x1b[C");
+  assert.match(ui.lastFrame() ?? "", /❯ 确认重置/);
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /❯ 取消/);
+  assert.ok((ui.lastFrame() ?? "").split("\n").length <= 16);
+});
+
+test("总览：方向键选卡片和最近会话，按会话 ID 打开，左键返回会话侧栏", async () => {
+  const { deps, calls, push } = fakeDeps();
+  const base = await deps.snapshot();
+  deps.snapshot = async () => ({ ...base, connect: { bases: ["http://192.168.1.5:8787"], relays: [] } });
+  const ui = render(<App deps={deps} initialLanguage="zh" onExit={() => {}} />, 118, 34);
+  await settle();
+  for (const label of ["本机服务", "会话", "待审批"]) {
+    await key(ui, "\x1b[C");
+    assert.ok(ui.lastFrame()?.includes(`❯ ${label}`));
+  }
+  await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /❯ 局域网/);
+  await key(ui, "\x1b[B");
+  assert.match(ui.lastFrame() ?? "", /❯ Relay 重连丢消息/);
+  base.sessions = [{ ...sessions[0]!, lastActiveAt: now }, sessions[1]!];
+  push({ type: "channels" });
+  await settle();
+  assert.match(ui.lastFrame() ?? "", /修复 WS 半开连接检测[\s\S]*❯ Relay 重连丢消息/);
+  assert.deepEqual(calls.subscriptions, []);
+  await key(ui, "\r");
+  assert.deepEqual(calls.subscriptions, [sessions[1]!.sessionId]);
+  await key(ui, "\x1b[D");
+  assert.doesNotMatch(ui.lastFrame() ?? "", /控制中心/);
+  await key(ui, "\x1b");
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /会话 · 02/);
+  await key(ui, "\x1b[B");
+  await key(ui, "\x1b[C");
+  assert.match(ui.lastFrame() ?? "", /Run Bash\?/);
+  await key(ui, "\x1b[D");
+  assert.match(ui.lastFrame() ?? "", /待审批 · 01/);
+  assert.deepEqual(calls.decide, []);
 });

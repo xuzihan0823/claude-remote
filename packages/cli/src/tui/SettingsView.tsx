@@ -12,9 +12,10 @@ import { ActionBar, type MenuAction } from "./ActionBar.js";
 import { sortChannels } from "./channels.js";
 import { EmbeddedSetup } from "./EmbeddedSetup.js";
 import type { ConfigValue, DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
+import { useLanguage, type Language } from "./language.js";
 import { useMouseScroll } from "./mouse-scroll.js";
 import { RelayForm } from "./RelayForm.js";
-import { SettingsPanel, settingsItems } from "./SettingsPanel.js";
+import { SettingsPanel, settingsItems, settingsText } from "./SettingsPanel.js";
 import { theme } from "./theme.js";
 import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
 
@@ -47,6 +48,7 @@ type SettingsControls = {
   registerCtrlC: (handler: () => boolean) => () => void;
   flash: (message: string) => void;
   popover?: ReactNode;
+  onSidebar?: (() => void) | undefined;
 };
 
 export function SettingsView({ tab, relayAction, finish, refresh, ...props }: SettingsControls & {
@@ -81,7 +83,9 @@ function ConfigTab(props: SettingsControls & {
   finish: (exit: TuiExit) => void;
   refresh: () => void;
 }): React.JSX.Element {
-  const { guided, deps, snap, width, rows, active, close, commands, help, registerCtrlC, flash, finish, refresh, popover } = props;
+  const { guided, deps, snap, width, rows, active, close, commands, help, registerCtrlC, flash, finish, refresh, popover, onSidebar } = props;
+  const language = useLanguage();
+  const t = settingsText(language);
   const [values, setValues] = useState(deps.config.read);
   const [index, setIndex] = useState(0);
   const [connection, setConnection] = useState<"embedded" | "tailscale" | "relay" | "lan">();
@@ -99,7 +103,7 @@ function ConfigTab(props: SettingsControls & {
   const embedded = { ...builtIn, label: note ? builtIn.label + "  ·  " + note : builtIn.label,
     hint: node?.helperMissing ? "当前安装包缺少节点助手，可使用系统客户端" : node?.enabled ? "查看节点、扫码或关闭" : builtIn.hint };
   const routes = deps.embedded ? [embedded, systemClient, ...guidedActions.slice(1)] : guidedActions;
-  const settings = guided ? [] : settingsItems(values, snap, !!deps.embedded);
+  const settings = guided ? [] : settingsItems(values, snap, !!deps.embedded, language);
   const items = guided ? routes : settings;
   const selectedIndex = Math.min(index, items.length - 1);
   const selected = items[selectedIndex]!;
@@ -110,7 +114,7 @@ function ConfigTab(props: SettingsControls & {
     setValues(deps.config.read());
     if (!deps.control.available || !snap?.reachable) {
       if (reloadTo) finish({ kind: "reload", then: reloadTo });
-      else flash(`${message} · Applies on next daemon start`);
+      else flash(t(`${message} · 下次启动 daemon 时生效`, `${message} · Applies on next daemon start`));
       return;
     }
     const controller = new AbortController();
@@ -121,9 +125,9 @@ function ConfigTab(props: SettingsControls & {
       const ready = await restart(controller.signal);
       if (controller.signal.aborted) return;
       if (reloadTo) finish({ kind: "reload", then: !ready && reloadTo === "pair" ? "doctor" : reloadTo });
-      else flash(ready ? `${message} · daemon restarted` : `${message} · Daemon unavailable after restart. Check Live logs.`);
+      else flash(ready ? t(`${message} · daemon 已重启`, `${message} · daemon restarted`) : t(`${message} · 重启后 daemon 不可用，请检查实时日志。`, `${message} · Daemon unavailable after restart. Check Live logs.`));
     } catch (error) {
-      if (!controller.signal.aborted) flash(guided ? `${message}，重启失败：${errorText(error)}` : `${message} · Restart failed. ${errorText(error)}`);
+      if (!controller.signal.aborted) flash(guided ? `${message}，重启失败：${errorText(error)}` : t(`${message} · 重启失败：${errorText(error)}`, `${message} · Restart failed. ${errorText(error)}`));
     } finally {
       applying.current = undefined;
       if (!controller.signal.aborted && mounted.current) {
@@ -139,9 +143,9 @@ function ConfigTab(props: SettingsControls & {
       deps.config.set(value.field, raw);
       setEditing(undefined);
       if (value.field.hosting) finish({ kind: "reload", then: "settings" });
-      else void apply(raw.trim() === "" ? "Default restored" : "Saved", value.field.affectsCli ? "settings" : undefined);
+      else void apply(raw.trim() === "" ? t("已恢复默认值", "Default restored") : t("已保存", "Saved"), value.field.affectsCli ? "settings" : undefined);
     } catch (error) {
-      flash(settingsError(error));
+      flash(settingsError(error, language));
     }
   }
 
@@ -159,6 +163,10 @@ function ConfigTab(props: SettingsControls & {
     if (confirm) { if (key.escape) setConfirm(false); return; }
     if (editing !== undefined) {
       if (key.escape) setEditing(undefined);
+      return;
+    }
+    if (key.leftArrow) {
+      if (!key.ctrl && !key.meta && !key.shift && key.eventType !== "repeat" && !busy && popover === undefined) onSidebar?.();
       return;
     }
     if (key.escape) close();
@@ -199,7 +207,7 @@ function ConfigTab(props: SettingsControls & {
   // The connection assistants also serve the standalone phone setup flow.
   const assistant = (content: ReactNode): React.JSX.Element => guided ? <>{content}</> : (
     <Box flexDirection="column" paddingX={2}>
-      <Text bold color={theme.highlight}>Settings</Text>
+      <Text bold color={theme.highlight}>{t("设置", "Settings")}</Text>
       <Rule width={width} />
       {content}
       {popover}
@@ -235,14 +243,15 @@ function ConfigTab(props: SettingsControls & {
       active={active} busy={busy} popover={popover} editing={editing} change={setEditing} save={save}
       confirm={confirm} cancel={() => setConfirm(false)} reset={() => {
         setConfirm(false);
-        try { deps.config.rotateToken(); void apply("Token reset", "pair"); }
+        try { deps.config.rotateToken(); void apply(t("令牌已重置", "Token reset"), "pair"); }
         catch (error) { flash(errorText(error)); }
-      }} />
+      }} language={language} />
   );
 }
 
-function settingsError(error: unknown): string {
+function settingsError(error: unknown, language: Language): string {
   const message = errorText(error);
+  if (language === "zh") return message;
   const reason = message.split("：").at(-1) ?? "";
   const messages: Record<string, string> = {
     "需要 IP 地址或主机名": "Enter an IP address or hostname.",
@@ -365,7 +374,7 @@ function TailscaleSetup({ deps, width, rows, active, close, commands, help, popo
 }
 
 function PairInfoView({ deps, snap, width, rows, active, close, commands, help, flash, popover,
-  tailscaleBase, requireEmbedded, done, diagnose, chooseConnection }: SettingsControls): React.JSX.Element {
+  tailscaleBase, requireEmbedded, done, diagnose, chooseConnection, onSidebar }: SettingsControls): React.JSX.Element {
   const [state, setState] = useState<{ details?: PairingDetails; error?: string }>();
   const [cycle, setCycle] = useState(0);
   const [offset, setOffset] = useState(0);
@@ -471,7 +480,7 @@ function PairInfoView({ deps, snap, width, rows, active, close, commands, help, 
               <Hint>{pairingHint}{maxStart > 0 ? ` · ${start + 1}–${Math.min(lines.length, start + height)}/${lines.length}` : ""}</Hint>
             </>
           )}
-      <ActionBar key={showQr ? "qr" : showManual ? "manual" : "empty"} width={width} active={active} actions={[
+      <ActionBar key={showQr ? "qr" : showManual ? "manual" : "empty"} width={width} active={active} onLeftEdge={onSidebar} actions={[
         ...(showQr ? [
           { label: "完成", run: done },
           { label: "手动配对", run: toggleMode },

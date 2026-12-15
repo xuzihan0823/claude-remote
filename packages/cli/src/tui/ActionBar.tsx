@@ -10,7 +10,8 @@ export type MenuAction = { id?: string; label: string; run: () => void };
  * Horizontal action strip controlled strictly by Left/Right arrows and Enter.
  * Up/Down arrows and wheel events are ignored so vertical scrolling never hijacks buttons.
  */
-export function ActionBar({ actions, width, active }: {
+export function ActionBar({ actions, width, active, onLeftEdge }: {
+  onLeftEdge?: (() => void) | undefined;
   actions: MenuAction[];
   width: number;
   active: boolean;
@@ -18,8 +19,9 @@ export function ActionBar({ actions, width, active }: {
   const [selected, setSelected] = useState<string>();
   const index = Math.max(0, actions.findIndex((action) => (action.id ?? action.label) === selected));
   useInput((_, key) => {
-    if (key.ctrl || key.meta || key.super || !actions.length) return;
+    if (key.eventType === "release" || key.ctrl || key.meta || key.super || !actions.length) return;
     if (key.leftArrow) {
+      if (index === 0 && onLeftEdge && !key.shift && key.eventType !== "repeat") { onLeftEdge(); return; }
       const next = Math.max(0, index - 1);
       setSelected(actions[next]?.id ?? actions[next]?.label);
     } else if (key.rightArrow) {

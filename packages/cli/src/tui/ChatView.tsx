@@ -34,6 +34,8 @@ type ChatProps = {
   rows: number;
   active: boolean;
   initialFocus?: "search" | "compose";
+  initialSessionId?: string | undefined;
+  onSidebar?: () => void;
   popover: ReactNode;
   commands: () => void;
   help: () => void;
@@ -54,7 +56,7 @@ export function ChatView(props: ChatProps): React.JSX.Element {
   const [focus, setFocus] = useState<"list" | "search" | "compose">(props.initialFocus ?? "list");
   const [toolsOpen, setToolsOpen] = useState(false);
   const [inlineId, setInlineId] = useState<string>();
-  const [selected, setSelected] = useState<string>();
+  const [selected, setSelected] = useState(props.initialSessionId);
   const [query, setQuery] = useState("");
   const [full, setFull] = useState(false);
   const [search, setSearch] = useState<{ query: string; full: boolean; items: Session[] }>();
@@ -185,6 +187,10 @@ export function ChatView(props: ChatProps): React.JSX.Element {
     }
     if (key.tab) { setToolsOpen(true); return; }
     if (focus === "compose") return;
+    if (key.leftArrow && !key.ctrl && !key.meta && !key.shift && key.eventType !== "repeat" && key.eventType !== "release") {
+      props.onSidebar?.();
+      return;
+    }
     if (input === "/" || input === ":") commands();
     else if (input === "?") help();
     else if (input === "f") setFocus("search");

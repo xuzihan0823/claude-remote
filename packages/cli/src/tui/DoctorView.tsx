@@ -38,7 +38,8 @@ function relayCheck(snap: DaemonSnapshot): Check {
   return { tone: connected ? "ok" : "neutral", text };
 }
 
-export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close, commands, help, popover, chooseConnection, pair, settings, start: startService }: {
+export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close, commands, help, popover, chooseConnection, pair, settings, onSidebar, start: startService }: {
+  onSidebar?: () => void;
   start: (() => void) | undefined;
   chooseConnection: () => void; pair: () => void; settings: () => void;
   deps: TuiDeps; width: number; rows: number; logs: boolean; active: boolean;
@@ -221,7 +222,7 @@ export function DoctorView({ deps, width, rows, logs, active, toggleLogs, close,
       {popover ?? (
         <>
           <Rule width={width} />
-          <ActionBar key={logs ? "logs" : "doctor"} actions={actions} width={width} active={active} />
+          <ActionBar key={logs ? "logs" : "doctor"} actions={actions} width={width} active={active} onLeftEdge={onSidebar} />
           <Hint>
             {noticeLine(
               `←→ 选按钮 · Enter 确认${end > 0 ? ` · ↑↓/滚轮 滚动 (${start + 1}–${Math.min(lines.length, start + height)}/${lines.length})` : ""} · Esc 返回`,

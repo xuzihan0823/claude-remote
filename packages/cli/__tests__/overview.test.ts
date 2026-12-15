@@ -103,9 +103,9 @@ test("总览数据：英文状态、准确计数、最近三条会话、连接�
   assert.equal(overview.setup, false);
   assert.equal(overview.notice, undefined);
   assert.deepEqual(overview.recent, [
-    { label: "fallback-project", status: "Waiting", tone: "warning" },
-    { label: "Terminal work", status: "Terminal", tone: "warning" },
-    { label: "Fix WS race", status: "Working", tone: "online" },
+    { sessionId: "session-wait", label: "fallback-project", status: "Waiting", tone: "warning" },
+    { sessionId: "session-terminal", label: "Terminal work", status: "Terminal", tone: "warning" },
+    { sessionId: "session-work", label: "Fix WS race", status: "Working", tone: "online" },
   ]);
   assert.deepEqual(overview.channels, [
     { label: "LAN", status: "Ready", tone: "online" },
@@ -192,7 +192,7 @@ test("总览数据：仅回环地址时给出 setup 引导且不虚构手机连�
   assert.equal(overview.setup, true);
   assert.deepEqual(overview.channels, []);
   assert.match(overview.notice ?? "", /No phone route yet.*Pair device/);
-  assert.deepEqual(overview.recent, [{ label: "Idle work", status: "Idle", tone: "muted" }]);
+  assert.deepEqual(overview.recent, [{ sessionId: "session-idle", label: "Idle work", status: "Idle", tone: "muted" }]);
 });
 
 test("总览数据：离线、令牌不匹配、WS 断开、随 cr 运行与未知计数", () => {

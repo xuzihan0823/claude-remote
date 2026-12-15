@@ -99,7 +99,8 @@ export function ApprovalPanel({ card, width, rows, editing, active, decisionEnab
   );
 }
 
-export function ApprovalsView({ pending, width, rows, active, decisionEnabled, decide, close, commands, help, popover }: {
+export function ApprovalsView({ pending, width, rows, active, decisionEnabled, decide, close, commands, help, popover, onSidebar }: {
+  onSidebar?: () => void;
   pending: ApprovalCard[]; width: number; rows: number; active: boolean; decisionEnabled: boolean;
   decide: Decide; close: () => void; commands: () => void; help: () => void; popover?: ReactNode;
 }): React.JSX.Element {
@@ -120,6 +121,10 @@ export function ApprovalsView({ pending, width, rows, active, decisionEnabled, d
   useInput((input, key) => {
     if (key.escape) { if (editing) back(); else close(); return; }
     if (editing) return;
+    if (key.leftArrow && !key.ctrl && !key.meta && !key.shift && key.eventType !== "repeat" && key.eventType !== "release") {
+      onSidebar?.();
+      return;
+    }
     if (input === "/" || (key.shift && key.tab)) commands();
     else if (input === "?") help();
     else if (key.upArrow) setIndex(Math.max(0, current - 1));
