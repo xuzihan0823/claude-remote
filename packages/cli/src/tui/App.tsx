@@ -357,7 +357,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
             act={homeAction}
           />
         ) : (
-          <Box flexDirection="column" paddingX={2} width={columns}>
+          <Box flexDirection="column" paddingX={settings === "settings" ? 0 : 2} width={columns}>
             {route.view === "chat" && (
               <ChatView
                 {...viewProps}
@@ -381,6 +381,7 @@ export function App({ deps, onExit, initialView = "home", onScroll }: {
               <SettingsView
                 key={`${settings}-${route.revision ?? 0}`}
                 {...viewProps}
+                columns={columns}
                 deps={deps}
                 snap={snap}
                 tab={settings}

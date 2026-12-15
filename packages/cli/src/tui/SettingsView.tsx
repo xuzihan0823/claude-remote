@@ -1,20 +1,20 @@
 import { isIPv4 } from "node:net";
 
 import { Box, Text, useInput } from "ink";
-import TextInput from "ink-text-input";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import wrapAnsi from "wrap-ansi";
 
 import type { RelayStatus } from "../api.js";
-import { displayWidth, fit } from "../format.js";
-import { describeRelayError, relayUrlForBase, snapshotRelayLine } from "../relay.js";
+import { displayWidth } from "../format.js";
+import { describeRelayError, relayUrlForBase } from "../relay.js";
 import type { TuiExit } from "./App.js";
 import { ActionBar, type MenuAction } from "./ActionBar.js";
 import { sortChannels } from "./channels.js";
 import { EmbeddedSetup } from "./EmbeddedSetup.js";
-import type { ConfigKey, ConfigValue, DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
+import type { ConfigValue, DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
 import { useMouseScroll } from "./mouse-scroll.js";
 import { RelayForm } from "./RelayForm.js";
+import { SettingsPanel, settingsItems } from "./SettingsPanel.js";
 import { theme } from "./theme.js";
 import { Hint, Rule, Selection, errorText, noticeLine, plainText, spinnerAt, useClock } from "./ui.js";
 
@@ -22,13 +22,14 @@ export type SettingsTab = "settings" | "connect" | "pair" | "relay";
 export type RelayAction = "status" | "on" | "off" | "add" | "remove";
 
 const titles: Record<SettingsTab, string> = {
-  settings: "设置",
+  settings: "Settings",
   connect: "连接 iPhone",
   pair: "手机配对",
   relay: "Relay 节点",
 };
 
 type SettingsControls = {
+  columns: number;
   deps: TuiDeps;
   openPair: (base?: string, embedded?: true) => void;
   requireEmbedded: boolean;
@@ -54,11 +55,12 @@ export function SettingsView({ tab, relayAction, finish, refresh, ...props }: Se
   finish: (exit: TuiExit) => void;
   refresh: () => void;
 }): React.JSX.Element {
+  if (tab === "settings") return <ConfigTab {...props} guided={false} finish={finish} refresh={refresh} />;
   return (
     <Box flexDirection="column">
       <Text bold color={theme.highlight} wrap="truncate-end">{titles[tab]}</Text>
       <Rule width={props.width} />
-      {(tab === "settings" || tab === "connect") && <ConfigTab {...props} guided={tab === "connect"} finish={finish} refresh={refresh} />}
+      {tab === "connect" && <ConfigTab {...props} guided finish={finish} refresh={refresh} />}
       {tab === "pair" && <PairInfoView {...props} />}
       {tab === "relay" && <RelayTab {...props} initialAction={relayAction} refresh={refresh} />}
       {props.popover}
@@ -66,10 +68,6 @@ export function SettingsView({ tab, relayAction, finish, refresh, ...props }: Se
   );
 }
 
-const connectionActions = [
-  { action: "tailscale" as const, label: "一键配置 Tailscale", hint: "自动检测可用的 Tailscale 直连地址，必要时配置 HTTPS Serve" },
-  { action: "relay" as const, label: "管理 Relay 节点", hint: "添加、诊断、启停或移除自建 Relay 节点" },
-];
 const guidedActions = [
   { action: "tailscale", label: "外出使用 · Tailscale", hint: "手机与主机加入同一 Tailscale 网络" },
   { action: "lan", label: "同一局域网", hint: "连接同一 Wi-Fi，设置主机监听地址" },
@@ -77,33 +75,6 @@ const guidedActions = [
 ] as const;
 const builtIn = { action: "embedded" as const, label: "内置 Tailscale", hint: "Mac 无需安装客户端，授权后扫码" };
 const systemClient = { action: "tailscale" as const, label: "系统 Tailscale", hint: "使用已安装的客户端，自动检测直连或 HTTPS Serve" };
-const resetToken = { action: "token" as const, label: "重置 token", hint: "生成新的访问凭据；旧令牌会失效，已配对手机需重新扫码" };
-
-type ConfigSelectable =
-  | typeof builtIn
-  | (typeof connectionActions)[number]
-  | (typeof guidedActions)[number]
-  | ConfigValue
-  | typeof resetToken;
-
-type ConfigRow =
-  | { kind: "section"; title: string }
-  | { kind: "item"; item: ConfigSelectable; itemIndex: number };
-
-function formatConfigValue(item: ConfigValue): string {
-  const raw = item.value ?? item.field.fallback;
-  const suffix = item.value === undefined && !item.field.fallback.startsWith("（") ? "（默认）" : "";
-  if (item.field.key === "BRIDGE_HOST") {
-    if (raw === "127.0.0.1") return `127.0.0.1（仅本机，配合 Tailscale/Relay）${suffix}`;
-    if (raw === "0.0.0.0") return `0.0.0.0（允许局域网直连）${suffix}`;
-  }
-  if (item.field.key === "AUTOSTART") {
-    return `${raw === "on" ? "开启（launchd 开机自启）" : "关闭（随 cr 运行）"}${suffix}`;
-  }
-  return item.value === undefined ? `${item.field.fallback}${suffix}` : item.value;
-}
-
-const NETWORK_KEYS: ReadonlySet<ConfigKey> = new Set(["BRIDGE_HOST", "BRIDGE_PORT", "AUTOSTART"]);
 
 function ConfigTab(props: SettingsControls & {
   guided: boolean;
@@ -123,52 +94,23 @@ function ConfigTab(props: SettingsControls & {
     mounted.current = true;
     return () => { mounted.current = false; applying.current?.abort(); };
   }, []);
-  const time = useClock(busy, 80);
-
-  const { rowsList, items } = useMemo(() => {
-    const byKey = new Map(values.map((v) => [v.field.key, v]));
-    const network = (["BRIDGE_HOST", "BRIDGE_PORT", "AUTOSTART"] as const).flatMap((k) => {
-      const v = byKey.get(k);
-      return v ? [v] : [];
-    });
-    const other = values.filter((v) => !NETWORK_KEYS.has(v.field.key));
-
-    const builtRows: ConfigRow[] = [];
-    const selectables: ConfigSelectable[] = [];
-    const pushSection = (title: string, entries: ConfigSelectable[]): void => {
-      if (entries.length === 0) return;
-      builtRows.push({ kind: "section", title });
-      for (const entry of entries) {
-        builtRows.push({ kind: "item", item: entry, itemIndex: selectables.length });
-        selectables.push(entry);
-      }
-    };
-    const routes = guided ? [...guidedActions] : connectionActions;
-    const node = snap?.embedded;
-    const note = node?.helperMissing ? "未安装助手" : node?.base ? "已就绪"
-      : node?.enabled ? "已启用" : guided && node ? "推荐" : "";
-    const embedded = { ...builtIn, label: note ? builtIn.label + "  ·  " + note : builtIn.label,
-      hint: node?.helperMissing ? "当前安装包缺少节点助手，可使用系统客户端" : node?.enabled ? "查看节点、扫码或关闭" : builtIn.hint };
-    pushSection(guided ? "选择连接方式" : "远程连接",
-      deps.embedded ? [embedded, systemClient, ...routes.filter((item) => item.action !== "tailscale")] : routes);
-    if (!guided) {
-      pushSection("服务与网络", network);
-      pushSection("通知与运行", other);
-      pushSection("安全", [resetToken]);
-    }
-    return { rowsList: builtRows, items: selectables };
-  }, [values, guided, deps.embedded, snap?.embedded]);
-
-  const selectedIndex = Math.min(index, Math.max(0, items.length - 1));
+  const node = snap?.embedded;
+  const note = node?.helperMissing ? "未安装助手" : node?.base ? "已就绪" : node?.enabled ? "已启用" : node ? "推荐" : "";
+  const embedded = { ...builtIn, label: note ? builtIn.label + "  ·  " + note : builtIn.label,
+    hint: node?.helperMissing ? "当前安装包缺少节点助手，可使用系统客户端" : node?.enabled ? "查看节点、扫码或关闭" : builtIn.hint };
+  const routes = deps.embedded ? [embedded, systemClient, ...guidedActions.slice(1)] : guidedActions;
+  const settings = guided ? [] : settingsItems(values, snap, !!deps.embedded);
+  const items = guided ? routes : settings;
+  const selectedIndex = Math.min(index, items.length - 1);
   const selected = items[selectedIndex]!;
-  const entry = "field" in selected ? selected : undefined;
+  const entry = "entry" in selected ? selected.entry : undefined;
   const back = (): void => setConnection(undefined);
 
   const apply = async (message: string, reloadTo?: SettingsTab): Promise<void> => {
     setValues(deps.config.read());
     if (!deps.control.available || !snap?.reachable) {
       if (reloadTo) finish({ kind: "reload", then: reloadTo });
-      else flash(`${message}，daemon 下次启动时生效`);
+      else flash(`${message} · Applies on next daemon start`);
       return;
     }
     const controller = new AbortController();
@@ -179,9 +121,9 @@ function ConfigTab(props: SettingsControls & {
       const ready = await restart(controller.signal);
       if (controller.signal.aborted) return;
       if (reloadTo) finish({ kind: "reload", then: !ready && reloadTo === "pair" ? "doctor" : reloadTo });
-      else flash(ready ? `${message}，daemon 已重启` : `${message}，重启后未检测到 daemon · 连接检测 → 查看日志`);
+      else flash(ready ? `${message} · daemon restarted` : `${message} · Daemon unavailable after restart. Check Live logs.`);
     } catch (error) {
-      if (!controller.signal.aborted) flash(`${message}，重启失败：${errorText(error)}`);
+      if (!controller.signal.aborted) flash(guided ? `${message}，重启失败：${errorText(error)}` : `${message} · Restart failed. ${errorText(error)}`);
     } finally {
       applying.current = undefined;
       if (!controller.signal.aborted && mounted.current) {
@@ -197,9 +139,9 @@ function ConfigTab(props: SettingsControls & {
       deps.config.set(value.field, raw);
       setEditing(undefined);
       if (value.field.hosting) finish({ kind: "reload", then: "settings" });
-      else void apply(`${value.field.label}${raw.trim() === "" ? "已恢复默认" : "已保存"}`, value.field.affectsCli ? "settings" : undefined);
+      else void apply(raw.trim() === "" ? "Default restored" : "Saved", value.field.affectsCli ? "settings" : undefined);
     } catch (error) {
-      flash(errorText(error));
+      flash(settingsError(error));
     }
   }
 
@@ -213,7 +155,7 @@ function ConfigTab(props: SettingsControls & {
   }, [confirm, connection, editing, registerCtrlC]);
 
   useInput((input, key) => {
-    if (applying.current) return;
+    if (applying.current || key.eventType === "release") return;
     if (confirm) { if (key.escape) setConfirm(false); return; }
     if (editing !== undefined) {
       if (key.escape) setEditing(undefined);
@@ -230,10 +172,10 @@ function ConfigTab(props: SettingsControls & {
       if ("action" in selected) {
         if (selected.action === "token") setConfirm(true);
         else setConnection(selected.action);
-      } else if (selected.field.hosting) {
-        save(selected, (selected.value ?? selected.field.fallback) === "on" ? "off" : "on");
+      } else if (selected.entry.field.hosting) {
+        save(selected.entry, (selected.entry.value ?? selected.entry.field.fallback) === "on" ? "off" : "on");
       } else {
-        setEditing(selected.value ?? "");
+        setEditing(selected.entry.value ?? "");
       }
     }
   }, { isActive: active && connection === undefined });
@@ -254,107 +196,65 @@ function ConfigTab(props: SettingsControls & {
       }} />
     );
   }
-  if (connection === "embedded" && deps.embedded) return <EmbeddedSetup {...props} node={deps.embedded} close={back} />;
-  if (connection === "tailscale") return <TailscaleSetup {...props} close={back} />;
-  if (connection === "relay") return <RelayTab {...props} close={back} guided={guided} initialAction={undefined} refresh={refresh} />;
-  if (confirm) {
+  // The connection assistants also serve the standalone phone setup flow.
+  const assistant = (content: ReactNode): React.JSX.Element => guided ? <>{content}</> : (
+    <Box flexDirection="column" paddingX={2}>
+      <Text bold color={theme.highlight}>Settings</Text>
+      <Rule width={width} />
+      {content}
+      {popover}
+    </Box>
+  );
+  if (connection === "embedded" && deps.embedded) return assistant(<EmbeddedSetup {...props} node={deps.embedded} close={back} />);
+  if (connection === "tailscale") return assistant(<TailscaleSetup {...props} close={back} />);
+  if (connection === "relay") return assistant(<RelayTab {...props} close={back} guided={guided} initialAction={undefined} refresh={refresh} />);
+  if (guided) {
+    const capacity = Math.max(1, rows - (popover ? 14 : 7));
+    const start = Math.max(0, selectedIndex - capacity + 1);
     return (
       <Box flexDirection="column">
-        <Text bold color={theme.warning}>重置 token</Text>
-        <Text>旧令牌会失效，已配对的手机需要重新扫码。</Text>
-        <ActionBar width={width} active={active} actions={[
-          { label: "取消", run: () => setConfirm(false) },
-          { label: "确认重置", run: () => {
-            setConfirm(false);
-            try { deps.config.rotateToken(); void apply("已生成新 token", "pair"); }
-            catch (error) { flash(errorText(error)); }
-          } },
-        ]} />
-        <Hint>←→ 选按钮 · Enter 确认 · Esc 取消</Hint>
-      </Box>
-    );
-  }
-
-  const maxRows = Math.max(1, rows - (popover ? 14 : 7));
-  const selectedRowIndex = Math.max(0, rowsList.findIndex((row) => row.kind === "item" && row.itemIndex === selectedIndex));
-  let start = Math.max(0, selectedRowIndex - maxRows + 1);
-  if (start === 1 && rowsList[0]?.kind === "section") start = 0;
-  const labelWidth = Math.min(22, Math.floor(width * 0.42));
-  const itemHint = "action" in selected
-    ? selected.hint
-    : `${selected.field.hint}${selected.field.hosting ? "" : "（保存后将自动重启 daemon）"}`;
-  const relayStatus = snapshotRelayLine(snap, { configured: false, enabled: false, relays: [] });
-
-  return (
-    <Box flexDirection="column">
-      {rowsList.slice(start, start + maxRows).map((row) => {
-        if (row.kind === "section") {
-          return <Text key={`section:${row.title}`} bold color={theme.accent}>── {row.title}</Text>;
-        }
-        const current = row.itemIndex === selectedIndex;
-        const actionItem = "action" in row.item ? row.item : undefined;
-        if (guided && actionItem) {
+        <Text bold color={theme.accent}>── 选择连接方式</Text>
+        {routes.slice(start, start + capacity).map((item, i) => {
+          const current = start + i === selectedIndex;
           return (
-            <Box key={actionItem.action} marginTop={rows >= 17 && !popover ? 1 : 0} flexDirection="column">
+            <Box key={item.action} marginTop={rows >= 17 && !popover ? 1 : 0} flexDirection="column">
               <Selection active={current && active}>
-                <Text bold={current} {...(current ? { color: theme.highlight } : {})} wrap="truncate-end">{actionItem.label}</Text>
-                {rows >= 14 && !popover && <Hint>{actionItem.hint}</Hint>}
+                <Text bold={current} {...(current ? { color: theme.highlight } : {})} wrap="truncate-end">{item.label}</Text>
+                {rows >= 14 && !popover && <Hint>{item.hint}</Hint>}
               </Selection>
             </Box>
           );
-        }
-        const item = actionItem ? undefined : (row.item as ConfigValue);
-        const isRelayRow = actionItem?.action === "relay";
-        return (
-          <Selection key={actionItem ? actionItem.action : item!.field.key} active={current}>
-            <Box>
-              <Text color={current ? theme.highlight : theme.text} wrap="truncate-end">
-                {item ? fit(item.field.label, labelWidth)
-                  : isRelayRow ? fit(actionItem.label, labelWidth) : actionItem!.label}
-              </Text>
-              {isRelayRow && (
-                <Text color={theme.muted} wrap="truncate-end">
-                  {noticeLine(relayStatus, Math.max(1, width - labelWidth - 4))}
-                </Text>
-              )}
-              {item && (current && editing !== undefined
-                ? (
-                  <Box height={1} overflow="hidden" minWidth={0}>
-                    <TextInput
-                      value={editing}
-                      focus={active}
-                      onChange={setEditing}
-                      placeholder={`留空恢复默认（${item.field.fallback}）`}
-                      onSubmit={(raw) => save(item, raw)}
-                    />
-                  </Box>
-                )
-                : (
-                  <Text color={item.value === undefined ? theme.muted : theme.text} wrap="truncate-end">
-                    {noticeLine(formatConfigValue(item), Math.max(1, width - labelWidth - 4))}
-                  </Text>
-                ))}
-            </Box>
-          </Selection>
-        );
-      })}
-      <Text color={theme.muted} wrap="truncate-end">{noticeLine(guided && rows >= 14 ? "手机已配置过？按 / 搜索「手机配对」" : itemHint, width)}</Text>
-      {busy ? <Text color={theme.accent}>{spinnerAt(time)} 重启中…</Text>
-        : (
-          <Hint>
-            {editing !== undefined
-              ? "Enter 保存 · Esc / Ctrl+C 取消"
-              : entry?.field.hosting
-                ? "↑↓ 选择 · Enter 切换 · Esc 返回"
-                : entry && entry.value !== undefined
-                  ? "↑↓ 选择 · Enter 修改 · r 恢复默认 · Esc 返回"
-                  : entry
-                    ? "↑↓ 选择 · Enter 修改 · Esc 返回"
-                    : "↑↓ 选择 · Enter 打开 · Esc 返回"}
-          </Hint>
-        )}
-    </Box>
+        })}
+        <Text color={theme.muted} wrap="truncate-end">{rows >= 14 ? "手机已配置过？按 / 搜索「手机配对」" : selected.hint}</Text>
+        <Hint>↑↓ 选择 · Enter 打开 · Esc 返回</Hint>
+      </Box>
+    );
+  }
+  return (
+    <SettingsPanel columns={props.columns} rows={rows} snap={snap} items={settings} index={selectedIndex}
+      active={active} busy={busy} popover={popover} editing={editing} change={setEditing} save={save}
+      confirm={confirm} cancel={() => setConfirm(false)} reset={() => {
+        setConfirm(false);
+        try { deps.config.rotateToken(); void apply("Token reset", "pair"); }
+        catch (error) { flash(errorText(error)); }
+      }} />
   );
+}
+
+function settingsError(error: unknown): string {
+  const message = errorText(error);
+  const reason = message.split("：").at(-1) ?? "";
+  const messages: Record<string, string> = {
+    "需要 IP 地址或主机名": "Enter an IP address or hostname.",
+    "需要 1–65535 的整数": "Enter a port in the range 1–65535.",
+    "需要正整数": "Enter a positive number of whole seconds.",
+    "需要 http(s):// 开头的地址": "Enter an HTTP or HTTPS URL.",
+    "不是合法的 URL": "Enter a valid URL.",
+    "需要绝对路径": "Enter an absolute path.",
+    "需要绝对路径（daemon 不展开 ~）": "Enter an absolute path without ~.",
+    "文件不存在": "File not found.",
+  };
+  return messages[reason] ?? message;
 }
 
 function LanSetup({ deps, snap, width, active, close, ready, busy, address, save, openPair, registerCtrlC }: SettingsControls & {

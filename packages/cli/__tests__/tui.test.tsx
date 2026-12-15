@@ -247,7 +247,7 @@ test("内置节点：从设置继续授权，浏览器失败可重试，节点�
   f.deps.pair = async () => ({ bases: ["http://100.64.1.2:8787"], qr: "[QR:WRONG]", token: "fixture-pair-token" });
   const ui = render(<App deps={f.deps} initialView="settings" onExit={() => {}} />);
   await settle();
-  await chooseVertical(ui, "内置 Tailscale");
+  await chooseVertical(ui, "Embedded Tailscale");
   assert.equal(attempts, 0);
   await chooseAction(ui, "打开浏览器");
   assert.match(ui.lastFrame() ?? "", /未能打开浏览器/);
@@ -265,7 +265,7 @@ test("内置节点：管理已启用的节点，关闭须二次确认，取消�
   f.set(runningNode);
   const ui = render(<App deps={f.deps} initialView="settings" onExit={() => {}} />);
   await settle();
-  await chooseVertical(ui, "内置 Tailscale");
+  await chooseVertical(ui, "Embedded Tailscale");
   assert.match(ui.lastFrame() ?? "", /已就绪/);
   await chooseAction(ui, "关闭节点");
   assert.match(ui.lastFrame() ?? "", /断开[\s\S]*❯ 取消/);
@@ -409,7 +409,7 @@ test("首页：状态决定建议，用户移动后刷新仍选中同一操作�
   assert.ok(!paired.includes("fixture-pair-token"));
   await key(ui, "\x1b");
   assert.doesNotMatch(ui.lastFrame() ?? "", /fixture-pair-token/);
-  for (const [number, view] of [["1", /会话列表/], ["2", /^  设置\n/], ["4", /连接检测/], ["5", /Run Bash\?/]] as const) {
+  for (const [number, view] of [["1", /会话列表/], ["2", /▎[^\n]*Settings/], ["4", /连接检测/], ["5", /Run Bash\?/]] as const) {
     await key(ui, number);
     assert.match(ui.lastFrame() ?? "", view);
     await key(ui, "\x1b");
@@ -755,7 +755,9 @@ test("配置页接入 Tailscale：展示授权链接，成功直接扫码，手�
   assert.doesNotMatch(ui.lastFrame() ?? "", /接入 Tailscale/);
   await key(ui, "\x1b");
   await homeChoice(ui, "2");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  const settingsFrame = ui.lastFrame() ?? "";
+  assert.match(settingsFrame, /❯ Tailscale/);
+  assert.doesNotMatch(settingsFrame, /Embedded Tailscale|System Tailscale/);
   assert.equal(attempts, 0);
   await key(ui, "\r");
   assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(consent));
@@ -768,11 +770,11 @@ test("配置页接入 Tailscale：展示授权链接，成功直接扫码，手�
   assert.match(ui.lastFrame() ?? "", /HTTPS Serve/);
   assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(base));
   assert.match(ui.lastFrame() ?? "", /new QR[\s\S]*❯ 完成/);
-  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置|取消接入|正在接入|fixture-pair-token/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ Tailscale|取消接入|正在接入|fixture-pair-token/);
   await key(ui, "t");
   assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
   await key(ui, "\x1b");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /❯ Tailscale/);
   await key(ui, "\x1b");
   await homeChoice(ui, "3");
   assert.match(ui.lastFrame() ?? "", /new QR/);
@@ -798,12 +800,12 @@ test("Tailscale 直连瞬时成功打开配对，保留地址，Esc 回到设置
   assert.match(ui.lastFrame() ?? "", /Tailscale IP 直连/);
   assert.ok(ui.lastFrame()?.replace(/\s/g, "").includes(base));
   assert.match(ui.lastFrame() ?? "", /❯ 完成/);
-  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置|取消接入|正在接入|重试/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ Tailscale|取消接入|正在接入|重试/);
   await key(ui, "\x1b[B");
   assert.match(ui.lastFrame() ?? "", /已接入 Tailscale/);
   assert.equal(attempts, 1);
   await key(ui, "\x1b");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /❯ Tailscale/);
   assert.equal(attempts, 1);
   assert.equal(calls.restarts, 0);
 });
@@ -833,7 +835,7 @@ test("配置页接入 Tailscale：授权失败可重试，保存后通知失败�
   assert.ok(ui.lastFrame()?.includes(base));
   assert.doesNotMatch(ui.lastFrame() ?? "", /尚需授权/);
   await key(ui, "\x1b");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /❯ Tailscale/);
 });
 
 test("配置页接入 Tailscale：可取消等候授权，离开后忽略迟到的结果", async () => {
@@ -854,7 +856,7 @@ test("配置页接入 Tailscale：可取消等候授权，离开后忽略迟到�
   assert.equal(signals[0]?.aborted, true);
   releases[0]!();
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.match(ui.lastFrame() ?? "", /❯ Tailscale/);
   assert.doesNotMatch(ui.lastFrame() ?? "", /已接入|迟到/);
 });
 
@@ -872,14 +874,14 @@ test("配置页：方向键进入设置，回车接入 Tailscale，失败可回�
   await settle();
   for (let step = 0; step < 8; step += 1) await key(ui, "\x1b[B");
   await key(ui, "\r");
-  assert.match(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale[\s\S]*管理 Relay 节点/);
+  assert.match(ui.lastFrame() ?? "", /❯ Tailscale[\s\S]*Relay nodes/);
   assert.doesNotMatch(ui.lastFrame() ?? "", /cr relay add/);
   assert.equal(attempts, 0);
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /请先连接 Tailscale[\s\S]*❯ 重试/);
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /已接入 Tailscale[\s\S]*❯ 完成/);
-  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ 一键配置 Tailscale/);
+  assert.doesNotMatch(ui.lastFrame() ?? "", /❯ Tailscale/);
   assert.equal(attempts, 2);
   assert.equal(calls.restarts, 0);
   assert.doesNotMatch(ui.lastFrame() ?? "", /fixture-pair-token/);
@@ -1052,10 +1054,11 @@ test("设置：菜单进入，改审批超时（秒→毫秒写 .env）并重启
   await homeChoice(ui, "2");
   await settle();
   let frame = ui.lastFrame() ?? "";
-  assert.match(frame, /监听地址\s+127\.0\.0\.1（仅本机/);
-  assert.match(frame, /重置 token/);
-  await selectSetting(ui, "审批超时");
-  assert.match(ui.lastFrame() ?? "", /超时自动拒绝/); // 选中项的说明
+  assert.match(frame, /Listen address\s+127\.0\.0\.1/);
+  assert.match(frame, /Reset token/);
+  await selectSetting(ui, "Approval timeout");
+  assert.match(ui.lastFrame() ?? "", /❯ Approval timeout[\s\S]*?300 s/);
+  assert.match(ui.lastFrame() ?? "", /Deny unanswered requests/);
   ui.stdin.write("\r");
   await settle();
   ui.stdin.write("600");
@@ -1066,12 +1069,14 @@ test("设置：菜单进入，改审批超时（秒→毫秒写 .env）并重启
   assert.equal(calls.restarts, 1);
   assert.equal(exited, undefined);
   frame = ui.lastFrame() ?? "";
-  assert.match(frame, /审批超时（秒）\s+600/);
-  assert.match(frame, /已保存，daemon 已重启/);
-  assert.doesNotMatch(frame, /恢复审批超时默认值/);
+  assert.match(frame, /Approval timeout\s+600 s/);
+  assert.match(frame, /Saved/);
+  assert.match(frame, /daemon restarted/);
+  assert.doesNotMatch(frame, /审批超时（秒）|恢复审批超时默认值/);
   await key(ui, "r");
   await settle(200);
   assert.doesNotMatch(readFileSync(envFile, "utf8"), /PERMISSION_TIMEOUT_MS/);
+  assert.match(ui.lastFrame() ?? "", /Approval timeout[\s\S]*?300 s/);
   ui.unmount();
 });
 
@@ -1080,14 +1085,14 @@ test("设置：非法端口提示错误不写入；合法端口重启后重载 T
   let exited: TuiExit | undefined;
   const ui = render(<App deps={deps} onExit={(r) => (exited = r)} initialView="settings" />);
   await settle(300);
-  await selectSetting(ui, "端口");
+  await selectSetting(ui, "Port");
   ui.stdin.write("\r");
   await settle();
   ui.stdin.write("99999");
   await settle();
   ui.stdin.write("\r");
   await settle(150);
-  assert.match(ui.lastFrame() ?? "", /端口：需要 1–65535 的整数/);
+  assert.match(ui.lastFrame() ?? "", /1–65535/);
   assert.doesNotMatch(readFileSync(envFile, "utf8"), /BRIDGE_PORT/);
   assert.equal(calls.restarts, 0);
   // 还在编辑：清空重输
@@ -1110,7 +1115,7 @@ test("设置：开机自启 Enter 直接切换，退出 TUI 让 main 切换托�
   let exited: TuiExit | undefined;
   const ui = render(<App deps={deps} onExit={(r) => (exited = r)} initialView="settings" />);
   await settle(300);
-  await selectSetting(ui, "开机自启");
+  await selectSetting(ui, "Start at login");
   ui.stdin.write("\r");
   await settle(200);
   assert.match(readFileSync(envFile, "utf8"), /AUTOSTART=on/);
@@ -1124,18 +1129,20 @@ test("设置：重置 token 默认取消、明确选择后确认，之后重载�
   let exited: TuiExit | undefined;
   const ui = render(<App deps={deps} onExit={(r) => (exited = r)} initialView="settings" />);
   await settle(300);
-  await selectSetting(ui, "重置 token");
+  await selectSetting(ui, "Reset token");
   ui.stdin.write("\r");
   await settle();
-  assert.match(ui.lastFrame() ?? "", /❯ 取消.*确认重置/);
+  const confirmFrame = ui.lastFrame() ?? "";
+  assert.match(confirmFrame, /pair again/);
+  assert.match(confirmFrame, /❯ Cancel[\s\S]*Reset token/);
   await key(ui, "y");
   assert.match(readFileSync(envFile, "utf8"), /BRIDGE_TOKEN=old-token/);
-  await chooseAction(ui, "取消");
+  await chooseAction(ui, "Cancel");
   await settle();
   assert.match(readFileSync(envFile, "utf8"), /BRIDGE_TOKEN=old-token/);
   ui.stdin.write("\r");
   await settle();
-  await chooseAction(ui, "确认重置");
+  await chooseAction(ui, "Reset token");
   await settle(200);
   assert.doesNotMatch(readFileSync(envFile, "utf8"), /old-token/);
   assert.deepEqual(exited, { kind: "reload", then: "pair" });
@@ -1146,9 +1153,10 @@ test("设置：只读显示 relay 状态（取自 daemon 快照，同行展示�
   const base = { launchd: { loaded: true, installed: true }, reachable: true, unauthorized: false, sessions: [], pending: [] };
   const file = { configured: true, enabled: true, relays: [{ url: "https://r.example.com", base: "https://r.example.com/d/abc" }] };
   const cases: Array<[DaemonSnapshot, RegExp]> = [
-    [{ ...base, relayFile: file, connect: { bases: [], relays: [{ state: "connected", base: file.relays[0]!.base, since: now }] } }, /管理 Relay 节点\s+1\/1 已连接/],
-    [{ ...base, relayFile: file, connect: { bases: [], relays: [{ state: "error", error: "auth", base: file.relays[0]!.base, since: now }] } }, /relay 密钥错误/],
-    [{ ...base, relayFile: { configured: false, enabled: false, relays: [] } }, /管理 Relay 节点\s+未配置/],
+    [{ ...base, relayFile: file, connect: { bases: [], relays: [{ state: "connected", base: file.relays[0]!.base, since: now }] } }, /Relay nodes[^\n]*1\/1 connected/],
+    [{ ...base, relayFile: file, connect: { bases: [], relays: [{ state: "error", error: "auth", base: file.relays[0]!.base, since: now }] } }, /Relay nodes[^\n]*Invalid relay key/],
+    [{ ...base, relayFile: { ...file, enabled: false } }, /Relay nodes[^\n]*Disabled/],
+    [{ ...base, relayFile: { configured: false, enabled: false, relays: [] } }, /Relay nodes[^\n]*Not configured/],
   ];
   for (const [snap, expected] of cases) {
     const { deps } = fakeDeps({ snapshot: async () => snap });
@@ -1160,9 +1168,124 @@ test("设置：只读显示 relay 状态（取自 daemon 快照，同行展示�
       ui.stdin.write("\x1b[B");
       await settle(20);
     }
-    assert.match(ui.lastFrame() ?? "", /❯ 重置 token/);
+    assert.match(ui.lastFrame() ?? "", /❯ Reset token/);
     ui.unmount();
   }
+});
+
+test("Settings Control Center：顶栏侧栏选中与条目顺序，内置能力决定 Tailscale 命名", async () => {
+  const { deps } = fakeDeps();
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => {}} />, 100, 34);
+  await settle();
+  const frame = ui.lastFrame() ?? "";
+  assert.match(frame, /claude remote\s+CONTROL CENTER/);
+  assert.match(frame, /▎[^\n]*Settings/);
+  assert.match(frame, /│\s+Settings/);
+  assert.match(frame, /❯ Tailscale[\s\S]*Relay nodes[\s\S]*Listen address[\s\S]*Port[\s\S]*Start at login[\s\S]*Bark[\s\S]*ntfy[\s\S]*Approval timeout[\s\S]*Terminal cooldown[\s\S]*Claude binary[\s\S]*Uploads directory[\s\S]*Reset token/);
+  assert.doesNotMatch(frame, /Embedded Tailscale|System Tailscale/);
+  const arrows = frame.split("\n").filter((line) => line.includes("❯"));
+  assert.equal(arrows.length, 1, frame);
+  assert.match(arrows[0]!, /❯ Tailscale/);
+  ui.unmount();
+
+  const f = embeddedFixture();
+  const embeddedUi = render(<App deps={f.deps} initialView="settings" onExit={() => {}} />, 100, 34);
+  await settle();
+  const embeddedFrame = embeddedUi.lastFrame() ?? "";
+  assert.match(embeddedFrame, /❯ Embedded Tailscale[\s\S]*System Tailscale[\s\S]*Relay nodes/);
+  assert.doesNotMatch(embeddedFrame, /❯ Tailscale\b|一键配置 Tailscale/);
+});
+
+test("Settings Control Center：100x34 / 80x24 / 42x16 边界保持布局，短屏可到末项并识别当前配置", async () => {
+  const { deps, envFile } = fakeDeps();
+  const timeout = CONFIG_FIELDS.find((field) => field.key === "PERMISSION_TIMEOUT_MS");
+  assert.ok(timeout);
+  setConfig(envFile, timeout, "600");
+  for (const [columns, rows] of [[100, 34], [80, 24], [42, 16]] as const) {
+    const ui = render(<App deps={deps} initialView="settings" onExit={() => {}} />, columns, rows);
+    await settle();
+    let frame = ui.lastFrame() ?? "";
+    assert.ok(frame.split("\n").length <= rows, frame);
+    assert.match(frame, /claude remote/, frame);
+    assert.match(frame, /│\s+Settings/, frame);
+    if (columns >= 64) {
+      assert.match(frame, /claude remote\s+CONTROL CENTER/, frame);
+      assert.match(frame, /▎[^\n]*Settings/, frame);
+    } else {
+      assert.match(frame, /▎/, frame);
+    }
+    await selectSetting(ui, "Approval timeout");
+    frame = ui.lastFrame() ?? "";
+    assert.match(frame, /❯ Approval timeout/, frame);
+    assert.match(frame, /600 s/, frame);
+    await selectSetting(ui, "Reset token");
+    frame = ui.lastFrame() ?? "";
+    assert.match(frame, /❯ Reset token/, frame);
+    assert.ok(frame.split("\n").length <= rows, frame);
+    ui.unmount();
+  }
+});
+
+test("Settings：Esc 取消编辑返回列表且不写值", async () => {
+  const { deps, envFile, calls } = fakeDeps();
+  const timeout = CONFIG_FIELDS.find((field) => field.key === "PERMISSION_TIMEOUT_MS");
+  assert.ok(timeout);
+  setConfig(envFile, timeout, "450");
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => {}} />);
+  await settle();
+  await selectSetting(ui, "Approval timeout");
+  assert.match(ui.lastFrame() ?? "", /Approval timeout[^\n]*450 s/);
+  await key(ui, "\r");
+  await key(ui, "777");
+  assert.match(ui.lastFrame() ?? "", /777/);
+  await key(ui, "\x1b");
+  const frame = ui.lastFrame() ?? "";
+  assert.match(frame, /❯ Approval timeout/);
+  assert.match(frame, /450 s/);
+  assert.doesNotMatch(frame, /777/);
+  assert.match(readFileSync(envFile, "utf8"), /^PERMISSION_TIMEOUT_MS=450000$/m);
+  assert.equal(calls.restarts, 0);
+});
+
+test("Settings：列表不显示访问 token 与 Bark/ntfy 推送凭据", async () => {
+  const { deps, envFile } = fakeDeps();
+  const bark = CONFIG_FIELDS.find((field) => field.key === "BARK_URL");
+  const ntfy = CONFIG_FIELDS.find((field) => field.key === "NTFY_URL");
+  assert.ok(bark && ntfy);
+  const barkSecret = "fixture-bark-secret-key";
+  const ntfySecret = "fixture-ntfy-secret-topic";
+  setConfig(envFile, bark, `https://bark.example.com/${barkSecret}`);
+  setConfig(envFile, ntfy, `https://ntfy.example.com/${ntfySecret}`);
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => {}} />);
+  await settle();
+  await selectSetting(ui, "Bark");
+  assert.match(ui.lastFrame() ?? "", /❯ Bark/);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /••••/);
+  await key(ui, "\x1b");
+  await selectSetting(ui, "ntfy");
+  assert.match(ui.lastFrame() ?? "", /❯ ntfy/);
+  await key(ui, "\r");
+  assert.match(ui.lastFrame() ?? "", /••••/);
+  await key(ui, "\x1b");
+  await selectSetting(ui, "Reset token");
+  assert.match(ui.lastFrame() ?? "", /❯ Reset token/);
+  assert.ok(ui.frames.every((frame) => !/old-token|fixture-bark-secret-key|fixture-ntfy-secret-topic/.test(frame)));
+});
+
+test("Settings：/ 打开命令面板后 Esc 关闭并保留当前选择", async () => {
+  const { deps } = fakeDeps();
+  const ui = render(<App deps={deps} initialView="settings" onExit={() => {}} />);
+  await settle();
+  await selectSetting(ui, "Approval timeout");
+  await key(ui, "/");
+  assert.match(ui.lastFrame() ?? "", /更多操作/);
+  await key(ui, "\x1b");
+  const frame = ui.lastFrame() ?? "";
+  assert.doesNotMatch(frame, /更多操作/);
+  assert.match(frame, /▎[^\n]*Settings/);
+  assert.match(frame, /❯ Approval timeout/);
+  assert.match(frame, /300 s/);
 });
 
 test("会话详情：PgUp 翻历史停在原地，PgDn 回到底部跟随新消息", async () => {
@@ -1272,7 +1395,7 @@ test("配置页：表单添加 Relay 并热加载，用新地址扫码，兼容�
 
   await key(ui, "\x1b");
   await homeChoice(ui, "2");
-  await selectSetting(ui, "管理 Relay 节点");
+  await selectSetting(ui, "Relay nodes");
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /❯ 添加 Relay 节点/);
   await key(ui, "\r");
@@ -1309,7 +1432,7 @@ test("配置页：表单添加 Relay 并热加载，用新地址扫码，兼容�
   assert.equal(reloads, 1);
 
   await key(ui, "\x1b");
-  assert.match(ui.lastFrame() ?? "", /❯ 管理 Relay 节点/);
+  assert.match(ui.lastFrame() ?? "", /❯ Relay nodes/);
   await slashCommand(ui, "pair");
   assert.match(ui.lastFrame() ?? "", /\[QR\]/);
   assert.match(ui.lastFrame() ?? "", /https:\/\/relay\.example\.com\/d\//);
@@ -1317,7 +1440,7 @@ test("配置页：表单添加 Relay 并热加载，用新地址扫码，兼容�
   assert.match(ui.lastFrame() ?? "", /daemon 日志/);
   assert.match(ui.lastFrame() ?? "", /error: boom/);
   await slashCommand(ui, "config");
-  assert.match(ui.lastFrame() ?? "", /重置 token/);
+  assert.match(ui.lastFrame() ?? "", /Reset token/);
   assert.ok(ui.frames.every((frame) => !frame.includes(secret)));
 });
 
@@ -1351,7 +1474,7 @@ test("配置页：Relay 检查失败可重新填写，Esc 取消进行中的请�
   assert.match(ui.lastFrame() ?? "", /处理中/);
   await key(ui, "\x1b");
   assert.equal(pending?.aborted, true);
-  assert.match(ui.lastFrame() ?? "", /❯ 管理 Relay 节点/);
+  assert.match(ui.lastFrame() ?? "", /❯ Relay nodes/);
   assert.doesNotMatch(ui.lastFrame() ?? "", /过期结果/);
 });
 
@@ -1567,7 +1690,9 @@ test("聊天原地浮层保留会话，Esc 关闭且非空草稿可输入斜杠"
   await key(ui, "\r");
   assert.deepEqual(calls.sent, [[sessions[0]!.sessionId, "src/"]]);
   await slashCommand(ui, "sttngs");
-  assert.match(ui.lastFrame() ?? "", /^  设置\n/);
+  const settingsFrame = ui.lastFrame() ?? "";
+  assert.match(settingsFrame, /▎[^\n]*Settings/);
+  assert.match(settingsFrame, /│\s+Settings/);
   assert.deepEqual(calls.unsubscriptions, [sessions[0]!.sessionId]);
 });
 
@@ -1715,7 +1840,7 @@ test("配置页进入 Relay 管理：支持启停、移除确认，Esc 返回 �
   };
   const ui = render(<App deps={deps} onExit={() => {}} initialView="settings" />);
   await settle();
-  await selectSetting(ui, "管理 Relay 节点");
+  await selectSetting(ui, "Relay nodes");
   await key(ui, "\r");
   assert.match(ui.lastFrame() ?? "", /❯ \[状态未知\] https:\/\/relay\.example\.com/);
   await chooseVertical(ui, "停用 Relay");
@@ -1734,7 +1859,7 @@ test("配置页进入 Relay 管理：支持启停、移除确认，Esc 返回 �
   assert.equal(readRelayFile(envFile).configured, false);
   assert.deepEqual(args, [["off"], ["on"], ["remove", url]]);
   await key(ui, "\x1b");
-  assert.match(ui.lastFrame() ?? "", /❯ 管理 Relay 节点/);
+  assert.match(ui.lastFrame() ?? "", /❯ Relay nodes/);
 });
 
 test("检测自动执行，重测、日志和离开会中止三个检查分支", async () => {
@@ -1923,7 +2048,10 @@ test("命令面板重启默认取消，确认后有 spinner，重复按键只派
   await settle();
   assert.match(ui.lastFrame() ?? "", /daemon 已重启/);
   await homeChoice(ui, "2");
-  assert.match(ui.lastFrame() ?? "", /^  设置\n/);
+  const settingsFrame = ui.lastFrame() ?? "";
+  assert.match(settingsFrame, /claude remote\s+CONTROL CENTER/);
+  assert.match(settingsFrame, /▎[^\n]*Settings/);
+  assert.match(settingsFrame, /│\s+Settings/);
 });
 
 test("按钮栏严格忽略 ↑↓，且 ←→ 在两端停住不循环", async () => {
@@ -2008,13 +2136,19 @@ test("配置页与配对页无顶部页签，Tab/[/]/←→ 不切页且配对�
   const { deps } = fakeDeps();
   const settingsUi = render(<App deps={deps} initialView="settings" onExit={() => {}} />);
   await settle();
-  assert.match(settingsUi.lastFrame() ?? "", /^  设置\n/);
-  assert.doesNotMatch(settingsUi.lastFrame() ?? "", /Tab 切页|2 手机配对|3 Relay 节点/);
+  const settingsFrame = settingsUi.lastFrame() ?? "";
+  assert.match(settingsFrame, /claude remote\s+CONTROL CENTER/);
+  assert.match(settingsFrame, /▎[^\n]*Settings/);
+  assert.match(settingsFrame, /│\s+Settings/);
+  assert.match(settingsFrame, /❯ Tailscale/);
+  assert.doesNotMatch(settingsFrame, /^  设置$|Tab 切页|2 手机配对|3 Relay 节点/m);
   await key(settingsUi, "\t");
   await key(settingsUi, "]");
   await key(settingsUi, "[");
   await key(settingsUi, "\x1b[C");
-  assert.match(settingsUi.lastFrame() ?? "", /^  设置\n/);
+  const unchanged = settingsUi.lastFrame() ?? "";
+  assert.match(unchanged, /▎[^\n]*Settings/);
+  assert.match(unchanged, /❯ Tailscale/);
 
   const pairUi = render(<App deps={deps} initialView="pair" onExit={() => {}} />);
   await settle();
