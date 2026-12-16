@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Box, useInput } from "ink";
+import { Box, useApp, useInput } from "ink";
 import type {
   ApprovalCard,
   EffortLevel,
@@ -76,6 +76,14 @@ export function App({
 }): React.JSX.Element {
   const initial = mapInitialView(initialView);
   const { columns, rows } = useTerminalSize();
+  const { exit } = useApp();
+  const finish = useCallback(
+    (result: TuiExit) => {
+      onExit(result);
+      exit();
+    },
+    [exit, onExit],
+  );
 
   const [activeTab, setActiveTab] = useState<ConsoleTab>(initial.tab);
   const [networkSection, setNetworkSection] = useState<NetworkFocusSection>(initial.networkSection);
@@ -264,7 +272,7 @@ export function App({
   // 顶层快捷键：Ctrl+C 退出；在控制台顶层（未进入具体会话工作台）时 1/2/3/4 或 Tab 切页签，q 退出
   useInput((input, key) => {
     if (key.ctrl && input === "c") {
-      onExit({ kind: "quit" });
+      finish({ kind: "quit" });
       return;
     }
 
@@ -299,7 +307,7 @@ export function App({
         return;
       }
       if (input === "q") {
-        onExit({ kind: "quit" });
+        finish({ kind: "quit" });
       }
     }
   });
@@ -328,7 +336,7 @@ export function App({
               setAttachedSession(null);
               triggerSnapshotRefresh();
             }}
-            onOpenInTerminal={(sess) => onExit({ kind: "open", session: sess })}
+            onOpenInTerminal={(sess) => finish({ kind: "open", session: sess })}
             onApprovalResolved={removeResolvedApproval}
             onRefreshSnapshot={triggerSnapshotRefresh}
           />
@@ -355,7 +363,7 @@ export function App({
                 onAttachSession={(session, turnOpts) =>
                   setAttachedSession(turnOpts ? { session, turnOpts } : { session })
                 }
-                onOpenInTerminal={(session) => onExit({ kind: "open", session })}
+                onOpenInTerminal={(session) => finish({ kind: "open", session })}
                 onRefreshSnapshot={triggerSnapshotRefresh}
               />
             ) : null}
@@ -379,7 +387,7 @@ export function App({
                 columns={columns}
                 rows={rows}
                 onRefreshSnapshot={triggerSnapshotRefresh}
-                onReloadCli={() => onExit({ kind: "reload", then: "daemon" })}
+                onReloadCli={() => finish({ kind: "reload", then: "daemon" })}
               />
             ) : null}
 

@@ -357,6 +357,11 @@ test("TUI 顶栏与守护进程页：清晰展示 Daemon 运行状态、离线�
     await waitForText(() => screen.lastFrame(), /Daemon 运行中/);
     assert.equal(ctx.getUpCalled(), 1);
     assert.equal(exited, undefined);
+
+    // 按 q 必须触发 onExit 并真正结束 Ink 实例
+    screen.stdin.write("q");
+    await delay(50);
+    assert.deepEqual(exited, { kind: "quit" });
   } finally {
     screen.unmount();
   }
