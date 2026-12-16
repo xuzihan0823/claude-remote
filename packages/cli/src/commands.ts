@@ -58,7 +58,7 @@ export const HELP = `cr — Claude Remote 控制台
   cr open <id>          在当前终端 claude --resume 接着聊
   cr uninstall          移除 launchd 服务（不删数据）
 
-在控制台首页按 3 连接手机，按 2 打开设置，按 / 打开命令菜单。
+在控制台中按 1 会话中心、2 网络与配对（Relay 明细 / 内置 Tailscale / 二维码）、3 守护进程与配置、4 审批队列。
 `;
 
 function touch(file: string): void {

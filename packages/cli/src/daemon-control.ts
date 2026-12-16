@@ -141,6 +141,9 @@ export interface DaemonSnapshot {
   unauthorized: boolean;
   version?: string;
   claudeCliVersion?: string;
+  daemonId?: string;
+  hostname?: string;
+  pid?: number;
   uptimeMs?: number;
   hosting?: "launchd" | "attached" | "external";
   sessions: SessionSummary[];
@@ -158,9 +161,11 @@ export interface DaemonSnapshot {
 
 export async function snapshot(ctx: Context, opts: { withSessions?: boolean; signal?: AbortSignal } = {}): Promise<DaemonSnapshot> {
   const launchd = process.platform === "darwin" ? ctx.launchd.status() : { loaded: false, installed: false };
+  const pid = launchd.pid ?? ctx.attached.ownedPid;
   const snap: DaemonSnapshot = {
     launchd,
     hosting: launchd.loaded ? "launchd" : ctx.attached.ownedPid !== undefined ? "attached" : "external",
+    ...(pid === undefined ? {} : { pid }),
     reachable: false,
     unauthorized: false,
     sessions: [],
@@ -171,7 +176,6 @@ export async function snapshot(ctx: Context, opts: { withSessions?: boolean; sig
   } catch {
     snap.relayConfigError = "配置无效";
   }
-  const pid = launchd.pid ?? ctx.attached.ownedPid;
   if (pid !== undefined) {
     const up = processUptime(pid);
     if (up !== undefined) snap.uptimeMs = up;
@@ -186,6 +190,8 @@ export async function snapshot(ctx: Context, opts: { withSessions?: boolean; sig
     snap.reachable = true;
     snap.version = health.version;
     snap.claudeCliVersion = health.claudeCliVersion;
+    if (health.daemonId) snap.daemonId = health.daemonId;
+    if (health.hostname) snap.hostname = health.hostname;
     const [sessions, pending, connect] = await Promise.allSettled([
       opts.withSessions === false ? Promise.resolve(undefined) : ctx.api.sessions(200, 0, opts.signal),
       ctx.api.pending(opts.signal),

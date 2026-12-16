@@ -63,6 +63,164 @@ export interface RelayFileState {
   relays: { url: string; base?: string }[];
 }
 
+export interface RelayConfigEntryDetail {
+  index: number;
+  urlKey: string;
+  secretKey: string;
+  rawUrl: string;
+  normalizedUrl?: string;
+  mobileBase?: string;
+  secretMasked: string;
+  secretLength: number;
+  secretRaw: string;
+  validationError?: string;
+}
+
+export interface RelayConfigInspection {
+  envFile: string;
+  configured: boolean;
+  enabled: boolean;
+  rawEnabled?: string;
+  deviceId?: string;
+  deviceKeyConfigured: boolean;
+  deviceKeyValid: boolean;
+  deviceKeyMasked?: string;
+  deviceKeyRaw?: string;
+  derivedDeviceId?: string;
+  deviceIdMismatch: boolean;
+  entries: RelayConfigEntryDetail[];
+  globalError?: string;
+}
+
+export function maskSecretValue(value: string): string {
+  if (value.length === 0) return "（未设置）";
+  if (value.length <= 8) return `${"•".repeat(Math.max(4, value.length))}`;
+  return `${value.slice(0, 4)}${"•".repeat(8)}${value.slice(-4)}`;
+}
+
+/** 逐槽位解析 .env 中的全部 RELAY_* 配置细节（即使个别项填写有误也不崩，供控制台完整诊断）。 */
+export function inspectRelayConfig(envFile: string): RelayConfigInspection {
+  const dotenv = readDotenv(envFile);
+  const rawEnabled = dotenv.RELAY_ENABLED;
+  const deviceId = dotenv.RELAY_DEVICE_ID?.trim() || undefined;
+  const deviceKeyRaw = dotenv.RELAY_DEVICE_KEY?.trim() || undefined;
+  const deviceKeyConfigured = Boolean(deviceKeyRaw);
+  const deviceKeyValid = isDeviceKey(deviceKeyRaw);
+  const derivedDeviceId = deviceKeyValid && deviceKeyRaw ? deriveDeviceId(deviceKeyRaw) : undefined;
+  const deviceIdMismatch = Boolean(deviceId && derivedDeviceId && deviceId !== derivedDeviceId);
+  const effectiveDeviceId = deviceId ?? derivedDeviceId;
+
+  const slotNumbers = new Set<number>();
+  for (const key of Object.keys(dotenv)) {
+    const match = /^RELAY_(?:URL|SECRET)(?:_(\d+))?$/.exec(key);
+    if (!match) continue;
+    const num = match[1] === undefined ? 1 : Number(match[1]);
+    if (Number.isSafeInteger(num) && num >= 1) slotNumbers.add(num);
+  }
+  const sortedSlots = [...slotNumbers].sort((a, b) => a - b);
+  const seenUrls = new Set<string>();
+  const entries: RelayConfigEntryDetail[] = [];
+
+  for (const index of sortedSlots) {
+    const suffix = index === 1 ? "" : `_${index}`;
+    const urlKey = `RELAY_URL${suffix}`;
+    const secretKey = `RELAY_SECRET${suffix}`;
+    const rawUrl = dotenv[urlKey]?.trim() ?? "";
+    const secretRaw = dotenv[secretKey] ?? "";
+    let normalizedUrl: string | undefined;
+    let validationError: string | undefined;
+
+    if (!rawUrl && !secretRaw) continue;
+    if (!rawUrl) {
+      validationError = `缺少 ${urlKey}`;
+    } else {
+      normalizedUrl = normalizeRelayUrl(rawUrl);
+      if (!normalizedUrl) {
+        validationError = "地址不合法（需 https://，或本地 http://127.0.0.1）";
+      } else if (seenUrls.has(normalizedUrl)) {
+        validationError = `与前面槽位的地址重复（${normalizedUrl}）`;
+      } else {
+        seenUrls.add(normalizedUrl);
+      }
+    }
+
+    if (!secretRaw) {
+      validationError = validationError ? `${validationError}；缺少 ${secretKey}` : `缺少 ${secretKey}`;
+    } else if (!isRelaySecret(secretRaw)) {
+      const msg = `密钥不合法（需 ≥${MIN_RELAY_SECRET_LENGTH} 字符，不含空格/引号/#）`;
+      validationError = validationError ? `${validationError}；${msg}` : msg;
+    }
+
+    entries.push({
+      index,
+      urlKey,
+      secretKey,
+      rawUrl,
+      ...(normalizedUrl ? { normalizedUrl } : {}),
+      ...(normalizedUrl && effectiveDeviceId ? { mobileBase: relayBase({ url: normalizedUrl, deviceId: effectiveDeviceId }) } : {}),
+      secretMasked: maskSecretValue(secretRaw),
+      secretLength: secretRaw.length,
+      secretRaw,
+      ...(validationError ? { validationError } : {}),
+    });
+  }
+
+  let globalError: string | undefined;
+  if (rawEnabled !== undefined && rawEnabled !== "" && rawEnabled !== "on" && rawEnabled !== "off") {
+    globalError = `RELAY_ENABLED 取值非法（"${rawEnabled}"，仅允许 on 或 off）`;
+  }
+  for (let expected = 1; expected <= sortedSlots.length; expected += 1) {
+    if (sortedSlots[expected - 1] !== expected) {
+      const gapMsg = `编号不连续（存在跳号，发现槽位：${sortedSlots.join(", ")}）`;
+      globalError = globalError ? `${globalError}；${gapMsg}` : gapMsg;
+      break;
+    }
+  }
+  if (deviceKeyConfigured && !deviceKeyValid) {
+    const keyMsg = "RELAY_DEVICE_KEY 格式无效";
+    globalError = globalError ? `${globalError}；${keyMsg}` : keyMsg;
+  } else if (deviceIdMismatch) {
+    const mismatchMsg = `RELAY_DEVICE_ID (${deviceId}) 与私钥派生值 (${derivedDeviceId}) 不一致`;
+    globalError = globalError ? `${globalError}；${mismatchMsg}` : mismatchMsg;
+  }
+
+  const configured = entries.length > 0;
+  const enabled = configured && (rawEnabled || "on") !== "off";
+
+  return {
+    envFile,
+    configured,
+    enabled,
+    ...(rawEnabled !== undefined ? { rawEnabled } : {}),
+    ...(deviceId ? { deviceId } : {}),
+    deviceKeyConfigured,
+    deviceKeyValid,
+    ...(deviceKeyRaw ? { deviceKeyMasked: maskSecretValue(deviceKeyRaw), deviceKeyRaw } : {}),
+    ...(derivedDeviceId ? { derivedDeviceId } : {}),
+    deviceIdMismatch,
+    entries,
+    ...(globalError ? { globalError } : {}),
+  };
+}
+
+export async function probeRelayHealth(
+  url: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; latencyMs: number; detail: string }> {
+  const started = Date.now();
+  try {
+    await probeRelay(url, fetchImpl, signal);
+    return { ok: true, latencyMs: Date.now() - started, detail: "/healthz 正常响应" };
+  } catch (error) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - started,
+      detail: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 function relayEntries(dotenv: Record<string, string>): { url: string; secret: string }[] {
   const urls = new Set<string>();
   return relayConfigIndexes(dotenv).map((index) => {

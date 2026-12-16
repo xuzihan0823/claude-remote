@@ -1,7 +1,7 @@
 // TUI 的外部依赖接口：真实实现由 main 装配，测试注入假实现。
 
 import { execFile, spawn } from "node:child_process";
-import { closeSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 
 import type { PairInfo } from "@claude-remote/daemon/pair";
@@ -9,6 +9,7 @@ import type { Api, EventStream, ServerFrame, SessionSummary, TailscaleStatus } f
 import {
   autostartEnabled,
   claudeBin,
+  makeContext,
   runContextRelay,
   snapshot,
   terminalQr,
@@ -17,17 +18,52 @@ import {
   type DaemonSnapshot as ServiceSnapshot,
 } from "../daemon-control.js";
 import { connectEvents } from "../api.js";
-import { readConfig, rotateToken, setConfig, type ConfigField, type ConfigKey, type ConfigValue } from "../config.js";
-import { loadCliEnv } from "../env.js";
+import { findField, readConfig, rotateToken, setConfig, type ConfigField, type ConfigKey, type ConfigValue } from "../config.js";
+import { loadCliEnv, type InstallMode, type TokenSource } from "../env.js";
+import { inspectRelayConfig, probeRelayHealth, type RelayConfigInspection } from "../relay.js";
 import { configureTailscaleServe, type TailscaleSetupResult } from "../tailscale.js";
 import { runningBase } from "../tailscale-embedded.js";
 
 export type ApiLike = Pick<Api, "search" | "messages" | "send" | "abort" | "decide" | "pending">
-  & Partial<Pick<Api, "steer" | "sessions">>;
+  & Partial<
+    Pick<
+      Api,
+      | "steer"
+      | "editSteer"
+      | "cancelSteer"
+      | "sendSteerNow"
+      | "sessions"
+      | "projects"
+      | "models"
+      | "effortLevels"
+      | "commands"
+      | "subagentRoles"
+      | "createSession"
+      | "sessionState"
+      | "renameSession"
+      | "forkSession"
+      | "release"
+      | "context"
+      | "compact"
+      | "usage"
+      | "checkpoints"
+      | "rewind"
+      | "btw"
+      | "workspace"
+      | "extensions"
+      | "reconnectMcp"
+      | "reloadPlugins"
+      | "stopTask"
+      | "subagents"
+      | "subagentMessages"
+    >
+  >;
 
 export type PairingDetails = Pick<PairInfo, "bases" | "token" | "embeddedTailscaleBase"> & { qr: string | undefined };
-type DaemonSnapshot = ServiceSnapshot & {
+
+export type DaemonSnapshot = ServiceSnapshot & {
   embedded?: Pick<TailscaleStatus, "state" | "enabled" | "base" | "helperMissing">;
+  adminSocketOk?: boolean;
 };
 
 export interface EmbeddedControls {
@@ -37,11 +73,22 @@ export interface EmbeddedControls {
   openBrowser: (url: string, signal: AbortSignal) => Promise<void>;
 }
 
+export interface EnvMeta {
+  mode: InstallMode;
+  envFile: string;
+  logFile: string;
+  adminSocketPath: string;
+  port: number;
+  tokenSource: TokenSource;
+  e2eePublicKey?: string;
+}
+
 export interface TuiDeps {
   baseUrl: string;
   listenHost?: string;
   ownsDaemon?: () => boolean;
   e2eeEnabled?: boolean;
+  envMeta?: EnvMeta;
   copyToClipboard?: (text: string) => Promise<void>;
   api: ApiLike | undefined;
   snapshot: (signal?: AbortSignal, withSessions?: boolean) => Promise<DaemonSnapshot>;
@@ -52,8 +99,12 @@ export interface TuiDeps {
     down: (signal?: AbortSignal) => Promise<void>;
     restart: (signal?: AbortSignal) => Promise<boolean>;
     restartConfigured?: (signal?: AbortSignal) => Promise<boolean>;
+    setAutostart?: (on: boolean, signal?: AbortSignal) => Promise<boolean>;
   };
   relay: (args: string[], out: (line: string) => void, signal: AbortSignal) => Promise<number>;
+  inspectRelays?: () => RelayConfigInspection;
+  probeRelayUrl?: (url: string, signal?: AbortSignal) => Promise<{ ok: boolean; latencyMs: number; detail: string }>;
+  refreshChannels?: (signal?: AbortSignal) => Promise<boolean>;
   pair: (signal?: AbortSignal) => Promise<PairingDetails | undefined>;
   configureTailscale: (out: (line: string) => void, signal: AbortSignal) => Promise<TailscaleSetupResult>;
   embedded?: EmbeddedControls;
@@ -129,36 +180,75 @@ export function realDeps(ctx: Context): TuiDeps {
     ...ctx,
     env: loadCliEnv({ install: { mode: ctx.env.mode, root: ctx.env.repoDir } }),
   });
+
+  const setAutostart = async (on: boolean, signal?: AbortSignal): Promise<boolean> => {
+    const field = findField("autostart");
+    if (!field) throw new Error("未找到 autostart 配置项");
+    setConfig(ctx.env.envFile, field, on ? "on" : "off");
+    const next = makeContext(loadCliEnv({ install: { mode: ctx.env.mode, root: ctx.env.repoDir } }));
+    if (on && darwin) {
+      if (ctx.attached.ownedPid !== undefined) await ctx.attached.stop(signal);
+      await next.launchd.up(signal);
+      return waitHealthy(next, undefined, signal);
+    }
+    if (darwin && (next.launchd.isLoaded() || existsSync(next.launchd.plistPath))) {
+      await next.launchd.uninstall();
+    }
+    const how = await ctx.attached.ensure(() => waitHealthy(next, undefined, signal), signal);
+    return how === "started" ? true : waitHealthy(next, undefined, signal);
+  };
+
   return {
     baseUrl: ctx.env.baseUrl,
     listenHost: ctx.env.host,
     ownsDaemon: () => ctx.attached.ownedPid !== undefined,
     e2eeEnabled: Boolean(ctx.env.e2eeDesktopPublicKey),
+    envMeta: {
+      mode: ctx.env.mode,
+      envFile: ctx.env.envFile,
+      logFile: ctx.env.logFile,
+      adminSocketPath: ctx.env.adminSocketPath,
+      port: ctx.env.port,
+      tokenSource: ctx.env.tokenSource,
+      ...(ctx.env.e2eeDesktopPublicKey ? { e2eePublicKey: ctx.env.e2eeDesktopPublicKey } : {}),
+    },
     copyToClipboard: copyTextToClipboard,
     api: ctx.api,
     snapshot: async (signal, withSessions = true) => {
-      const [snap, node] = await Promise.all([
+      const adminTimeout = AbortSignal.any([AbortSignal.timeout(1200), ...(signal ? [signal] : [])]);
+      const [snap, node, adminOk] = await Promise.all([
         snapshot(ctx, { withSessions, ...(signal === undefined ? {} : { signal }) }),
-        darwin ? ctx.admin.tailscaleStatus(AbortSignal.any([AbortSignal.timeout(1200), ...(signal ? [signal] : [])]))
-          .catch(() => undefined) : undefined,
+        darwin ? ctx.admin.tailscaleStatus(adminTimeout).catch(() => undefined) : undefined,
+        ctx.admin.pairInfo(adminTimeout).then(() => true, () => false),
       ]);
       signal?.throwIfAborted();
-      if (!node || !snap.reachable || snap.unauthorized) return snap;
-      // 首页和检测共用的快照绝不携带设备授权链接或助手错误详情。
+      if (!snap.reachable || snap.unauthorized) return snap;
+      const result: DaemonSnapshot = { ...snap, ...(adminOk ? { adminSocketOk: true } : { adminSocketOk: false }) };
+      if (!node) return result;
+      // 快照绝不携带设备授权链接或助手错误详情。
       const base = runningBase(node);
-      return { ...snap, embedded: {
-        state: node.state, enabled: node.enabled, ...(node.helperMissing ? { helperMissing: true } : {}),
-        ...(base ? { base } : {}),
-      } };
+      return {
+        ...result,
+        embedded: {
+          state: node.state,
+          enabled: node.enabled,
+          ...(node.helperMissing ? { helperMissing: true } : {}),
+          ...(base ? { base } : {}),
+        },
+      };
     },
-    ...(darwin ? { embedded: {
-      status: (signal) => ctx.admin.tailscaleStatus(signal),
-      login: (signal) => ctx.admin.tailscaleLogin(signal),
-      off: (signal) => ctx.admin.tailscaleOff(signal),
-      openBrowser: async (url, signal) => {
-        await promisify(execFile)("/usr/bin/open", [url], { signal, timeout: 5000 });
-      },
-    } } : {}),
+    ...(darwin
+      ? {
+          embedded: {
+            status: (signal) => ctx.admin.tailscaleStatus(signal),
+            login: (signal) => ctx.admin.tailscaleLogin(signal),
+            off: (signal) => ctx.admin.tailscaleOff(signal),
+            openBrowser: async (url, signal) => {
+              await promisify(execFile)("/usr/bin/open", [url], { signal, timeout: 5000 });
+            },
+          },
+        }
+      : {}),
     connect:
       token === undefined
         ? undefined
@@ -180,12 +270,15 @@ export function realDeps(ctx: Context): TuiDeps {
             await ctx.launchd.restart(signal);
             return waitHealthy(next, undefined, signal);
           },
+          setAutostart,
         }
       : {
           // 随 cr 运行：启停的是 cr 拉起的子进程
           available: true,
           up: async (signal) => {
-            if (await ctx.attached.ensure(() => waitHealthy(ctx, undefined, signal), signal) !== "started") return waitHealthy(ctx, undefined, signal);
+            if ((await ctx.attached.ensure(() => waitHealthy(ctx, undefined, signal), signal)) !== "started") {
+              return waitHealthy(ctx, undefined, signal);
+            }
             return true;
           },
           down: async (signal) => {
@@ -196,13 +289,24 @@ export function realDeps(ctx: Context): TuiDeps {
             const next = configured();
             return ctx.attached.restart(() => waitHealthy(next, undefined, signal), signal);
           },
+          setAutostart,
         },
     relay: (args, out, signal) => runContextRelay(ctx, args, out, signal),
+    inspectRelays: () => inspectRelayConfig(ctx.env.envFile),
+    probeRelayUrl: (url, signal) => probeRelayHealth(url, fetch, signal),
+    refreshChannels: async (signal) => {
+      const { ok } = await ctx.admin.refreshChannels(signal);
+      return ok;
+    },
     configureTailscale: (out, signal) => configureTailscaleServe(ctx, out, signal),
     localChannels: async (signal) => (await ctx.admin.pairInfo(signal)).bases,
     claudeVersion: async (signal) => {
-      const { stdout } = await promisify(execFile)(claudeBin(ctx.env.envFile), ["--version"], { signal, timeout: 2500,
-        encoding: "utf8", maxBuffer: 16 * 1024 });
+      const { stdout } = await promisify(execFile)(claudeBin(ctx.env.envFile), ["--version"], {
+        signal,
+        timeout: 2500,
+        encoding: "utf8",
+        maxBuffer: 16 * 1024,
+      });
       const version = stdout.trim().split("\n", 1)[0];
       if (!version) throw new Error("未返回版本");
       return version;
@@ -214,8 +318,12 @@ export function realDeps(ctx: Context): TuiDeps {
       // 候选地址太多时配对 URI 会超过二维码容量，仍可用同一组地址和令牌手动配对。
       const qr = await terminalQr(info).catch(() => undefined);
       signal?.throwIfAborted();
-      return { qr, bases: info.bases, token: info.token,
-        ...(info.embeddedTailscaleBase ? { embeddedTailscaleBase: info.embeddedTailscaleBase } : {}) };
+      return {
+        qr,
+        bases: info.bases,
+        token: info.token,
+        ...(info.embeddedTailscaleBase ? { embeddedTailscaleBase: info.embeddedTailscaleBase } : {}),
+      };
     },
     readLogTail: (n) => readTailLines(ctx.env.logFile, n),
     config: {
@@ -226,4 +334,4 @@ export function realDeps(ctx: Context): TuiDeps {
   };
 }
 
-export type { ConfigField, ConfigKey, ConfigValue, DaemonSnapshot, SessionSummary };
+export type { ConfigField, ConfigKey, ConfigValue, SessionSummary };
