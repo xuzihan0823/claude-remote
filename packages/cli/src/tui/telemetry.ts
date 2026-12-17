@@ -92,7 +92,7 @@ export function deriveDaemonHealth(opts: {
   if (!snap.reachable) {
     return {
       state: "offline",
-      badge: "✖ Daemon 未运行",
+      badge: "● Daemon 未运行或不可达",
       tone: "err",
       hostingLabel,
       pidText,
@@ -135,8 +135,8 @@ export function deriveDaemonHealth(opts: {
   const wsTone: Tone = wsConnected ? "ok" : "warn";
 
   const adminSocketText =
-    snap.adminSocketOk === true ? "管理 Socket 正常" : snap.adminSocketOk === false ? "管理 Socket 不可用" : "管理 Socket 就绪";
-  const adminSocketTone: Tone = snap.adminSocketOk === false ? "warn" : "ok";
+    snap.adminSocketOk === true ? "管理 Socket 正常" : snap.adminSocketOk === false ? "管理 Socket 不可用" : "管理 Socket 未知";
+  const adminSocketTone: Tone = snap.adminSocketOk === true ? "ok" : "warn";
 
   return {
     state: "running",
@@ -169,7 +169,7 @@ export interface RelayDetailRow {
   secretRaw: string;
   configValid: boolean;
   validationError?: string;
-  liveState: "connected" | "connecting" | "error" | "disabled" | "pending-reload" | "daemon-offline";
+  liveState: "connected" | "connecting" | "error" | "disabled" | "pending-reload" | "daemon-offline" | "unknown";
   liveLabel: string;
   liveTone: Tone;
   sinceText?: string;
@@ -237,15 +237,14 @@ export function deriveRelayDetails(opts: {
   const inspection = opts.inspection ?? fallbackInspectionFromFile(snap?.relayFile, snap?.relayConfigError);
   const daemonLive = Boolean(snap && snap.reachable && !snap.unauthorized);
   const liveRelays: RelayStatus[] = daemonLive ? (snap?.connect?.relays ?? []) : [];
+  const unavailable = !snap ? "正在探测" : snap.unauthorized ? "鉴权失败" : !snap.reachable ? "Daemon 不可达"
+    : !Array.isArray(snap.connect?.relays) ? "未获取连接状态" : undefined;
 
   const matchedBases = new Set<string>();
   const rows: RelayDetailRow[] = inspection.entries.map((entry) => {
     const url = entry.normalizedUrl || entry.rawUrl;
-    const live = liveRelays.find(
-      (candidate) =>
-        (entry.mobileBase !== undefined && candidate.base === entry.mobileBase) ||
-        (candidate.base !== undefined && entry.normalizedUrl !== undefined && relayUrlForBase(candidate.base) === entry.normalizedUrl),
-    );
+    const live = liveRelays.find(({ base }) => base && !matchedBases.has(base) &&
+      (entry.mobileBase ? base === entry.mobileBase : relayUrlForBase(base) === entry.normalizedUrl));
     if (live?.base) matchedBases.add(live.base);
 
     const sinceText = live?.since !== undefined ? relativeTime(live.since, now) : undefined;
@@ -254,22 +253,22 @@ export function deriveRelayDetails(opts: {
     let liveTone: Tone;
     let errorDetail: string | undefined;
 
-    if (entry.validationError) {
+    if (entry.validationError && !live) {
       liveState = "error";
       liveLabel = "配置校验失败";
       liveTone = "err";
       errorDetail = entry.validationError;
-    } else if (!inspection.enabled) {
-      liveState = "disabled";
-      liveLabel = live && live.state !== "disabled" ? "配置已停用（待热重载断开）" : "已停用 (RELAY_ENABLED=off)";
-      liveTone = live && live.state !== "disabled" ? "warn" : "muted";
-    } else if (!daemonLive) {
-      liveState = "daemon-offline";
-      liveLabel = "已写入配置（Daemon 未运行）";
+    } else if (unavailable) {
+      liveState = snap && !snap.reachable ? "daemon-offline" : "unknown";
+      liveLabel = unavailable;
       liveTone = "warn";
+    } else if (!inspection.enabled && (!live || live.state === "disabled")) {
+      liveState = "disabled";
+      liveLabel = "已停用";
+      liveTone = "muted";
     } else if (!live || live.state === "disabled") {
       liveState = "pending-reload";
-      liveLabel = "配置已保存，待 Daemon 热重载";
+      liveLabel = "尚未加载";
       liveTone = "warn";
     } else if (live.state === "connected") {
       liveState = "connected";
@@ -283,6 +282,14 @@ export function deriveRelayDetails(opts: {
       liveState = "error";
       errorDetail = describeRelayError(live.error);
       liveLabel = `连接失败：${errorDetail}`;
+      liveTone = "err";
+    }
+    if (live && !inspection.enabled && live.state !== "disabled") {
+      liveLabel += " · 配置已停用";
+      if (liveTone === "ok") liveTone = "warn";
+    }
+    if (entry.validationError && live) {
+      liveLabel += " · 配置异常";
       liveTone = "err";
     }
 
@@ -306,19 +313,19 @@ export function deriveRelayDetails(opts: {
     };
   });
 
-  // 进程环境变量注入但不在 .env 里的运行时 relay 也如实展示
+  // 运行中但与当前文件不匹配的连接可能来自进程环境或上一次加载的配置。
   for (const live of liveRelays) {
     if (!live.base || matchedBases.has(live.base) || live.state === "disabled") continue;
     const url = relayUrlForBase(live.base);
     const sinceText = live.since !== undefined ? relativeTime(live.since, now) : undefined;
-    const idx = rows.length + 1;
+    const idx = (rows.at(-1)?.index ?? 0) + 1;
     rows.push({
       index: idx,
-      urlKey: "进程环境 RELAY_URL",
-      secretKey: "进程环境 RELAY_SECRET",
+      urlKey: "仅运行时",
+      secretKey: "未匹配当前配置",
       url,
       mobileBase: live.base,
-      secretMasked: "（由进程环境注入）",
+      secretMasked: "不可读取",
       secretLength: 0,
       secretRaw: "",
       configValid: true,
@@ -338,30 +345,30 @@ export function deriveRelayDetails(opts: {
 
   const totalCount = rows.length;
   const connectedCount = rows.filter((r) => r.liveState === "connected").length;
-  const hasError = Boolean(inspection.globalError) || rows.some((r) => r.liveState === "error");
+  const hasError = rows.some((r) => r.liveTone === "err");
 
   let summaryText: string;
   let summaryTone: Tone;
   if (inspection.globalError) {
     summaryText = `配置异常：${inspection.globalError}`;
     summaryTone = "err";
+  } else if (unavailable) {
+    summaryText = `${totalCount} 个配置 · ${unavailable}`;
+    summaryTone = "warn";
   } else if (totalCount === 0) {
     summaryText = "未配置 Relay（按 2 进入网络页可一键添加）";
     summaryTone = "muted";
-  } else if (!inspection.enabled) {
+  } else if (rows.every((row) => row.liveState === "disabled")) {
     summaryText = `已临时停用（保留 ${totalCount} 个节点配置）`;
     summaryTone = "muted";
-  } else if (!daemonLive) {
-    summaryText = `已配置 ${totalCount} 个节点（待 Daemon 启动）`;
-    summaryTone = "warn";
   } else if (hasError) {
     summaryText = `${connectedCount}/${totalCount} 已连接 · 存在异常节点`;
     summaryTone = "err";
-  } else if (connectedCount === totalCount) {
+  } else if (connectedCount === totalCount && rows.every((row) => row.liveTone === "ok")) {
     summaryText = `${connectedCount}/${totalCount} 全部在线`;
     summaryTone = "ok";
   } else {
-    summaryText = `${connectedCount}/${totalCount} 已连接（其余连接中）`;
+    summaryText = `${connectedCount}/${totalCount} 已连接`;
     summaryTone = "warn";
   }
 
@@ -436,7 +443,7 @@ export function deriveEmbeddedTailscale(opts: {
       supported: true,
       state: "offline",
       enabled: false,
-      badge: "等待 Daemon 启动",
+      badge: opts.snap?.unauthorized ? "鉴权失败" : opts.snap ? "Daemon 不可达" : "正在探测",
       tone: "warn",
       canQuickConnect: false,
       helperMissing: false,
@@ -447,13 +454,13 @@ export function deriveEmbeddedTailscale(opts: {
   if (!node) {
     return {
       supported: true,
-      state: "disabled",
+      state: "unknown",
       enabled: false,
-      badge: "○ 未启用（可快速连接）",
-      tone: "muted",
+      badge: "状态未知",
+      tone: "warn",
       canQuickConnect: true,
       helperMissing: false,
-      guidance: "无需安装 macOS Tailscale 客户端，也不用改 127.0.0.1 监听地址，按 [t] 即可一键拉起并授权连接。",
+      guidance: "未获取内置节点状态，请检查管理 Socket 后刷新。",
     };
   }
   const activeBase = runningBase(node);

@@ -1,9 +1,11 @@
 import React, { createContext, useContext, useEffect, useId, useState } from "react";
 import { Box, Text, useStdout } from "ink";
 import { fit } from "../format.js";
+import { Card } from "./termcn/primitives.js";
 import { cleanMultiLine, cleanSingleLine, PALETTE, toneColor, type Tone } from "./tokens.js";
 
 export { cleanMultiLine, cleanSingleLine, PALETTE, toneColor, type Tone };
+export { Badge } from "./termcn/primitives.js";
 
 export const GlobalShortcutLockContext = createContext<{
   acquire: (id: string) => void;
@@ -51,22 +53,6 @@ export function useTerminalSize(): { columns: number; rows: number } {
   return size;
 }
 
-export function Badge({
-  label,
-  tone = "muted",
-  bold = true,
-}: {
-  label: string;
-  tone?: Tone;
-  bold?: boolean;
-}): React.JSX.Element {
-  return (
-    <Text color={toneColor(tone)} bold={bold}>
-      {label}
-    </Text>
-  );
-}
-
 export function Panel({
   title,
   right,
@@ -88,8 +74,7 @@ export function Panel({
 }): React.JSX.Element {
   const borderColor = tone !== undefined ? toneColor(tone) : focused ? PALETTE.borderFocused : PALETTE.borderIdle;
   return (
-    <Box
-      flexDirection="column"
+    <Card
       borderStyle={focused ? "bold" : "round"}
       borderColor={borderColor}
       paddingX={paddingX}
@@ -111,7 +96,7 @@ export function Panel({
         ) : null}
       </Box>
       {children}
-    </Box>
+    </Card>
   );
 }
 

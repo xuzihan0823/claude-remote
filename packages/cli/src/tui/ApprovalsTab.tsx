@@ -18,12 +18,14 @@ import { sessionDisplayTitle } from "./telemetry.js";
 
 export function ApprovalsTab({
   deps,
+  isActive,
   pending,
   sessions,
   onOpenSession,
   onResolved,
 }: {
   deps: TuiDeps;
+  isActive: boolean;
   pending: ApprovalCard[];
   sessions: SessionSummary[];
   onOpenSession: (sessionId: string) => void;
@@ -192,12 +194,12 @@ export function ApprovalsTab({
     if (key.return || input === "g") {
       onOpenSession(current.sessionId);
     }
-  });
+  }, { isActive });
 
   if (pending.length === 0) {
     return (
       <Box flexDirection="column" flexGrow={1}>
-        <Panel title="全局待决审批与问答队列 (0)" focused flexGrow={1}>
+        <Panel title="全局待决审批与问答队列 (0)" focused={isActive} flexGrow={1}>
           <Text color={PALETTE.ok}>✓ 当前没有任何待审批的工具调用或问题。</Text>
           <Text color={PALETTE.subtext}>
             当会话触发工具权限确认、ExitPlanMode 规划确认或 AskUserQuestion 时，这里和对应会话工作台内都会实时弹出交互卡。
@@ -206,7 +208,7 @@ export function ApprovalsTab({
             安全边界：超时、断线或 Daemon 重启一律按拒绝 (Fail-Closed) 处理，绝不自动放行。
           </Text>
         </Panel>
-        <KeyHintBar hints={[{ key: "1", label: "返回会话中心" }]} />
+        {isActive && <KeyHintBar hints={[{ key: "1", label: "返回会话中心" }]} />}
       </Box>
     );
   }
@@ -230,7 +232,7 @@ export function ApprovalsTab({
       ) : null}
 
       <Box flexDirection="row" flexGrow={1} columnGap={1}>
-        <Panel title={`待处理队列 (${pending.length})`} focused={!denyMode} width={38}>
+        <Panel title={`待处理队列 (${pending.length})`} focused={isActive && !denyMode} width={isActive ? 38 : "100%"}>
           <Box flexDirection="column">
             {pending.map((item, idx) => {
               const active = idx === selectedIdx;
@@ -254,7 +256,7 @@ export function ApprovalsTab({
           </Box>
         </Panel>
 
-        {current ? (
+        {isActive && current ? (
           <Panel
             title={`${current.kind === "question" ? "Claude 提问" : "工具权限审批"} · ${current.toolName}`}
             right={`剩余 ${remainingSec} 秒超时自动拒绝`}
@@ -346,7 +348,7 @@ export function ApprovalsTab({
         ) : null}
       </Box>
 
-      <KeyHintBar
+      {isActive && <KeyHintBar
         {...(feedback ? { status: feedback.text, statusTone: feedback.tone } : {})}
         hints={
           current?.kind === "question"
@@ -364,7 +366,7 @@ export function ApprovalsTab({
                 { key: "Enter / g", label: "进入该会话查看上下文" },
               ]
         }
-      />
+      />}
     </Box>
   );
 }

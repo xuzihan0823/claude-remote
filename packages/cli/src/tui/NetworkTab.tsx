@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { setTimeout as delay } from "node:timers/promises";
 import { Box, Text, useInput } from "ink";
 import TextInput from "./SafeTextInput.js";
 import { pairPayload } from "../daemon-control.js";
@@ -8,6 +9,7 @@ import type { TailscaleStatus } from "../api.js";
 import type { DaemonSnapshot, PairingDetails, TuiDeps } from "./deps.js";
 import {
   Badge,
+  cleanSingleLine,
   KeyHintBar,
   KeyValueRow,
   PALETTE,
@@ -40,6 +42,8 @@ export function NetworkTab({
   relays,
   initialSection = "relays",
   columns,
+  rows,
+  isActive,
   onRefreshSnapshot,
 }: {
   deps: TuiDeps;
@@ -47,18 +51,22 @@ export function NetworkTab({
   relays: RelayOverviewModel;
   initialSection?: NetworkFocusSection;
   columns: number;
+  rows: number;
+  isActive: boolean;
   onRefreshSnapshot: () => void;
 }): React.JSX.Element {
   const [section, setSection] = useState<NetworkFocusSection>(initialSection);
   const [selectedRelayIdx, setSelectedRelayIdx] = useState(0);
   const [pairActionIdx, setPairActionIdx] = useState(0);
-  const [revealToken, setRevealToken] = useState(false);
+  const [revealedToken, setRevealedToken] = useState<string | undefined>();
   const [revealRelaySecrets, setRevealRelaySecrets] = useState(false);
   const [modal, setModal] = useState<RelayModal>({ kind: "none" });
 
   const [pairing, setPairing] = useState<PairingDetails | undefined>(undefined);
+  const revealToken = !!pairing && revealedToken === pairing.token;
   const [pairError, setPairError] = useState<string | undefined>(undefined);
   const [pairLoading, setPairLoading] = useState(false);
+  const [pairRefresh, setPairRefresh] = useState(0);
 
   const [liveTs, setLiveTs] = useState<TailscaleStatus | undefined>(undefined);
   const [tsPolling, setTsPolling] = useState(false);
@@ -69,7 +77,8 @@ export function NetworkTab({
   const [logLines, setLogLines] = useState<string[]>([]);
   const [feedback, setFeedback] = useState<{ text: string; tone: Tone } | undefined>(undefined);
 
-  useLockGlobalShortcuts(modal.kind !== "none");
+  const actionRef = useRef<AbortController | undefined>(undefined);
+  useLockGlobalShortcuts(modal.kind !== "none" || tsPolling);
 
   useEffect(() => {
     if (selectedRelayIdx >= relays.rows.length) {
@@ -78,44 +87,61 @@ export function NetworkTab({
   }, [relays.rows.length, selectedRelayIdx]);
 
   const loadPairInfo = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal: AbortSignal) => {
       setPairLoading(true);
       try {
         const details = await deps.pair(signal);
-        if (!signal?.aborted) {
+        if (!signal.aborted) {
           setPairing(details);
           setPairError(details === undefined ? "当前没有可发布的配对地址" : undefined);
         }
       } catch (error) {
-        if (!signal?.aborted) {
+        if (!signal.aborted) {
           setPairing(undefined);
           setPairError(error instanceof Error ? error.message : String(error));
         }
       } finally {
-        if (!signal?.aborted) setPairLoading(false);
+        if (!signal.aborted) setPairLoading(false);
       }
     },
     [deps],
   );
 
-  // 初次进入或快照连接通道变化时刷新本机配对信息与内置 Tailscale 状态
+  const changeSection = (next: NetworkFocusSection): void => {
+    setRevealRelaySecrets(false);
+    setRevealedToken(undefined);
+    setFeedback(undefined);
+    setSection(next);
+  };
+
+  // 配对信息包含令牌，侧栏经过设备时只显示快照中的通道。
+  const snapshotBases = snap?.connect?.bases ?? [];
   useEffect(() => {
+    if (!isActive || section !== "pair") {
+      setPairing(undefined);
+      return;
+    }
     const controller = new AbortController();
     void loadPairInfo(controller.signal);
-    if (deps.embedded) {
-      deps.embedded
-        .status(controller.signal)
-        .then((st) => {
-          if (!controller.signal.aborted) setLiveTs(st);
-        })
-        .catch(() => {});
-    }
     return () => controller.abort();
-  }, [deps.embedded, loadPairInfo, snap?.reachable, snap?.connect?.bases.join(","), snap?.embedded?.base]);
+  }, [isActive, section, loadPairInfo, pairRefresh, snap?.reachable, snapshotBases.join(","), snap?.embedded?.base]);
+
+  useEffect(() => {
+    if (tsPolling) return;
+    setLiveTs(undefined);
+    // 总览快照不携带授权链接，重新打开面板时从本机管理端点读取。
+    if (section !== "tailscale" || !deps.embedded || (snap?.embedded && snap.embedded.state !== "needs-login")) return;
+    const controller = new AbortController();
+    void deps.embedded.status(controller.signal).then((st) => {
+      if (!controller.signal.aborted) setLiveTs(st);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [section, deps.embedded, snap, tsPolling]);
 
   useEffect(() => {
     return () => {
       tsAbortRef.current?.abort();
+      actionRef.current?.abort();
     };
   }, []);
 
@@ -129,9 +155,9 @@ export function NetworkTab({
     [deps.embedded, snap, liveTs],
   );
 
-  const authLink = liveTs ? deviceAuthLink(liveTs) : undefined;
+  const authLink = section === "tailscale" && liveTs ? deviceAuthLink(liveTs) : undefined;
 
-  const candidateBases = pairing?.bases ?? snap?.connect?.bases ?? [];
+  const candidateBases = pairing?.bases ?? snapshotBases;
   const channelReport = useMemo(() => {
     const embBase = pairing?.embeddedTailscaleBase ?? embeddedView.base;
     return classifyCandidateBases({
@@ -149,6 +175,7 @@ export function NetworkTab({
     const collected: string[] = [];
     setLogLines([]);
     const controller = new AbortController();
+    actionRef.current = controller;
     try {
       const code = await deps.relay(
         args,
@@ -158,8 +185,8 @@ export function NetworkTab({
         },
         controller.signal,
       );
+      if (controller.signal.aborted) return;
       onRefreshSnapshot();
-      await loadPairInfo();
       const lastLine = collected[collected.length - 1] ?? "";
       setFeedback({
         text: code === 0 ? (successPrefix ?? (lastLine || "✓ Relay 配置已更新并同步")) : (lastLine || "✗ Relay 操作未成功"),
@@ -180,8 +207,12 @@ export function NetworkTab({
     }
     setBusy(true);
     setFeedback({ text: `正在探测 ${selectedRelay.url}/healthz …`, tone: "info" });
+    const controller = new AbortController();
+    actionRef.current = controller;
+    const start = Date.now();
     try {
-      const res = await deps.probeRelayUrl(selectedRelay.url, AbortSignal.timeout(8000));
+      const res = await deps.probeRelayUrl(selectedRelay.url, AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]));
+      if (controller.signal.aborted) return;
       setProbeMap((prev) => ({ ...prev, [selectedRelay.url]: res }));
       setFeedback({
         text: res.ok
@@ -189,6 +220,12 @@ export function NetworkTab({
           : `✗ ${selectedRelay.url} 探测失败：${res.detail}`,
         tone: res.ok ? "ok" : "err",
       });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const detail = error instanceof Error ? error.message : String(error);
+      const latencyMs = Date.now() - start;
+      setProbeMap((prev) => ({ ...prev, [selectedRelay.url]: { ok: false, latencyMs, detail } }));
+      setFeedback({ text: `HTTP 探测失败：${detail}`, tone: "err" });
     } finally {
       setBusy(false);
     }
@@ -237,15 +274,9 @@ export function NetworkTab({
           setTsPolling(false);
           return;
         }
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 1000);
-          controller.signal.addEventListener("abort", () => {
-            clearTimeout(timer);
-            resolve();
-          }, { once: true });
-        });
-        if (controller.signal.aborted) return;
+        await delay(1000, undefined, { signal: controller.signal });
         st = await embedded.status(controller.signal);
+        if (controller.signal.aborted) return;
         setLiveTs(st);
       }
 
@@ -256,7 +287,6 @@ export function NetworkTab({
           tone: "ok",
         });
         onRefreshSnapshot();
-        await loadPairInfo(controller.signal);
       }
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -277,7 +307,6 @@ export function NetworkTab({
       setLiveTs(st);
       setModal({ kind: "none" });
       onRefreshSnapshot();
-      await loadPairInfo();
       setFeedback({ text: "✓ 已关闭内置 Tailscale 节点，并通知在线客户端更新通道", tone: "ok" });
     } catch (error) {
       setFeedback({ text: `关闭内置 Tailscale 失败：${error instanceof Error ? error.message : String(error)}`, tone: "err" });
@@ -295,7 +324,6 @@ export function NetworkTab({
         AbortSignal.timeout(45_000),
       );
       onRefreshSnapshot();
-      await loadPairInfo();
       setFeedback({
         text: `✓ 系统 Tailscale 通道已就绪：${result.base}${result.refreshed ? "（已通知在线设备）" : ""}`,
         tone: "ok",
@@ -309,7 +337,7 @@ export function NetworkTab({
 
   const triggerPairAction = async (action: (typeof PAIR_ACTIONS)[number]): Promise<void> => {
     if (action === "toggleToken") {
-      setRevealToken((v) => !v);
+      if (pairing) setRevealedToken(revealToken ? undefined : pairing.token);
       return;
     }
     if (action === "copyUri") {
@@ -339,10 +367,15 @@ export function NetworkTab({
       return;
     }
     if (action === "refreshPair") {
-      if (deps.refreshChannels) await deps.refreshChannels().catch(() => false);
+      const controller = new AbortController();
+      actionRef.current = controller;
+      setBusy(true);
+      const refreshed = await deps.refreshChannels?.(controller.signal).catch(() => false);
+      if (controller.signal.aborted) return;
+      setBusy(false);
       onRefreshSnapshot();
-      await loadPairInfo();
-      setFeedback({ text: "✓ 已重新枚举本机网络接口并刷新配对二维码", tone: "ok" });
+      setPairRefresh((value) => value + 1);
+      setFeedback(refreshed === false ? { text: "无法重新枚举本机网络接口", tone: "warn" } : undefined);
     }
   };
 
@@ -390,6 +423,8 @@ export function NetworkTab({
       return;
     }
 
+    if (tsPolling && input !== "o" && input !== "c") return;
+
     // 在配对面板内：左右键切换配对操作按钮，保持 ❯ 显示令牌 / ❯ 隐藏令牌 直观可控
     if (section === "pair" && (key.leftArrow || key.rightArrow)) {
       setPairActionIdx((idx) =>
@@ -401,35 +436,34 @@ export function NetworkTab({
     }
 
     // 区块切换：[ / ] 或 h / l（在非 pair 面板时左右键也能切区块）
-    if (input === "[" || (section !== "pair" && key.leftArrow) || input === "h") {
+    const previous = input === "[" || (section !== "pair" && key.leftArrow) || input === "h";
+    const next = input === "]" || (section !== "pair" && key.rightArrow) || input === "l";
+    if (previous || next) {
       const order: NetworkFocusSection[] = ["relays", "tailscale", "pair"];
       const idx = order.indexOf(section);
-      setSection(order[(idx - 1 + order.length) % order.length] ?? "relays");
-      return;
-    }
-    if (input === "]" || (section !== "pair" && key.rightArrow) || input === "l") {
-      const order: NetworkFocusSection[] = ["relays", "tailscale", "pair"];
-      const idx = order.indexOf(section);
-      setSection(order[(idx + 1) % order.length] ?? "relays");
+      changeSection(order[(idx + (previous ? -1 : 1) + order.length) % order.length] ?? "relays");
       return;
     }
 
     // 上下移动（Relay 列表）
     if (section === "relays" && (key.upArrow || input === "k")) {
+      setFeedback(undefined);
       setSelectedRelayIdx((i) => Math.max(0, i - 1));
       return;
     }
     if (section === "relays" && (key.downArrow || input === "j")) {
+      setFeedback(undefined);
       setSelectedRelayIdx((i) => Math.min(Math.max(0, relays.rows.length - 1), i + 1));
       return;
     }
 
     // 跨区块通用快捷键（在这个页面任何位置一键响应！）
     if (input === "t") {
+      changeSection("tailscale");
       void startEmbeddedTailscaleConnect();
       return;
     }
-    if (input === "T") {
+    if (section === "tailscale" && input === "T") {
       if (embeddedView.enabled || embeddedView.state === "running") {
         setModal({ kind: "confirmTailscaleOff" });
       } else {
@@ -449,37 +483,37 @@ export function NetworkTab({
       );
       return;
     }
-    if (input === "s") {
+    if (section === "tailscale" && input === "s") {
       void runSystemTailscaleServe();
       return;
     }
-    if (input === "a") {
+    if (section === "relays" && input === "a") {
       setModal({ kind: "addUrl", url: "" });
       return;
     }
-    if (input === "e" && selectedRelay) {
+    if (section === "relays" && input === "e" && selectedRelay && !selectedRelay.fromRuntimeOnly) {
       setModal({ kind: "addSecret", url: selectedRelay.url, secret: "", isUpdate: true });
       return;
     }
-    if (input === "d" && selectedRelay && !selectedRelay.fromRuntimeOnly) {
+    if (section === "relays" && input === "d" && selectedRelay && !selectedRelay.fromRuntimeOnly) {
       setModal({ kind: "confirmRemove", url: selectedRelay.url });
       return;
     }
-    if (input === "D" && relays.configured) {
+    if (section === "relays" && input === "D" && relays.configured) {
       setModal({ kind: "confirmRemoveAll" });
       return;
     }
-    if (input === "g" && relays.configured) {
+    if (section === "relays" && input === "g" && relays.configured) {
       void runRelayCommand([relays.enabled ? "off" : "on"]);
       return;
     }
-    if (input === "p" && selectedRelay) {
+    if (section === "relays" && input === "p" && selectedRelay) {
       void pingSelectedRelay();
       return;
     }
     if (input === "v") {
-      if (section === "pair") setRevealToken((v) => !v);
-      else setRevealRelaySecrets((v) => !v);
+      if (section === "pair") void triggerPairAction("toggleToken");
+      else if (section === "relays") setRevealRelaySecrets((v) => !v);
       return;
     }
     if (input === "y") {
@@ -489,15 +523,15 @@ export function NetworkTab({
           () => setFeedback({ text: `✓ 已复制 Relay 地址：${target}`, tone: "ok" }),
           () => setFeedback({ text: "复制失败", tone: "err" }),
         );
-      } else {
+      } else if (section === "pair") {
         void triggerPairAction("copyUri");
       }
       return;
     }
     if (input === "r") {
       onRefreshSnapshot();
-      void loadPairInfo();
-      setFeedback({ text: "✓ 已刷新 Relay、Tailscale 与配对状态", tone: "info" });
+      if (section === "pair") setPairRefresh((value) => value + 1);
+      setFeedback({ text: "已请求刷新连接状态", tone: "info" });
       return;
     }
     if (key.return) {
@@ -511,9 +545,34 @@ export function NetworkTab({
         else void pingSelectedRelay();
       }
     }
-  });
+  }, { isActive });
 
-  const wide = columns >= 124;
+  if (!isActive && section === "relays") {
+    const available = rows - (relays.globalError ? 6 : 5);
+    const gap = available >= 3 * relays.rows.length + 1 ? 1 : 0;
+    const limit = Math.max(1, Math.floor((available - gap) / (2 + gap)));
+    return (
+      <Panel title={`Relay 节点 (${relays.rows.length})`} flexGrow={1}>
+        <Text color={toneColor(relays.summaryTone)} wrap="truncate-end">{relays.summaryText}</Text>
+        {relays.globalError && <Text color={PALETTE.err} wrap="truncate-end">{cleanSingleLine(relays.globalError)}</Text>}
+        {relays.rows.slice(0, limit).map((row) => (
+          <Box key={row.index} flexDirection="column" marginTop={gap}>
+            <Text color={PALETTE.text} wrap="truncate-end" bold>
+              {row === selectedRelay ? "❯ " : "  "}Relay #{row.index} · {cleanSingleLine(row.url)}
+            </Text>
+            <Text color={toneColor(row.liveTone)} wrap="truncate-end">  {cleanSingleLine(row.validationError ?? row.errorDetail ?? row.liveLabel)}</Text>
+          </Box>
+        ))}
+        <Box marginTop={gap}>
+          <Text color={PALETTE.subtext}>Tailscale  </Text>
+          <Text color={toneColor(embeddedView.tone)} wrap="truncate-end">{embeddedView.badge}</Text>
+        </Box>
+      </Panel>
+    );
+  }
+
+  const perPage = Math.max(1, Math.floor((rows - 15 - logLines.length) / (columns >= 96 ? 8 : 10)));
+  const first = Math.floor(selectedRelayIdx / perPage) * perPage;
 
   return (
     <Box flexDirection="column" flexGrow={1}>
@@ -585,17 +644,20 @@ export function NetworkTab({
         </Panel>
       ) : null}
 
-      <Box flexDirection={wide ? "row" : "column"} flexGrow={1} columnGap={1}>
-        {/* 左侧主列：每一个 Relay 节点的精细配置 + 内置 Tailscale 快速连接 */}
-        <Box flexDirection="column" {...(wide ? { width: Math.floor(columns * 0.56) } : {})} flexGrow={wide ? 0 : 1}>
-          {/* 区块 1：Relay 节点配置与逐项明细 */}
+      <Box flexDirection="column" flexGrow={1}>
+        <Box paddingX={2} columnGap={3}>
+          <Text color={section === "relays" ? PALETTE.accent : PALETTE.muted}>Relay</Text>
+          <Text color={section === "tailscale" ? PALETTE.accent : PALETTE.muted}>Tailscale</Text>
+          <Text color={section === "pair" ? PALETTE.accent : PALETTE.muted}>设备配对</Text>
+        </Box>
+        {section === "relays" && (
           <Panel
-            title={`Relay 节点配置明细 (${relays.rows.length})`}
-            right={`开关:${relays.enabled ? "ON" : "OFF"} · [a]新增 [v]密钥`}
+            title={`${columns < 65 ? "Relay 节点" : "Relay 节点配置明细"} (${selectedRelay ? selectedRelayIdx + 1 : 0}/${relays.rows.length})`}
+            right={columns < 65 ? "↑↓ 选择 · p 探测" : "↑↓ 选择 · [p] HTTP 探测"}
             focused={section === "relays" && modal.kind === "none"}
           >
             {/* 全局共享 Relay 身份头 */}
-            <Box flexDirection="column" marginBottom={1}>
+            <Box flexDirection="column" marginBottom={rows >= 28 ? 1 : 0}>
               <Box columnGap={3} flexWrap="wrap">
                 <Text>
                   <Text color={PALETTE.subtext}>总开关(RELAY_ENABLED): </Text>
@@ -608,7 +670,7 @@ export function NetworkTab({
               </Box>
               <KeyValueRow
                 label="设备 ID"
-                value={relays.deviceId ? `${relays.deviceId} (RELAY_DEVICE_ID)` : "尚未生成（首次添加 Relay 时自动派生）"}
+                value={relays.deviceId ? `${relays.deviceId}${columns >= 65 ? " (RELAY_DEVICE_ID)" : ""}` : "尚未生成（首次添加 Relay 时自动派生）"}
                 labelWidth={12}
                 valueTone={relays.deviceIdMismatch ? "err" : "info"}
               />
@@ -639,8 +701,8 @@ export function NetworkTab({
               </Box>
             ) : (
               <Box flexDirection="column">
-                {relays.rows.map((row, idx) => {
-                  const active = idx === selectedRelayIdx;
+                {relays.rows.slice(first, first + perPage).map((row) => {
+                  const active = row === selectedRelay;
                   const probe = probeMap[row.url];
                   return (
                     <Box
@@ -652,9 +714,9 @@ export function NetworkTab({
                     >
                       <Box justifyContent="space-between" flexWrap="wrap">
                         <Text color={active ? PALETTE.accent : PALETTE.text} bold>
-                          {active ? "❯ " : "  "}Relay #{row.index} · {row.url}
+                          {active ? "❯ " : "  "}Relay #{row.index} · {cleanSingleLine(row.url)}
                         </Text>
-                        <Badge label={row.liveLabel} tone={row.liveTone} />
+                        <Badge label={cleanSingleLine(row.liveLabel)} tone={row.liveTone} />
                       </Box>
                       <KeyValueRow label="配置键名" value={`${row.urlKey} / ${row.secretKey}`} labelWidth={11} dimValue />
                       <KeyValueRow
@@ -675,13 +737,13 @@ export function NetworkTab({
                         labelWidth={11}
                         valueTone={row.configValid ? "muted" : "err"}
                       />
-                      {row.errorDetail ? (
-                        <Text color={PALETTE.err}>  ↳ 诊断详情：{row.errorDetail}</Text>
+                      {row.validationError ? (
+                        <Text color={PALETTE.err}>  ↳ 配置错误：{row.validationError}</Text>
                       ) : null}
                       {probe ? (
                         <Text color={probe.ok ? PALETTE.ok : PALETTE.err}>
-                          {"  ↳ /healthz 探测："}
-                          {probe.detail} ({probe.latencyMs} ms)
+                          {"  ↳ 上次 HTTP /healthz 探测："}
+                          {cleanSingleLine(probe.detail)} ({probe.latencyMs} ms)
                         </Text>
                       ) : null}
                     </Box>
@@ -700,8 +762,9 @@ export function NetworkTab({
               </Box>
             ) : null}
           </Panel>
+        )}
 
-          {/* 区块 2：内置 Tailscale 一键快速连接 & 系统直连通道 */}
+        {section === "tailscale" && (
           <Panel
             title="内置 Tailscale 快速连接 & 局域网/系统通道"
             right={tsPolling ? "正在等待授权 (Esc 停止等待)" : "[t]一键连接内置TS [s]系统Serve"}
@@ -737,16 +800,27 @@ export function NetworkTab({
               <Text color={PALETTE.info}>[s] 检测系统 Tailscale / 配置 HTTPS Serve</Text>
             </Box>
           </Panel>
-        </Box>
+        )}
 
-        {/* 右侧列：iPhone 扫码配对与当前发布的全通道清单 */}
+        {section === "pair" && (
         <Panel
           title="iPhone 配对二维码与生效通道"
           right={pairLoading ? "加载中…" : `${candidateBases.length} 条通道`}
-          focused={section === "pair" && modal.kind === "none"}
+          focused={isActive && modal.kind === "none"}
           flexGrow={1}
         >
-          {pairError ? (
+          {!isActive ? (
+            <Box flexDirection="column">
+              <Text color={PALETTE.subtext}>按 Enter 或 → 显示配对二维码</Text>
+              {channelReport.entries.length === 0 && <Text color={PALETTE.warn}>暂无手机可达通道</Text>}
+              {channelReport.entries.slice(0, Math.max(1, Math.floor((rows - 5) / 3))).map((ch) => (
+                <Box key={`${ch.kind}:${ch.url}`} flexDirection="column" marginTop={1}>
+                  <Text color={PALETTE.text} bold wrap="truncate-end">{ch.label}</Text>
+                  <Text color={toneColor(ch.tone)} wrap="truncate-end">● {cleanSingleLine(ch.status)}</Text>
+                </Box>
+              ))}
+            </Box>
+          ) : pairError ? (
             <Box flexDirection="column">
               <Text color={PALETTE.err}>{pairError}</Text>
               <Text color={PALETTE.subtext}>确认 Daemon 已启动后按 [r] 重试。</Text>
@@ -770,7 +844,7 @@ export function NetworkTab({
                   ── 已编码进配对码的通道列表 ──
                 </Text>
                 {channelReport.entries.length === 0 ? (
-                  <Text color={PALETTE.warn}>暂无手机可达通道：建议按 [t] 开启内置 Tailscale 或按 [a] 添加 Relay。</Text>
+                  <Text color={PALETTE.warn}>暂无手机可达通道，按 [t] 开启内置 Tailscale，或切到 Relay 面板按 [a] 添加节点。</Text>
                 ) : (
                   channelReport.entries.map((ch) => (
                     <Box key={`${ch.kind}:${ch.url}`} flexDirection="column">
@@ -820,22 +894,22 @@ export function NetworkTab({
             </Box>
           )}
         </Panel>
+        )}
       </Box>
 
-      <KeyHintBar
+      {isActive && <KeyHintBar
         {...(feedback ? { status: feedback.text, statusTone: feedback.tone } : {})}
         hints={[
-          { key: "[ / ]", label: "切换面板" },
-          { key: "t", label: "快速连接内置 Tailscale", tone: "ok" },
-          { key: "a", label: "新增 Relay" },
-          { key: "e", label: "改 Relay 密钥" },
-          { key: "p", label: "探测 Relay /healthz" },
-          { key: "g", label: relays.enabled ? "停用全部 Relay" : "启用全部 Relay" },
-          { key: "d", label: "删除选中 Relay" },
-          { key: "v", label: "显隐密钥/令牌" },
+          { key: "h/l", label: "切换面板" },
+          { key: "t", label: "连接 Tailscale", tone: "ok" },
+          ...(section === "relays" ? [
+            { key: "a", label: "新增" }, { key: "e", label: "改密钥" },
+            { key: "g", label: relays.enabled ? "停用全部" : "启用全部" },
+            { key: "d", label: "移除" }, { key: "v", label: "显隐密钥" },
+          ] : []),
           { key: "r", label: "刷新" },
         ]}
-      />
+      />}
     </Box>
   );
 }

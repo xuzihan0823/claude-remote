@@ -72,6 +72,7 @@ await build({
   logLevel: "warning",
   legalComments: "none",
 });
+cpSync(join(root, "packages/cli/src/tui/termcn/LICENSE"), join(out, "dist/licenses/termcn/LICENSE"));
 if (process.argv.includes("--with-tailscale")) {
   const cwd = join(root, "packages", "tailscale-helper");
   const goRoot = execFileSync("go", ["env", "GOROOT"], { cwd, encoding: "utf8" }).trim();

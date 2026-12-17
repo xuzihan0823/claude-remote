@@ -150,6 +150,31 @@ test("inspectRelayConfig + deriveRelayDetails: 完整解析每个 Relay 节点�
   assert.equal(model.rows[0]?.liveState, "connected");
   assert.equal(model.rows[1]?.liveState, "error");
   assert.match(model.rows[1]?.errorDetail ?? "", /密钥错误/);
+
+  const unavailable = makeSnap();
+  delete unavailable.connect;
+  for (const partial of [undefined, unavailable, makeSnap({ unauthorized: true })]) {
+    const result = deriveRelayDetails({ inspection, snap: partial });
+    assert.equal(result.rows[0]?.liveState, "unknown");
+    assert.doesNotMatch(result.summaryText, /热重载|已连接|未启动/);
+  }
+  const offline = deriveRelayDetails({ inspection, snap: makeSnap({ reachable: false }) });
+  assert.equal(offline.rows[0]?.liveState, "daemon-offline");
+  const pending = deriveRelayDetails({ inspection, snap: makeSnap() });
+  assert.equal(pending.rows[0]?.liveState, "pending-reload");
+  assert.doesNotMatch(pending.summaryText, /其余连接中/);
+
+  // 本地身份刚改过时，旧连接不能冒充新设备的在线状态。
+  const changed = deriveRelayDetails({
+    inspection,
+    snap: makeSnap({ connect: { bases: [], relays: [{ state: "connected", base: `${first.normalizedUrl}/d/old` }] } }),
+  });
+  assert.equal(changed.rows[0]?.liveState, "pending-reload");
+  assert.equal(changed.rows[2]?.fromRuntimeOnly, true);
+  assert.equal(changed.rows[2]?.liveState, "connected");
+  const stopping = deriveRelayDetails({ inspection: { ...inspection, enabled: false }, snap });
+  assert.equal(stopping.connectedCount, 1);
+  assert.match(stopping.rows[0]?.liveLabel ?? "", /已连接.*停用/);
 });
 
 test("inspectRelayConfig: 能精确定位跳号、短密钥与设备 ID 不匹配而不崩溃", () => {

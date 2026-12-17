@@ -29,23 +29,27 @@ export function DaemonTab({
   deps,
   snap,
   daemon,
+  initialPane = "config",
   columns,
   rows,
+  isActive,
   onRefreshSnapshot,
   onReloadCli,
 }: {
   deps: TuiDeps;
   snap: DaemonSnapshot | undefined;
   daemon: DaemonHealthView;
+  initialPane?: DaemonFocus;
   columns: number;
   rows: number;
+  isActive: boolean;
   onRefreshSnapshot: () => void;
   onReloadCli: () => void;
 }): React.JSX.Element {
-  const [focusPane, setFocusPane] = useState<DaemonFocus>("config");
-  const [configs, setConfigs] = useState<ConfigValue[]>(() => deps.config.read());
+  const [focusPane, setFocusPane] = useState<DaemonFocus>(initialPane);
+  const [configs, setConfigs] = useState<ConfigValue[]>(() => isActive || initialPane === "config" ? deps.config.read() : []);
   const [selectedConfigIdx, setSelectedConfigIdx] = useState(0);
-  const [logs, setLogs] = useState<string[]>(() => deps.readLogTail(120));
+  const [logs, setLogs] = useState<string[]>([]);
   const [logScrollFromBottom, setLogScrollFromBottom] = useState(0);
   const [modal, setModal] = useState<DaemonModal>({ kind: "none" });
   const [busy, setBusy] = useState(false);
@@ -55,18 +59,22 @@ export function DaemonTab({
 
   // 每 2 秒自动同步 daemon.log 尾部
   useEffect(() => {
+    if (!isActive && initialPane !== "logs") return;
     setLogs(deps.readLogTail(120));
     const timer = setInterval(() => {
       setLogs(deps.readLogTail(120));
     }, 2000);
     return () => clearInterval(timer);
-  }, [deps]);
+  }, [deps, isActive, initialPane]);
 
   const reloadConfigs = (): void => {
     setConfigs(deps.config.read());
   };
 
-  const logVisibleLines = Math.max(6, rows - 20);
+  const compact = !isActive || rows < 30;
+  const wide = columns >= 96 && !compact;
+  const panelLines = Math.max(1, rows - 9);
+  const logVisibleLines = isActive ? Math.max(2, rows - (compact ? 16 : 20)) : panelLines;
 
   useMouseScroll(
     (ev) => {
@@ -82,7 +90,7 @@ export function DaemonTab({
         );
       }
     },
-    modal.kind === "none",
+    isActive && modal.kind === "none",
   );
 
   const runDaemonAction = async (label: string, fn: () => Promise<boolean | void>): Promise<void> => {
@@ -281,10 +289,11 @@ export function DaemonTab({
       onRefreshSnapshot();
       setFeedback({ text: "✓ 已刷新 Daemon 状态、配置与日志", tone: "info" });
     }
-  });
+  }, { isActive });
 
   const selectedConfig = configs[selectedConfigIdx];
-  const wide = columns >= 96;
+  const configLimit = isActive ? Math.max(1, rows - (compact ? 18 : 22)) : panelLines;
+  const configStart = Math.floor(selectedConfigIdx / configLimit) * configLimit;
   const endIdx = Math.max(0, logs.length - logScrollFromBottom);
   const startIdx = Math.max(0, endIdx - logVisibleLines);
   const visibleLogs = logs.slice(startIdx, endIdx);
@@ -328,11 +337,17 @@ export function DaemonTab({
 
       {/* 顶部：Daemon 全量运行态诊断卡 */}
       <Panel
-        title="Daemon 进程与安全边界状态"
-        right="[u]启动  [R]重启  [x]停止  [a]切换开机自启  [K]轮换Token"
+        title={compact ? "Daemon 运行状态" : "Daemon 进程与安全边界状态"}
+        right={wide ? "[u]启动  [R]重启  [x]停止  [a]切换开机自启  [K]轮换Token" : daemon.endpointText}
         tone={daemon.state === "running" ? "ok" : daemon.tone}
       >
-        <Box flexDirection={wide ? "row" : "column"} columnGap={4}>
+        {compact ? (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end">{daemon.pidText} · 运行时长 {daemon.uptimeText} · {daemon.hostingLabel} · {daemon.versionText} · Claude CLI {daemon.claudeVersionText}</Text>
+            <Text wrap="truncate-end"><Badge label={daemon.adminSocketText} tone={daemon.adminSocketTone} /> · <Badge label={daemon.wsText} tone={daemon.wsTone} /></Text>
+            {daemon.alert && <Text color={PALETTE.err} wrap="truncate-end">{cleanSingleLine(daemon.alert)}</Text>}
+          </Box>
+        ) : <Box flexDirection={wide ? "row" : "column"} columnGap={4}>
           <Box flexDirection="column" flexGrow={1}>
             <Box columnGap={2}>
               <Badge label={daemon.badge} tone={daemon.tone} />
@@ -392,21 +407,22 @@ export function DaemonTab({
               />
             ) : null}
           </Box>
-        </Box>
+        </Box>}
       </Panel>
 
-      {/* 下半部双栏：左侧 .env 参数编辑，右侧实时 daemon.log */}
+      {/* 小窗口仅显示当前面板，保留诊断和快捷键。 */}
       <Box flexDirection={wide ? "row" : "column"} flexGrow={1} columnGap={1}>
-        <Panel
+        {(wide || focusPane === "config") && <Panel
           title="Daemon 配置项 (.env)"
-          right="Enter 编辑 · d 恢复默认"
-          focused={focusPane === "config" && modal.kind === "none"}
+          right={isActive ? "Enter 编辑 · d 恢复默认" : ""}
+          focused={isActive && focusPane === "config" && modal.kind === "none"}
           {...(wide ? { width: Math.floor(columns * 0.46) } : {})}
         >
           <Box flexDirection="column">
-            {configs.map((item, idx) => {
-              const active = idx === selectedConfigIdx;
-              const shown = item.value ?? `${item.field.fallback} (默认)`;
+            {configs.slice(configStart, configStart + configLimit).map((item, idx) => {
+              const active = idx + configStart === selectedConfigIdx;
+              const hideUrl = !isActive && (item.field.key === "BARK_URL" || item.field.key === "NTFY_URL");
+              const shown = hideUrl && item.value ? "已配置" : item.value ?? `${item.field.fallback} (默认)`;
               return (
                 <Text key={item.field.key} wrap="truncate-end">
                   <Text color={active ? PALETTE.accent : PALETTE.subtext} bold={active}>
@@ -421,8 +437,8 @@ export function DaemonTab({
                 </Text>
               );
             })}
-            {selectedConfig ? (
-              <Box marginTop={1} flexDirection="column">
+            {isActive && selectedConfig ? (
+              <Box marginTop={compact ? 0 : 1} flexDirection="column">
                 <Text color={PALETTE.accent}>
                   {selectedConfig.field.key} (cr config set {selectedConfig.field.alias})
                 </Text>
@@ -430,12 +446,12 @@ export function DaemonTab({
               </Box>
             ) : null}
           </Box>
-        </Panel>
+        </Panel>}
 
-        <Panel
-          title={`Daemon 实时日志 (${deps.envMeta?.logFile ?? "daemon.log"})`}
+        {(wide || focusPane === "logs") && <Panel
+          title={isActive ? `Daemon 实时日志 (${deps.envMeta?.logFile ?? "daemon.log"})` : "Daemon 实时日志"}
           right={logScrollFromBottom > 0 ? `向上回看 ${logScrollFromBottom} 行 (G 回到底部)` : "实时跟随最新输出"}
-          focused={focusPane === "logs" && modal.kind === "none"}
+          focused={isActive && focusPane === "logs" && modal.kind === "none"}
           flexGrow={1}
         >
           {visibleLogs.length === 0 ? (
@@ -457,22 +473,21 @@ export function DaemonTab({
               })}
             </Box>
           )}
-        </Panel>
+        </Panel>}
       </Box>
 
-      <KeyHintBar
+      {isActive && <KeyHintBar
         {...(feedback ? { status: feedback.text, statusTone: feedback.tone } : {})}
         hints={[
           { key: "u", label: "启动 Daemon", tone: "ok" },
           { key: "R", label: "重启 Daemon" },
           { key: "x", label: "停止 Daemon", tone: "warn" },
           { key: "a", label: `开机自启(${autostartVal})` },
-          { key: "[ / ]", label: "切配置/日志" },
-          { key: "Enter", label: "修改配置项" },
-          { key: "d", label: "恢复默认" },
+          { key: "←/→", label: "切配置/日志" },
+          ...(focusPane === "config" ? [{ key: "Enter", label: "修改配置项" }, { key: "d", label: "恢复默认" }] : [{ key: "↑↓", label: "滚动日志" }]),
           { key: "K", label: "轮换 Token" },
         ]}
-      />
+      />}
     </Box>
   );
 }

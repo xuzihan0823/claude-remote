@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import React from "react";
 import { render } from "ink-testing-library";
 
@@ -14,6 +17,7 @@ import type {
 } from "../src/api.js";
 import type { ConfigValue } from "../src/config.js";
 import { CONFIG_FIELDS } from "../src/config.js";
+import { resumeInTerminal } from "../src/daemon-control.js";
 import type { RelayConfigInspection } from "../src/relay.js";
 import { App, type TuiExit } from "../src/tui/App.js";
 import type { DaemonSnapshot, TuiDeps } from "../src/tui/deps.js";
@@ -21,7 +25,11 @@ import type { DaemonSnapshot, TuiDeps } from "../src/tui/deps.js";
 async function waitForText(getFrame: () => string | undefined, pattern: RegExp, label = String(pattern)): Promise<string> {
   for (let i = 0; i < 60; i += 1) {
     const frame = getFrame() ?? "";
-    if (pattern.test(frame)) return frame;
+    if (pattern.test(frame)) {
+      // Ink 在绘制之后的 effect 中绑定 useInput，等焦点切换完成再发下一个按键。
+      await nextTurn();
+      return frame;
+    }
     await delay(25);
   }
   assert.fail(`Timed out waiting for ${label}.\nLast frame:\n${getFrame() ?? "(empty)"}`);
@@ -209,6 +217,7 @@ function makeFixtureDeps(overrides: Partial<TuiDeps> = {}) {
         return { sessionId, runId: "22222222-2222-4222-8222-222222222222", taskId, revision: 2, status: "running", stopRequested: true };
       },
       abort: async () => ({ status: "aborted" }),
+      sessionState: async (sessionId) => ({ sessionId, status: "idle", activeRunId: null }),
       pending: async () => [],
       decide: async (id, decision) => {
         decisions.push({ id, decision });
@@ -337,6 +346,371 @@ function makeFixtureDeps(overrides: Partial<TuiDeps> = {}) {
   };
 }
 
+test("总览展示在线指标与每个 Relay，键盘导航可进入原生 Claude CLI", async () => {
+  const ctx = makeFixtureDeps();
+  ctx.snap.totalSessions = 300;
+  const exits: TuiExit[] = [];
+  const screen = render(<App deps={ctx.deps} onExit={(r) => exits.push(r)} />);
+  try {
+    const home = await waitForText(() => screen.lastFrame(), /最近会话[\s\S]*重构 cr 终端控制台/);
+    assert.match(home, /运行中仅统计最近 1 条/);
+    assert.match(home, /│ 300 +│ │ 0 +│ │ 0 +│/);
+    assert.match(home, /PID 5150/);
+    assert.match(home, /管理 Socket 正常/);
+    assert.match(home, /relay-sh\.example\.com.*已连接/);
+    assert.match(home, /relay-sg\.example\.com.*密钥错误/);
+    assert.doesNotMatch(home, /full_plain_secret|secret-bridge-token/);
+    assert.ok(home.split("\n").length <= 32, home);
+    const session = ctx.snap.sessions[0];
+    assert.ok(session);
+    ctx.emitFrame({ type: "status", sessionId: session.sessionId, status: "terminal-driving" });
+    await waitForText(() => screen.lastFrame(), /│ 300 +│ │ 1 +│ │ 0 +│[\s\S]*终端占用/);
+    ctx.emitFrame({ type: "status", sessionId: session.sessionId, status: "idle" });
+    screen.stdin.write("?");
+    await waitForText(() => screen.lastFrame(), /快捷键帮助/);
+    screen.stdin.write("/");
+    await waitForText(() => screen.lastFrame(), /打开会话/);
+    screen.stdin.write("\x1b[B");
+    await waitForText(() => screen.lastFrame(), /❯ 打开会话/);
+    screen.stdin.write("\r");
+    await waitForText(() => screen.lastFrame(), /会话列表/);
+    screen.stdin.write("\r");
+    await delay(60);
+    assert.deepEqual(exits, [{ kind: "open", session }]);
+    assert.equal(ctx.sentCalls.length, 0);
+  } finally {
+    screen.unmount();
+  }
+});
+
+test("侧栏连续切换立即显示栏目，浏览时不触发审批、配对或其他栏目操作", async () => {
+  const ctx = makeFixtureDeps();
+  ctx.snap.pending = [{ sessionId: "another", interactionId: "review", kind: "approval",
+    toolName: "Read", prompt: "是否读取？", input: {}, expiresAt: Date.now() + 60_000 }];
+  const pair = ctx.deps.pair;
+  let pairReads = 0;
+  ctx.deps.pair = (signal) => { pairReads++; return pair(signal); };
+  const exits: TuiExit[] = [];
+  const screen = render(<App deps={ctx.deps} onExit={(r) => exits.push(r)} />);
+  try {
+    await waitForText(screen.lastFrame, /PID 5150/);
+    for (const [key, selected, content, action] of [
+      ["\x1b[B", /▌ ◱ 会话/, /会话列表/, "o"], ["j", /▌ ◇ 审批/, /待处理队列/, "y"],
+      ["j", /▌ ⌘ 连接/, /❯ Relay #1/, "v"], ["\x1b[B", /▌ ▯ 设备/, /配对二维码/, "v"],
+      ["j", /▌ ▤ 日志/, /实时日志/], ["j", /▌ ⚙ 设置/, /Daemon 配置项/, "u"],
+      ["j", /▌ ◫ 总览/, /最近会话/], ["\x1b[A", /▌ ⚙ 设置/, /Daemon 配置项/],
+      ["\x1b[H", /▌ ◫ 总览/, /最近会话/], ["\x1b[F", /▌ ⚙ 设置/, /Daemon 配置项/],
+      ["k", /▌ ▤ 日志/, /实时日志/], ["k", /▌ ▯ 设备/, /配对二维码/],
+    ] as const) {
+      screen.stdin.write(key);
+      const frame = await waitForText(screen.lastFrame, selected);
+      assert.match(frame, content);
+      assert.doesNotMatch(frame, /MOCK-QR|secret-bridge-token|full_plain_secret/);
+      if (action) {
+        screen.stdin.write(action);
+        await nextTurn();
+      }
+    }
+    assert.equal(pairReads, 0);
+    assert.equal(ctx.getUpCalled(), 0);
+    assert.deepEqual(ctx.decisions, []);
+    assert.deepEqual(exits, []);
+    screen.stdin.write("\x1b[C");
+    await waitForText(screen.lastFrame, /MOCK-QR/);
+    assert.equal(pairReads, 1);
+    screen.stdin.write("\x1b");
+    const devices = await waitForText(screen.lastFrame, /▌ ▯ 设备/);
+    assert.doesNotMatch(devices, /MOCK-QR/);
+    screen.stdin.write("k");
+    await waitForText(screen.lastFrame, /▌ ⌘ 连接/);
+    screen.stdin.write("?");
+    await waitForText(screen.lastFrame, /快捷键帮助/);
+    screen.stdin.write("\x1b");
+    await waitForText(screen.lastFrame, /❯ Relay #1/);
+    screen.stdin.write("\r");
+    await waitForText(screen.lastFrame, /Esc 侧栏/);
+    screen.stdin.write("j");
+    await waitForText(screen.lastFrame, /❯ Relay #2/);
+  } finally { screen.unmount(); }
+});
+
+test("侧栏回车只移交焦点，下一次回车才续接会话", async () => {
+  const ctx = makeFixtureDeps();
+  const exits: TuiExit[] = [];
+  const screen = render(<App deps={ctx.deps} onExit={(r) => exits.push(r)} />);
+  try {
+    await waitForText(screen.lastFrame, /PID 5150/);
+    screen.stdin.write("j");
+    await waitForText(screen.lastFrame, /会话列表/);
+    screen.stdin.write("\r");
+    await waitForText(screen.lastFrame, /Esc 侧栏/);
+    assert.deepEqual(exits, []);
+    screen.stdin.write("\r");
+    await nextTurn();
+    assert.deepEqual(exits, [{ kind: "open", session: ctx.snap.sessions[0] }]);
+  } finally { screen.unmount(); }
+});
+
+test("命令搜索独占按键，无结果时回车不执行，Esc 恢复原来的菜单焦点", async () => {
+  const ctx = makeFixtureDeps();
+  const exits: TuiExit[] = [];
+  let snapshots = 0;
+  ctx.deps.snapshot = async () => { snapshots++; return ctx.snap; };
+  const screen = render(<App deps={ctx.deps} onExit={(r) => exits.push(r)} />);
+  try {
+    await waitForText(screen.lastFrame, /PID 5150/);
+    screen.stdin.write("j");
+    await waitForText(screen.lastFrame, /▌ ◱ 会话/);
+    screen.stdin.write("/");
+    await waitForText(screen.lastFrame, /❯ 刷新总览/);
+    for (const key of ["q", "1", "r", "?", "j", "k", "\t", "\r"]) {
+      screen.stdin.write(key);
+      await nextTurn();
+    }
+    const empty = await waitForText(screen.lastFrame, /q1r\?jk█/);
+    assert.match(empty, /没有匹配的命令/);
+    assert.deepEqual(exits, []);
+    assert.equal(snapshots, 1);
+    screen.stdin.write("\x1b");
+    const restored = await waitForText(screen.lastFrame, /会话列表/);
+    assert.match(restored, /▌ ◱ 会话/);
+    screen.stdin.write("\r");
+    await waitForText(screen.lastFrame, /Esc 侧栏/);
+    screen.stdin.write("2");
+    await waitForText(screen.lastFrame, /❯ Relay #1/);
+  } finally { screen.unmount(); }
+});
+
+test("命令支持带空格的描述搜索、整字退格和中文筛选，重新打开时清空查询", async () => {
+  const ctx = makeFixtureDeps();
+  const screen = render(<App deps={ctx.deps} onExit={() => {}} />);
+  try {
+    await waitForText(screen.lastFrame, /PID 5150/);
+    screen.stdin.write("/");
+    await waitForText(screen.lastFrame, /输入命令名称/);
+    for (const key of ["claude", " ", "cli", "e\u0301"]) {
+      screen.stdin.write(key);
+      await nextTurn();
+    }
+    await waitForText(screen.lastFrame, /没有匹配的命令/);
+    screen.stdin.write("\x7f");
+    await waitForText(screen.lastFrame, /claude cli█[\s\S]*❯ 打开会话/);
+    screen.stdin.write("\x1b");
+    await waitForText(screen.lastFrame, /最近会话/);
+    screen.stdin.write("/");
+    await waitForText(screen.lastFrame, /输入命令名称/);
+    screen.stdin.write("连接");
+    const match = await waitForText(screen.lastFrame, /❯ 打开连接/);
+    assert.doesNotMatch(match, /打开会话|刷新总览/);
+    screen.stdin.write("\r");
+    await waitForText(screen.lastFrame, /❯ Relay #1/);
+    assert.deepEqual(ctx.decisions, []);
+  } finally { screen.unmount(); }
+});
+
+test("快照与实时审批按请求 ID 合并，不丢失其他会话的待审批，也不恢复已处理的请求", async () => {
+  const ctx = makeFixtureDeps();
+  const card: ApprovalCard = { sessionId: "another", interactionId: "keep", kind: "approval",
+    toolName: "Read", prompt: "是否读取？", input: {}, expiresAt: Date.now() + 60_000 };
+  ctx.snap.pending = [card, { ...card, interactionId: "resolved" }];
+  let resolve: (snapshot: DaemonSnapshot) => void = () => assert.fail("快照尚未请求");
+  const promise = new Promise<DaemonSnapshot>((done) => { resolve = done; });
+  ctx.deps.snapshot = () => promise;
+  const screen = render(<App deps={ctx.deps} onExit={() => {}} />);
+  try {
+    await waitForText(screen.lastFrame, /最近会话/);
+    ctx.emitFrame({ type: "approval.resolved", interactionId: "resolved", status: "denied" });
+    ctx.emitFrame({ type: "approval", interaction: { ...card, interactionId: "new" } });
+    resolve(ctx.snap);
+    const home = await waitForText(screen.lastFrame, /PID 5150/);
+    assert.match(home, /│ 1 +│ │ 0 +│ │ 2 +│/);
+    assert.match(home, /◇ 审批\(2\) +4/);
+    assert.deepEqual(ctx.decisions, []);
+  } finally { screen.unmount(); }
+});
+
+test("原生续接复查占用、待审批与请求失败，离开页面取消尚未完成的交接", async () => {
+  const ctx = makeFixtureDeps();
+  const api = ctx.deps.api;
+  const session = ctx.snap.sessions[0];
+  assert.ok(api && session);
+  const exits: TuiExit[] = [];
+  const screen = render(<App deps={ctx.deps} initialView="sessions" onExit={(r) => exits.push(r)} />);
+  try {
+    await waitForText(() => screen.lastFrame(), /重构 cr 终端控制台/);
+    api.sessionState = async (sessionId) => ({ sessionId, status: "daemon-driving", activeRunId: "run" });
+    screen.stdin.write("o");
+    await waitForText(() => screen.lastFrame(), /会话正在运行或已被占用/);
+    api.sessionState = async (sessionId) => ({ sessionId, status: "idle", activeRunId: null });
+    api.pending = async () => [{ sessionId: session.sessionId, interactionId: "test", kind: "approval",
+      toolName: "Read", prompt: "是否读取？", input: {}, expiresAt: Date.now() + 1000 }];
+    screen.stdin.write("\r");
+    await waitForText(() => screen.lastFrame(), /会话有待审批请求/);
+    api.pending = async () => { throw new Error("offline"); };
+    screen.stdin.write("\r");
+    await waitForText(() => screen.lastFrame(), /已取消续接/);
+    let release: () => void = () => assert.fail("未发起审批检查");
+    api.pending = () => new Promise((resolve) => { release = () => resolve([]); });
+    screen.stdin.write("\r");
+    await waitForText(() => screen.lastFrame(), /正在确认会话是否空闲/);
+    ctx.emitFrame({ type: "status", sessionId: session.sessionId, status: "terminal-driving" });
+    await waitForText(() => screen.lastFrame(), /会话状态已变化/);
+    release();
+    ctx.emitFrame({ type: "status", sessionId: session.sessionId, status: "idle" });
+    screen.stdin.write("\r");
+    await waitForText(() => screen.lastFrame(), /正在确认会话是否空闲/);
+    screen.stdin.write("\x1b");
+    await waitForText(() => screen.lastFrame(), /最近会话/);
+    release();
+    await delay(50);
+    assert.deepEqual(exits, []);
+    assert.deepEqual(ctx.decisions, []);
+  } finally {
+    screen.unmount();
+  }
+});
+
+test("原生 Claude 进程接收原目录与精确的 --resume 参数，目录丢失时不回退", { skip: process.platform === "win32" }, async () => {
+  const cwd = realpathSync(mkdtempSync(join(tmpdir(), "cr resume-")));
+  const originalBin = process.env.CLAUDE_BIN;
+  const sessionId = "11111111-1111-4111-8111-111111111111";
+  const env = join(cwd, ".env");
+  try {
+    const bin = join(cwd, "fake claude");
+    writeFileSync(bin, ["#!/usr/bin/env node",
+      `const cwdMatches = process.cwd() === ${JSON.stringify(cwd)};`,
+      `const argsMatch = JSON.stringify(process.argv.slice(2)) === '${JSON.stringify(["--resume", sessionId])}';`,
+      "process.exit(cwdMatches && argsMatch ? 7 : 1);",
+    ].join("\n"), { mode: 0o700 });
+    process.env.CLAUDE_BIN = bin;
+    assert.equal(await resumeInTerminal({ cwd, sessionId }, env), 7);
+    for (const invalid of ["", ".", join(cwd, "missing"), bin]) {
+      await assert.rejects(resumeInTerminal({ cwd: invalid, sessionId }, env), /原目录不可用/);
+    }
+  } finally {
+    if (originalBin === undefined) delete process.env.CLAUDE_BIN;
+    else process.env.CLAUDE_BIN = originalBin;
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("紧凑窗口保留状态、导航与逐条 Relay 诊断，HTTP 探测不覆盖连接状态", async () => {
+  const ctx = makeFixtureDeps({ probeRelayUrl: async () => { throw new Error("探测超时"); } });
+  ctx.snap.embedded = { state: "disabled", enabled: false };
+  const screen = render(<App deps={ctx.deps} onExit={() => {}} />);
+  try {
+    await waitForText(screen.lastFrame, /PID 5150/);
+    for (const [columns, rows] of [[48, 24], [52, 24], [96, 30], [80, 24]] as const) {
+      Object.defineProperties(screen.stdout, {
+        columns: { value: columns, configurable: true }, rows: { value: rows, configurable: true },
+      });
+      screen.stdout.emit("resize");
+      const home = await waitForText(screen.lastFrame, new RegExp(`\\n  ─{${columns - 4}}\\n`));
+      assert.match(home, /总览[\s\S]*PID 5150[\s\S]*最近会话[\s\S]*↑↓ 切换/);
+      assert.match(home, /q 退出 +\? 帮助/);
+      assert.match(home, /relay-sg\.example\.com.*密钥错误/);
+      assert.ok(home.split("\n").length < rows, home);
+      screen.stdin.write("?");
+      const help = await waitForText(screen.lastFrame, /快捷键帮助/);
+      assert.match(help, /SDK 工作台/);
+      assert.doesNotMatch(help, /…/);
+      assert.ok(help.split("\n").length < rows, help);
+      screen.stdin.write("/");
+      const palette = await waitForText(screen.lastFrame, /打开设置/);
+      assert.ok(palette.split("\n").length < rows, palette);
+      screen.stdin.write("文".repeat(100) + "末尾");
+      const query = await waitForText(screen.lastFrame, /末尾█/);
+      assert.match(query, /没有匹配的命令/);
+      assert.ok(query.split("\n").length < rows, query);
+      screen.stdin.write("\x1b");
+      await waitForText(screen.lastFrame, /最近会话/);
+      for (const marker of [/会话列表/, /全局待决审批与问答队列/, /❯ Relay #1/, /配对二维码/, /实时日志/, /Daemon 配置项/]) {
+        screen.stdin.write("\x1b[B");
+        const panel = await waitForText(screen.lastFrame, marker);
+        assert.match(panel, /↑↓ 切换 +Enter\/→ 操作.*q 退出 +\? 帮助/);
+        assert.ok(panel.split("\n").length < rows, panel);
+        assert.doesNotMatch(panel, /按 v 查看|MOCK-QR|secret-bridge-token|full_plain_secret/);
+      }
+      screen.stdin.write("\x1b");
+      await waitForText(screen.lastFrame, /最近会话/);
+    }
+    screen.stdin.write("2");
+    await waitForText(screen.lastFrame, /❯ Relay #1/);
+    screen.stdin.write("p");
+    const first = await waitForText(screen.lastFrame, /上次 HTTP .*探测超时/);
+    assert.match(first, /Relay #1.*已连接/);
+    assert.ok(first.split("\n").length <= 24, first);
+    screen.stdin.write("\x1b[B");
+    const second = await waitForText(screen.lastFrame, /❯ Relay #2/);
+    assert.match(second, /密钥错误/);
+    assert.doesNotMatch(second, /Relay #1|探测超时/);
+    assert.ok(second.split("\n").length <= 24, second);
+    screen.stdin.write("6");
+    const logs = await waitForText(screen.lastFrame, /实时日志/);
+    assert.doesNotMatch(logs, /Daemon 配置项/);
+    assert.ok(logs.split("\n").length <= 24, logs);
+    screen.stdin.write("3");
+    const settings = await waitForText(screen.lastFrame, /Daemon 配置项/);
+    assert.doesNotMatch(settings, /实时日志/);
+    assert.ok(settings.split("\n").length <= 24, settings);
+  } finally { screen.unmount(); }
+});
+
+test("连接面板之间切换会隐藏密钥，授权链接仅在 Tailscale 可见，配对请求随页面取消", async () => {
+  const ctx = makeFixtureDeps();
+  assert.ok(ctx.deps.embedded);
+  ctx.snap.embedded = { state: "needs-login", enabled: true };
+  ctx.deps.embedded.status = async () => ({ state: "needs-login", enabled: true, authURL: "https://login.tailscale.com/a/fixture123" });
+  const signals: AbortSignal[] = [];
+  const pair = ctx.deps.pair;
+  ctx.deps.pair = async (signal) => {
+    assert.ok(signal);
+    signals.push(signal);
+    return pair(signal);
+  };
+  const screen = render(<App deps={ctx.deps} initialView="network" onExit={() => {}} />);
+  try {
+    await waitForText(screen.lastFrame, /已连接/);
+    screen.stdin.write("v");
+    await waitForText(screen.lastFrame, /sec1_full_plain_secret/);
+    screen.stdin.write("]");
+    const tailscale = await waitForText(screen.lastFrame, /login\.tailscale\.com\/a\/fixture123/);
+    assert.doesNotMatch(tailscale, /sec1_full_plain_secret/);
+    assert.equal(signals.length, 0);
+    screen.stdin.write("]");
+    const pairing = await waitForText(screen.lastFrame, /MOCK-QR/);
+    assert.doesNotMatch(pairing, /login\.tailscale|secret-bridge-token/);
+    screen.stdin.write("v");
+    await waitForText(screen.lastFrame, /secret-bridge-token/);
+    screen.stdin.write("r");
+    await waitForText(screen.lastFrame, /已请求刷新连接状态/);
+    screen.stdin.write("]");
+    const relays = await waitForText(screen.lastFrame, /Relay 节点配置明细/);
+    assert.doesNotMatch(relays, /sec1_full_plain_secret|secret-bridge-token|login\.tailscale/);
+    assert.equal(signals.length, 2);
+    assert.ok(signals.every((signal) => signal.aborted));
+  } finally { screen.unmount(); }
+});
+
+test("未知审批与会话加载失败不会显示零条记录", async () => {
+  const ctx = makeFixtureDeps();
+  ctx.snap.pendingUnavailable = true;
+  ctx.snap.sessions = [];
+  delete ctx.snap.totalSessions;
+  ctx.snap.error = "无法加载会话";
+  const screen = render(<App deps={ctx.deps} onExit={() => {}} />);
+  try {
+    const frame = await waitForText(() => screen.lastFrame(), /无法加载会话/);
+    assert.match(frame, /│ — +│ │ — +│ │ — +│/);
+    screen.stdin.write("4");
+    await waitForText(() => screen.lastFrame(), /暂时无法获取审批队列/);
+    screen.stdin.write("1");
+    await waitForText(() => screen.lastFrame(), /会话列表暂不可用/);
+  } finally {
+    screen.unmount();
+  }
+});
+
 test("TUI 顶栏与守护进程页：清晰展示 Daemon 运行状态、离线告警与一键启动", async () => {
   const ctx = makeFixtureDeps();
   ctx.snap.reachable = false;
@@ -410,14 +784,14 @@ test("TUI 网络与配对页：逐节点展示 Relay 明细配置、安全显隐
 
 test("TUI SDK 会话工作台：快速续接后支持切模型、切思考档位、轮换权限、Skills 补全、审批建议与分支", async () => {
   const ctx = makeFixtureDeps();
-  const screen = render(<App deps={ctx.deps} onExit={() => {}} />);
+  const screen = render(<App deps={ctx.deps} initialView="sessions" onExit={() => {}} />);
   try {
-    // 首页直接可见会话与右侧最近消息预览
+    // 会话页直接可见会话与右侧最近消息预览
     await waitForText(() => screen.lastFrame(), /重构 cr 终端控制台/);
     await waitForText(() => screen.lastFrame(), /你好！已准备好/);
 
-    // 按 Enter 立即接入 SDK 会话工作台
-    screen.stdin.write("\r");
+    // 按 w 接入 SDK 会话工作台
+    screen.stdin.write("w");
     await waitForText(() => screen.lastFrame(), /对话记录/);
     await waitForText(() => screen.lastFrame(), /21%/); // 上下文百分比
 
@@ -425,29 +799,29 @@ test("TUI SDK 会话工作台：快速续接后支持切模型、切思考档位
     screen.stdin.write("/rev");
     await waitForText(() => screen.lastFrame(), /\/review.*代码审查 Skill/);
     screen.stdin.write("\x1b"); // Esc 清空草稿
-    await delay(30);
+    await waitForText(screen.lastFrame, /发送 ▸ 输入消息/);
 
     // 使用 /model opus 切换模型
     screen.stdin.write("/model opus");
-    await delay(25);
+    await waitForText(screen.lastFrame, /发送 ▸ \/model opus/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /下一轮主模型已设为：opus/);
 
     // 使用 /effort high 切换思考强度
     screen.stdin.write("/effort high");
-    await delay(25);
+    await waitForText(screen.lastFrame, /发送 ▸ \/effort high/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /下一轮思考档位已设为：high/);
 
     // 使用 /perm acceptEdits 切换权限模式
     screen.stdin.write("/perm acceptEdits");
-    await delay(25);
+    await waitForText(screen.lastFrame, /发送 ▸ \/perm acceptEdits/);
     screen.stdin.write("\r");
-    await waitForText(() => screen.lastFrame(), /acceptEdits/);
+    await waitForText(screen.lastFrame, /权限.*acceptEdits/);
 
     // 发送真实消息，断言全部 SDK 覆盖参数准确传给 api.send
     screen.stdin.write("请执行架构检查");
-    await delay(25);
+    await waitForText(screen.lastFrame, /发送 ▸ 请执行架构检查/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /已发送/);
 
@@ -487,10 +861,10 @@ test("TUI SDK 会话工作台：快速续接后支持切模型、切思考档位
 
 test("TUI SDK 高级能力：子代理角色覆盖、后台任务停止、运行中 Steer 插队、/compact、/rewind 与 /btw", async () => {
   const ctx = makeFixtureDeps();
-  const screen = render(<App deps={ctx.deps} onExit={() => {}} />);
+  const screen = render(<App deps={ctx.deps} initialView="sessions" onExit={() => {}} />);
   try {
     await waitForText(() => screen.lastFrame(), /重构 cr 终端控制台/);
-    screen.stdin.write("\r");
+    screen.stdin.write("w");
     await waitForText(() => screen.lastFrame(), /对话记录/);
 
     // 1. 打开 /subagents 抽屉覆盖 code-reviewer 角色模型，并切到子标签页停止运行中后台任务
@@ -506,7 +880,7 @@ test("TUI SDK 高级能力：子代理角色覆盖、后台任务停止、运行
     });
 
     screen.stdin.write("/subagents");
-    await delay(25);
+    await waitForText(screen.lastFrame, /发送 ▸ \/subagents/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /code-reviewer/);
     screen.stdin.write("\r"); // 覆盖角色模型为列表中第一项 opus
@@ -518,17 +892,17 @@ test("TUI SDK 高级能力：子代理角色覆盖、后台任务停止、运行
     await waitForText(() => screen.lastFrame(), /已请求停止后台任务 task-bg-1/);
     assert.deepEqual(ctx.stoppedTasks, [{ sessionId: "11111111-1111-4111-8111-111111111111", taskId: "task-bg-1" }]);
     screen.stdin.write("\x1b"); // 关闭抽屉
-    await delay(30);
+    await waitForText(screen.lastFrame, /^(?![\s\S]*子代理模型覆盖与后台任务中心)[\s\S]*发送 ▸ 输入消息/);
 
     // 2. /rewind 检查点 dryRun 预览与确认执行
     screen.stdin.write("/rewind");
-    await delay(25);
+    await waitForText(screen.lastFrame, /发送 ▸ \/rewind/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /修改配置文件前/);
     screen.stdin.write("\r"); // dryRun 预览
     await waitForText(() => screen.lastFrame(), /可回退：预计变更 1 个文件/);
     screen.stdin.write("y"); // 确认执行回退
-    await waitForText(() => screen.lastFrame(), /已回退文件至检查点/);
+    await waitForText(screen.lastFrame, /^(?![\s\S]*SDK 文件检查点与安全回退)[\s\S]*已回退文件至检查点/);
     assert.deepEqual(ctx.rewindCalls, [
       {
         sessionId: "11111111-1111-4111-8111-111111111111",
@@ -544,7 +918,7 @@ test("TUI SDK 高级能力：子代理角色覆盖、后台任务停止、运行
 
     // 3. /compact 带重点说明直接触发压缩
     screen.stdin.write("/compact 保留接口契约");
-    await delay(25);
+    await waitForText(screen.lastFrame, /保留接口契约/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /已启动带重点说明的上下文压缩/);
     assert.deepEqual(ctx.compactCalls, [
@@ -553,11 +927,11 @@ test("TUI SDK 高级能力：子代理角色覆盖、后台任务停止、运行
 
     // 4. /btw 旁白只读问答
     screen.stdin.write("/btw 总结当前上下文");
-    await delay(25);
+    await waitForText(screen.lastFrame, /总结当前上下文/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /这是一个只读旁白回答/);
     screen.stdin.write("\x1b");
-    await delay(30);
+    await waitForText(screen.lastFrame, /^(?![\s\S]*旁白只读问答)[\s\S]*发送 ▸ 输入消息/);
 
     // 5. 运行中 Steer 队列与 Ctrl+S 立即插队发送
     ctx.emitFrame({
@@ -569,7 +943,7 @@ test("TUI SDK 高级能力：子代理角色覆盖、后台任务停止、运行
     await waitForText(() => screen.lastFrame(), /Steer补充/);
 
     screen.stdin.write("补充检查边界条件");
-    await delay(25);
+    await waitForText(screen.lastFrame, /补充检查边界条件/);
     screen.stdin.write("\r");
     await waitForText(() => screen.lastFrame(), /排队中的补充指令/);
     assert.equal(ctx.steerCalls.length, 1);

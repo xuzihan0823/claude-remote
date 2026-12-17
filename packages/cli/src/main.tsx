@@ -30,10 +30,11 @@ import { createMouseScrollStdin } from "./tui/mouse-scroll.js";
 const ENTER_ALT = "\x1b[?1049h\x1b[H\x1b[?1007l\x1b[?1000h\x1b[?1006h";
 const LEAVE_ALT = "\x1b[?1006l\x1b[?1000l\x1b[?1007h\x1b[?1049l";
 
-/** 全屏 TUI 循环：Ctrl+O 接管会话时退出 TUI 跑 claude，claude 结束后回到 TUI。 */
+/** 原生续接前释放终端，Claude CLI 结束后重新进入会话列表。 */
 async function runTui(initial: Context): Promise<void> {
   let ctx = initial;
   let view: View = "home";
+  let notice = "";
   let prepare = true;
   for (;;) {
     if (prepare) {
@@ -49,7 +50,7 @@ async function runTui(initial: Context): Promise<void> {
     const filtered = createMouseScrollStdin(process.stdin);
     process.stdout.write(ENTER_ALT);
     const instance = render(
-      <App deps={realDeps(ctx)} initialView={view} onScroll={filtered.onScroll} onExit={(r) => (result = r)} />,
+      <App deps={realDeps(ctx)} initialView={view} initialNotice={notice} onScroll={filtered.onScroll} onExit={(r) => (result = r)} />,
       { stdin: filtered.stdin, exitOnCtrlC: false },
     );
     try {
@@ -60,6 +61,7 @@ async function runTui(initial: Context): Promise<void> {
       process.stdout.write(LEAVE_ALT);
     }
     if (result.kind === "quit") return;
+    notice = "";
     if (result.kind === "reload") {
       // 设置页改了地址/端口/token：daemon 已重启，换用新的连接参数再进 TUI
       ctx = makeContext(loadCliEnv());
@@ -67,10 +69,16 @@ async function runTui(initial: Context): Promise<void> {
       prepare = true;
       continue;
     }
-    view = "chat";
+    view = "sessions";
     const { session } = result;
     console.log(`接管会话 ${session.sessionId}（${session.cwd || "未知目录"}），退出 claude 后回到 cr\n`);
-    await resumeInTerminal(session, ctx.env.envFile);
+    try {
+      const code = await resumeInTerminal(session, ctx.env.envFile);
+      if (code === 127) notice = "无法启动 Claude CLI，请检查 CLAUDE_BIN 或 PATH";
+      else if (code !== 0) notice = `Claude CLI 已退出（退出码 ${code}）`;
+    } catch (error) {
+      notice = describeError(error);
+    }
   }
 }
 

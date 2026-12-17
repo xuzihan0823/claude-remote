@@ -70,6 +70,7 @@ export function SessionsTab({
   daemonOnline,
   columns,
   rows,
+  isActive,
   onAttachSession,
   onOpenInTerminal,
   onRefreshSnapshot,
@@ -81,6 +82,7 @@ export function SessionsTab({
   daemonOnline: boolean;
   columns: number;
   rows: number;
+  isActive: boolean;
   onAttachSession: (
     session: SessionSummary,
     initialTurnOpts?: { model?: string; effort?: EffortLevel; permissionMode?: PermissionMode },
@@ -141,7 +143,7 @@ export function SessionsTab({
   // 右侧实时消息预览（带防抖与 AbortController 取消）
   useEffect(() => {
     const api = deps.api;
-    if (!daemonOnline || !api || !selected) {
+    if (!isActive || !daemonOnline || !api || !selected) {
       setPreviewMessages([]);
       setPreviewLoading(false);
       return;
@@ -168,9 +170,9 @@ export function SessionsTab({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [daemonOnline, deps.api, selected?.sessionId, selected?.lastActiveAt]);
+  }, [isActive, daemonOnline, deps.api, selected?.sessionId, selected?.lastActiveAt]);
 
-  const listViewportRows = Math.max(6, rows - 16);
+  const listViewportRows = isActive ? Math.max(6, rows - 16) : Math.max(1, rows - 3);
 
   useMouseScroll(
     (ev) => {
@@ -180,7 +182,7 @@ export function SessionsTab({
         return Math.max(0, Math.min(Math.max(0, effectiveSessions.length - 1), idx + delta));
       });
     },
-    modal.kind === "none",
+    isActive && modal.kind === "none",
   );
 
   const openNewSessionModal = async (): Promise<void> => {
@@ -455,11 +457,11 @@ export function SessionsTab({
       void openNewSessionModal();
       return;
     }
-    if (key.return && selected) {
+    if (input === "w" && selected) {
       onAttachSession(selected);
       return;
     }
-    if ((input === "o" || (key.ctrl && input === "o")) && selected) {
+    if ((key.return || input === "o") && selected) {
       onOpenInTerminal(selected);
       return;
     }
@@ -475,9 +477,9 @@ export function SessionsTab({
       void handleReleaseOrAbort(selected);
       return;
     }
-  });
+  }, { isActive });
 
-  const showSplitPreview = columns >= 88;
+  const showSplitPreview = isActive && columns >= 88;
   const leftWidth = showSplitPreview ? Math.max(44, Math.floor(columns * 0.48)) : columns;
 
   // 计算滚动窗口
@@ -621,9 +623,9 @@ export function SessionsTab({
               searching ? "搜索中…" : "",
             ]
               .filter(Boolean)
-              .join(" · ") || "Enter 立即续接"
+              .join(" · ") || "Enter 原生续接"
           }
-          focused={modal.kind === "none"}
+          focused={isActive && modal.kind === "none"}
           {...(showSplitPreview ? { width: leftWidth } : { flexGrow: 1 })}
         >
           {!daemonOnline ? (
@@ -693,7 +695,7 @@ export function SessionsTab({
             flexGrow={1}
           >
             {!selected ? (
-              <Text color={PALETTE.subtext}>在左侧选择任意会话可预览最近对话，按 Enter 进入完整 SDK 工作台。</Text>
+              <Text color={PALETTE.subtext}>选择会话预览最近对话，按 Enter 用 Claude CLI 续接，按 w 进入 SDK 工作台。</Text>
             ) : (
               <Box flexDirection="column">
                 <Text color={PALETTE.text} bold wrap="truncate-end">
@@ -705,12 +707,12 @@ export function SessionsTab({
                   label="当前状态"
                   value={
                     selectedPending.length > 0
-                      ? `⚠ 有 ${selectedPending.length} 条工具审批等待处理（Enter 进入直接审批）`
+                      ? `⚠ 有 ${selectedPending.length} 条工具审批等待处理（按 w 进入工作台审批）`
                       : selected.status === "terminal-driving"
                         ? "◐ 终端 CLI 正在占用（终端退出 /exit 后可发消息，或按 u 尝试释放残留锁，也可进入发起 /btw 旁白提问）"
                         : selected.status === "daemon-driving"
-                          ? "● SDK 轮次正在运行（Enter 进入看实时流、发 Steer 补充指令或中止）"
-                          : "○ 空闲就绪（按 Enter 立即续接，支持切换模型/思考/权限/命令/回退）"
+                          ? "● SDK 轮次正在运行（按 w 查看实时流、补充指令或中止）"
+                          : "○ 空闲就绪（按 Enter 用原生 Claude CLI 续接）"
                   }
                   labelWidth={10}
                   valueTone={sessionVisualBadge(selected.status, selectedPending.length > 0).tone}
@@ -750,10 +752,10 @@ export function SessionsTab({
                     ── 快速续接与 SDK 动作 ──
                   </Text>
                   <Text color={PALETTE.subtext}>
-                    <Text color={PALETTE.ok} bold>[Enter]</Text> 进入 SDK 会话工作台（切模型/思考/权限/Skills/回退/压缩/MCP）
+                    <Text color={PALETTE.ok} bold>[Enter / o]</Text> 原生 Claude CLI · claude --resume · 退出后返回 cr
                   </Text>
                   <Text color={PALETTE.subtext}>
-                    <Text color={PALETTE.accent} bold>[o]</Text> 原生终端 `claude --resume` 接管 ·{" "}
+                    <Text color={PALETTE.accent} bold>[w]</Text> SDK 工作台 ·{" "}
                     <Text color={PALETTE.accent} bold>[n]</Text> 新建会话 ·{" "}
                     <Text color={PALETTE.accent} bold>[f]</Text> SDK 分支 ·{" "}
                     <Text color={PALETTE.accent} bold>[e]</Text> 改名
@@ -765,20 +767,20 @@ export function SessionsTab({
         ) : null}
       </Box>
 
-      <KeyHintBar
+      {isActive && <KeyHintBar
         {...(feedback ? { status: feedback.text, statusTone: feedback.tone } : {})}
         hints={[
-          { key: "Enter", label: "接入 SDK 会话", tone: "ok" },
+          { key: "Enter", label: "Claude CLI 续接", tone: "ok" },
+          { key: "w", label: "SDK 工作台" },
           { key: "n", label: "新建会话" },
           { key: "/", label: "快速过滤" },
           { key: "Ctrl+F", label: "全文搜索" },
           { key: "s", label: `状态(${STATUS_FILTER_LABEL[statusFilter]})` },
-          { key: "o", label: "终端 claude 接管" },
           { key: "f", label: "分支(Fork)" },
           { key: "e", label: "改名" },
           { key: "u", label: "释放/停止" },
         ]}
-      />
+      />}
     </Box>
   );
 }

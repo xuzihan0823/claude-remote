@@ -1,9 +1,9 @@
 // daemon 控制与状态探测：子命令和 TUI 共用。
 
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { loadRelaySettings, relayBase } from "@claude-remote/daemon/config";
@@ -319,8 +319,11 @@ export function claudeBin(envFile: string): string {
  * 在当前终端接管会话（claude --resume），返回子进程退出码。
  * cwd 必须是会话原始目录：claude 按 cwd 编码目录查找会话文件。
  */
-export function resumeInTerminal(session: Pick<SessionSummary, "sessionId" | "cwd">, envFile: string): Promise<number> {
-  const cwd = session.cwd !== "" && existsSync(session.cwd) ? session.cwd : process.cwd();
+export async function resumeInTerminal(session: Pick<SessionSummary, "sessionId" | "cwd">, envFile: string): Promise<number> {
+  const { cwd } = session;
+  if (!isAbsolute(cwd) || !statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`会话原目录不可用，无法续接（${cwd || "目录未知"}）`);
+  }
   AttachedDaemon.foregroundChild = true;
   return new Promise<number>((resolvePromise) => {
     const child = spawn(claudeBin(envFile), ["--resume", session.sessionId], { cwd, stdio: "inherit" });
